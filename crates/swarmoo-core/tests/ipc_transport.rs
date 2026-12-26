@@ -187,7 +187,7 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
     }
 
     let responses = vec![
-        IpcResponse::Ok(serde_json::json!({"ok": true})),
+        IpcResponse::ack("ok"),
         IpcResponse::CasConflict {
             current_version: 7,
             current_value_json: r#"{"v":7}"#.into(),
@@ -258,11 +258,20 @@ async fn unix_listener_sets_0600_mode_and_streams_length_prefixed_frames() {
 
     let server = tokio::spawn(async move {
         let mut stream = listener.accept().await.unwrap();
-        let req: IpcRequest = read_frame(&mut stream).await.unwrap().unwrap();
-        assert_eq!(req, IpcRequest::Ping);
+        let req: IpcFrame = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(
+            req,
+            IpcFrame::Request {
+                id: 1,
+                req: IpcRequest::Ping,
+            }
+        );
         write_frame(
             &mut stream,
-            &IpcFrame::Response(IpcResponse::Ok(serde_json::json!({"ok": true}))),
+            &IpcFrame::Response {
+                id: 1,
+                resp: IpcResponse::ack("pong"),
+            },
         )
         .await
         .unwrap();
@@ -277,23 +286,116 @@ async fn unix_listener_sets_0600_mode_and_streams_length_prefixed_frames() {
         .unwrap();
     });
 
-    let mut client = IpcClient::connect(&sock).await.unwrap();
-    write_frame(&mut client, &IpcRequest::Ping).await.unwrap();
-    let first: IpcFrame = read_frame(&mut client).await.unwrap().unwrap();
-    assert_eq!(
-        first,
-        IpcFrame::Response(IpcResponse::Ok(serde_json::json!({"ok": true})))
-    );
-    let second: IpcFrame = read_frame(&mut client).await.unwrap().unwrap();
+    let mut session = swarmoo_core::IpcSession::connect(&sock).await.unwrap();
+    let resp = session.request(IpcRequest::Ping).await.unwrap();
+    assert_eq!(resp, IpcResponse::ack("pong"));
+    let second = session.recv_event().await.unwrap();
     assert_eq!(
         second,
-        IpcFrame::Event(IpcEvent::BotStateChanged {
+        IpcEvent::BotStateChanged {
             bot_id: "b1".into(),
             state: BotState::Running,
-        })
+        }
     );
-    assert!(read_frame::<_, IpcFrame>(&mut client).await.unwrap().is_none());
+    assert!(session.recv_event().await.is_none());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ipc_session_rejects_post_disconnect_requests_and_never_deadlocks_under_event_burst() {
+    // 1. Post-EOF request must fail immediately instead of hanging forever.
+    let dir = tempfile::tempdir().unwrap();
+    let sock_eof = dir.path().join("eof.sock");
+    let listener = IpcListener::bind(&sock_eof).await.unwrap();
+    let server_eof = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        drop(stream);
+    });
+    let mut session = swarmoo_core::IpcSession::connect(&sock_eof).await.unwrap();
+    server_eof.await.unwrap();
+    // Wait until reader observes EOF.
+    assert!(session.recv_event().await.is_none());
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.request(IpcRequest::Ping),
+    )
+    .await
+    .expect("post-disconnect request must not hang")
+    .expect_err("post-disconnect request must return error");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+    // 2. Single-task consumer must not deadlock when >512 events arrive ahead of a Response.
+    let sock_burst = dir.path().join("burst.sock");
+    let listener = IpcListener::bind(&sock_burst).await.unwrap();
+    let server_burst = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let req = read_frame::<_, IpcFrame>(&mut stream).await.unwrap().unwrap();
+        let id = match req {
+            IpcFrame::Request { id, .. } => id,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        for seq in 0..600u64 {
+            write_frame(
+                &mut stream,
+                &IpcFrame::Event(IpcEvent::PtyOutput {
+                    bot_id: "b1".into(),
+                    seq,
+                    data: b"x".to_vec(),
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        write_frame(
+            &mut stream,
+            &IpcFrame::Response {
+                id,
+                resp: IpcResponse::ack("after-burst"),
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let mut session = swarmoo_core::IpcSession::connect(&sock_burst).await.unwrap();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.request(IpcRequest::Ping),
+    )
+    .await
+    .expect("event burst must not deadlock response delivery")
+    .unwrap();
+    assert_eq!(resp, IpcResponse::ack("after-burst"));
+    let mut received = 0;
+    while let Some(ev) = session.recv_event().await {
+        if matches!(ev, IpcEvent::PtyOutput { .. }) {
+            received += 1;
+        }
+    }
+    assert_eq!(received, 600);
+    server_burst.await.unwrap();
+
+    // 3. Dropping IpcSession/handle immediately closes the socket & aborts reader (no FD/task leak).
+    let sock_drop = dir.path().join("drop.sock");
+    let listener = IpcListener::bind(&sock_drop).await.unwrap();
+    let server_drop = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let eof = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_frame::<_, IpcFrame>(&mut stream),
+        )
+        .await
+        .expect("server must observe EOF promptly when client drops IpcSessionHandle")
+        .unwrap();
+        assert!(eof.is_none());
+    });
+    let session = swarmoo_core::IpcSession::connect(&sock_drop).await.unwrap();
+    let (handle, mut event_rx) = session.split();
+    drop(handle);
+    let ev = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+        .await
+        .expect("event_rx must close promptly when handle drops");
+    assert!(ev.is_none());
+    server_drop.await.unwrap();
 }
 
 #[tokio::test]
@@ -317,11 +419,17 @@ async fn test_spawned_ipc_target() {
         .await
         .unwrap();
     let mut stream = listener.accept().await.unwrap();
-    let req: Option<IpcRequest> = read_frame(&mut stream).await.unwrap();
-    if req == Some(IpcRequest::Ping) {
+    if let Some(IpcFrame::Request {
+        id,
+        req: IpcRequest::Ping,
+    }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
+    {
         write_frame(
             &mut stream,
-            &IpcResponse::Ok(serde_json::json!({"spawned": true})),
+            &IpcFrame::Response {
+                id,
+                resp: IpcResponse::ack("spawned"),
+            },
         )
         .await
         .unwrap();
@@ -345,7 +453,8 @@ async fn connect_or_spawn_launches_target_when_no_listener_exists() {
     .await
     .unwrap();
 
-    write_frame(&mut stream, &IpcRequest::Ping).await.unwrap();
-    let resp: IpcResponse = read_frame(&mut stream).await.unwrap().unwrap();
-    assert_eq!(resp, IpcResponse::Ok(serde_json::json!({"spawned": true})));
+    let resp = IpcClient::send_request(&mut stream, &IpcRequest::Ping)
+        .await
+        .unwrap();
+    assert_eq!(resp, IpcResponse::ack("spawned"));
 }

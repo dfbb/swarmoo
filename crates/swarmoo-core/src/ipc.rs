@@ -1,17 +1,23 @@
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::config::ConfigPatch;
+use crate::config::{Config, ConfigPatch};
 use crate::domain::{
-    BotSpawnSpec, BotState, ChatMessage, InboxNew, PaseoMode, PowEvidence, ProjectSpec, TaskSpec,
+    BlackboardEntry, BlackboardTask, Bot, BotSpawnSpec, BotState, ChatMessage, InboxItem, InboxNew,
+    PaseoMode, PowEvidence, Project, ProjectSpec, PromptRecord, QuotaSnapshot, RemoteStatus,
+    SearchHit, TaskSpec, WorkspaceSnapshot,
 };
 use crate::paths::SwarmooPaths;
 
@@ -23,6 +29,7 @@ const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 pub enum IpcRequest {
     Ping,
     DaemonStop,
+    SubscribeEvents,
     GetSnapshot,
     ConfigGet,
     ConfigUpdate(ConfigPatch),
@@ -98,6 +105,11 @@ pub enum IpcRequest {
         task_id: String,
         pow: PowEvidence,
     },
+    TaskReviewVerdict {
+        task_id: String,
+        approved: bool,
+        findings: String,
+    },
     ShimCheck {
         bot_id: String,
         program: String,
@@ -140,8 +152,49 @@ pub enum IpcRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaseoStartResult {
+    pub swarm_id: String,
+    pub task_id: String,
+    pub worker_bot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SleepytokenTickResult {
+    pub ran: bool,
+    pub reason: Option<String>,
+    pub bot_id: Option<String>,
+    pub branch: Option<String>,
+    pub candidate_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IpcResponse {
-    Ok(serde_json::Value),
+    Ack {
+        message: String,
+    },
+    Snapshot(WorkspaceSnapshot),
+    Config(Config),
+    Project(Project),
+    Bot(Bot),
+    ChatMessage(ChatMessage),
+    ChatMessages(Vec<ChatMessage>),
+    InboxItem(InboxItem),
+    InboxItems(Vec<InboxItem>),
+    BlackboardEntry(Option<BlackboardEntry>),
+    SearchHits(Vec<SearchHit>),
+    Task(BlackboardTask),
+    PaseoStarted(PaseoStartResult),
+    Quota(QuotaSnapshot),
+    Sleepytoken(SleepytokenTickResult),
+    Prompts(Vec<PromptRecord>),
+    Prompt(PromptRecord),
+    PathResult {
+        path: PathBuf,
+    },
+    BackupResult {
+        backup: String,
+    },
+    RemoteStatus(RemoteStatus),
     CasConflict {
         current_version: u64,
         current_value_json: String,
@@ -155,6 +208,51 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
+}
+
+impl IpcResponse {
+    pub fn ack(message: impl Into<String>) -> Self {
+        Self::Ack {
+            message: message.into(),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        !matches!(
+            self,
+            Self::Error { .. }
+                | Self::CasConflict { .. }
+                | Self::ShimVerdict { allow: false, .. }
+        )
+    }
+
+    /// Converts a successful typed response into its external JSON payload for
+    /// CLI stdout and MCP tool results.
+    pub fn to_payload_json(&self) -> serde_json::Value {
+        match self {
+            Self::Ack { message } => serde_json::json!({ "ok": true, "message": message }),
+            Self::Snapshot(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Config(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Project(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Bot(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::ChatMessage(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::ChatMessages(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::InboxItem(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::InboxItems(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::BlackboardEntry(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::SearchHits(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Task(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::PaseoStarted(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Quota(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Sleepytoken(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Prompts(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Prompt(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::PathResult { path } => serde_json::json!({ "path": path }),
+            Self::BackupResult { backup } => serde_json::json!({ "backup": backup }),
+            Self::RemoteStatus(v) => serde_json::to_value(v).unwrap_or_default(),
+            other => serde_json::to_value(other).unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,7 +281,8 @@ pub enum IpcEvent {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IpcFrame {
-    Response(IpcResponse),
+    Request { id: u64, req: IpcRequest },
+    Response { id: u64, resp: IpcResponse },
     Event(IpcEvent),
 }
 
@@ -388,10 +487,29 @@ impl IpcClient {
     }
 
     pub async fn send_request(stream: &mut IpcStream, req: &IpcRequest) -> io::Result<IpcResponse> {
-        write_frame(stream, req).await?;
-        read_frame::<_, IpcResponse>(stream).await?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed ipc connection")
-        })
+        let frame = IpcFrame::Request {
+            id: 1,
+            req: req.clone(),
+        };
+        write_frame(stream, &frame).await?;
+        loop {
+            match read_frame::<_, IpcFrame>(stream).await? {
+                Some(IpcFrame::Response { id: 1, resp }) => return Ok(resp),
+                Some(IpcFrame::Event(_)) => continue,
+                Some(other) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected ipc frame for single request: {other:?}"),
+                    ));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "daemon closed ipc connection",
+                    ));
+                }
+            }
+        }
     }
 
     pub async fn request(path: &Path, req: &IpcRequest) -> io::Result<IpcResponse> {
@@ -450,5 +568,155 @@ impl IpcClient {
     ) -> io::Result<IpcResponse> {
         let mut stream = Self::connect_or_spawn(paths).await?;
         Self::send_request(&mut stream, req).await
+    }
+}
+
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<IpcResponse>>,
+}
+
+/// Persistent multiplexed Local IPC Session carrying id-correlated RPCs and
+/// live `IpcEvent` pushes over a single `IpcStream`.
+#[derive(Clone)]
+pub struct IpcSessionHandle {
+    out_tx: mpsc::UnboundedSender<IpcFrame>,
+    pending: Arc<Mutex<PendingState>>,
+    next_id: Arc<AtomicU64>,
+}
+
+pub struct IpcSession {
+    handle: IpcSessionHandle,
+    event_rx: mpsc::UnboundedReceiver<IpcEvent>,
+}
+
+impl IpcSession {
+    pub fn from_stream(stream: IpcStream) -> Self {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<IpcFrame>();
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<IpcEvent>();
+        let pending = Arc::new(Mutex::new(PendingState::default()));
+
+        let pending_reader = Arc::clone(&pending);
+        let reader_task = tokio::spawn(async move {
+            while let Ok(Some(frame)) = read_frame::<_, IpcFrame>(&mut reader).await {
+                match frame {
+                    IpcFrame::Response { id, resp } => {
+                        if let Some(tx) = pending_reader
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .map
+                            .remove(&id)
+                        {
+                            let _ = tx.send(resp);
+                        }
+                    }
+                    IpcFrame::Event(ev) => {
+                        if event_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    IpcFrame::Request { .. } => {}
+                }
+            }
+            // Connection closed: reject future requests and wake all in-flight callers cleanly.
+            let mut state = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.map.clear();
+        });
+
+        let pending_writer = Arc::clone(&pending);
+        tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                if write_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+            let mut state = pending_writer.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.map.clear();
+            reader_task.abort();
+        });
+
+        Self {
+            handle: IpcSessionHandle {
+                out_tx,
+                pending,
+                next_id: Arc::new(AtomicU64::new(1)),
+            },
+            event_rx,
+        }
+    }
+
+    pub async fn connect(path: &Path) -> io::Result<Self> {
+        let stream = IpcClient::connect(path).await?;
+        Ok(Self::from_stream(stream))
+    }
+
+    pub async fn connect_or_spawn(paths: &SwarmooPaths) -> io::Result<Self> {
+        let stream = IpcClient::connect_or_spawn(paths).await?;
+        Ok(Self::from_stream(stream))
+    }
+
+    pub fn handle(&self) -> IpcSessionHandle {
+        self.handle.clone()
+    }
+
+    pub fn split(self) -> (IpcSessionHandle, mpsc::UnboundedReceiver<IpcEvent>) {
+        (self.handle, self.event_rx)
+    }
+
+    pub async fn request(&self, req: IpcRequest) -> io::Result<IpcResponse> {
+        self.handle.request(req).await
+    }
+
+    pub async fn subscribe_events(&self) -> io::Result<()> {
+        self.handle.subscribe_events().await
+    }
+
+    pub async fn recv_event(&mut self) -> Option<IpcEvent> {
+        self.event_rx.recv().await
+    }
+}
+
+impl IpcSessionHandle {
+    pub async fn request(&self, req: IpcRequest) -> io::Result<IpcResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "ipc session closed",
+                ));
+            }
+            state.map.insert(id, tx);
+        }
+        if self.out_tx.send(IpcFrame::Request { id, req }).is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map
+                .remove(&id);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ipc session writer closed",
+            ));
+        }
+        rx.await.map_err(|_| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed ipc session")
+        })
+    }
+
+    pub async fn subscribe_events(&self) -> io::Result<()> {
+        match self.request(IpcRequest::SubscribeEvents).await? {
+            IpcResponse::Error { code, message } => Err(io::Error::other(format!(
+                "subscribe_events failed ({code}): {message}"
+            ))),
+            _ => Ok(()),
+        }
     }
 }

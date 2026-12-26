@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use swarmoo_cli_adapter::{
-    DeliveryPlan, SUBMIT_DELAY, StateDetector, inject_with_sleep, load_embedded_manifest,
-    plan_injection,
+    DeliveryPlan, SUBMIT_DELAY, StateDetector, load_embedded_manifest, plan_injection,
 };
 use swarmoo_core::{BotState, EngineKind};
 use swarmoo_vt::Terminal;
@@ -112,43 +111,18 @@ fn hook_hint_updates_state_while_waiting_human_screen_guard_wins() {
 }
 
 #[test]
-fn delivery_controller_guards_waiting_human_and_delays_enter_by_300ms() {
+fn delivery_plan_guards_waiting_human_and_brackets_paste_with_300ms_enter() {
     assert_eq!(SUBMIT_DELAY, Duration::from_millis(300));
     assert_eq!(
         plan_injection(BotState::WaitingHuman, "run tests"),
         DeliveryPlan::DeferredWaitingHuman
     );
-
-    let mut events = Vec::new();
-    let mut slept = Vec::new();
-    let injected = inject_with_sleep(
-        BotState::Idle,
-        "hello\nworld",
-        |bytes| {
-            events.push(bytes.to_vec());
-            Ok(())
-        },
-        |dur| slept.push(dur),
-    )
-    .unwrap();
-
-    assert!(injected);
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0], b"\x1b[200~hello\nworld\x1b[201~");
-    assert_eq!(events[1], b"\r");
-    assert_eq!(slept, vec![Duration::from_millis(300)]);
-
-    let mut blocked_events = Vec::new();
-    let deferred = inject_with_sleep(
-        BotState::WaitingHuman,
-        "do not type",
-        |b| {
-            blocked_events.push(b.to_vec());
-            Ok(())
-        },
-        |_| {},
-    )
-    .unwrap();
-    assert!(!deferred);
-    assert!(blocked_events.is_empty());
+    assert_eq!(
+        plan_injection(BotState::Idle, "hello\nworld"),
+        DeliveryPlan::Ready {
+            paste_bytes: b"\x1b[200~hello\nworld\x1b[201~".to_vec(),
+            submit_delay: Duration::from_millis(300),
+            submit_bytes: b"\r".to_vec(),
+        }
+    );
 }

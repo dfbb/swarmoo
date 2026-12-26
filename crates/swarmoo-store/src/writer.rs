@@ -19,83 +19,25 @@ use crate::records::{CostLedgerEntry, MemoryEntry};
 const DEFAULT_CHANNEL_CAP: usize = 4096;
 const DEFAULT_MAX_BATCH: usize = 64;
 
-pub(crate) enum WriteOp {
-    UpsertProject(Project),
-    UpsertBot(Bot),
-    UpdateBotState {
-        bot_id: String,
-        state: BotState,
-    },
-    AppendChatMessage(ChatMessage),
-    InsertInboxItem(InboxItem),
-    ResolveInboxItem {
-        id: String,
-        status: swarmoo_core::InboxStatus,
-    },
-    UpsertTask(BlackboardTask),
-    RecordCost(CostLedgerEntry),
-    UpsertMemoryEntry(MemoryEntry),
-    DeleteMemoryEntry {
-        id: String,
-    },
-    CasSetBlackboard {
-        namespace: String,
-        key: String,
-        expected_version: u64,
-        value_json: String,
-        updated_by: String,
-    },
-    EnqueueEvent(EventNew),
-    DequeueNextEvent {
-        now: i64,
-    },
-    CompleteEvent {
-        id: String,
-    },
-    RequeueEvent {
-        id: String,
-    },
-    FailEvent {
-        id: String,
-        now: i64,
-        max_attempts: u32,
-        base_backoff_secs: i64,
-    },
-    RecoverProcessingEvents,
-    Flush,
-}
-
-pub(crate) enum OpOutcome {
-    Unit(Result<()>),
-    Cas(Result<CasResult>),
-    Enqueue(Result<EnqueueResult>),
-    OptEvent(Result<Option<ScheduledEvent>>),
-    Event(Result<ScheduledEvent>),
-    Inbox(Result<InboxItem>),
-    Count(Result<usize>),
-}
-
-struct Envelope {
-    op: WriteOp,
-    reply: oneshot::Sender<OpOutcome>,
-}
+type CommitNotify = Box<dyn FnOnce(std::result::Result<(), String>) + Send>;
+type TxJob =
+    Box<dyn FnOnce(std::result::Result<&Transaction<'_>, String>) -> CommitNotify + Send>;
 
 /// Dedicated OS thread writer actor that coalesces concurrent mutations into a single
 /// SQLite `BEGIN IMMEDIATE` WAL transaction without blocking Tokio workers.
 #[derive(Clone)]
 pub(crate) struct GroupCommitWriter {
-    tx: mpsc::Sender<Envelope>,
+    tx: mpsc::Sender<TxJob>,
 }
 
 impl GroupCommitWriter {
     pub(crate) fn spawn(writer: Arc<Mutex<Connection>>) -> Self {
-        let (tx, mut rx) = mpsc::channel::<Envelope>(DEFAULT_CHANNEL_CAP);
+        let (tx, mut rx) = mpsc::channel::<TxJob>(DEFAULT_CHANNEL_CAP);
         std::thread::Builder::new()
             .name("swarmoo-sqlite-writer".into())
             .spawn(move || {
                 let mut batch = Vec::with_capacity(DEFAULT_MAX_BATCH);
                 while let Some(first) = rx.blocking_recv() {
-                    batch.clear();
                     batch.push(first);
                     while batch.len() < DEFAULT_MAX_BATCH {
                         match rx.try_recv() {
@@ -103,10 +45,7 @@ impl GroupCommitWriter {
                             Err(_) => break,
                         }
                     }
-                    let outcomes = execute_batch(&writer, &batch);
-                    for (env, outcome) in batch.drain(..).zip(outcomes) {
-                        let _ = env.reply.send(outcome);
-                    }
+                    execute_batch(&writer, std::mem::take(&mut batch));
                 }
             })
             .expect("failed to spawn swarmoo-sqlite-writer thread");
@@ -114,139 +53,67 @@ impl GroupCommitWriter {
         Self { tx }
     }
 
-    pub(crate) async fn submit(&self, op: WriteOp) -> Result<OpOutcome> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+    pub(crate) async fn write<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<T>>();
+        let job: TxJob = Box::new(move |tx_res| match tx_res {
+            Ok(tx) => {
+                let outcome = op(tx);
+                Box::new(move |commit_res: std::result::Result<(), String>| {
+                    let final_res = match commit_res {
+                        Ok(()) => outcome,
+                        Err(msg) => Err(StoreError::Io(std::io::Error::other(msg))),
+                    };
+                    let _ = reply_tx.send(final_res);
+                })
+            }
+            Err(msg) => {
+                let _ = reply_tx.send(Err(StoreError::Io(std::io::Error::other(msg))));
+                Box::new(|_| {})
+            }
+        });
         self.tx
-            .send(Envelope {
-                op,
-                reply: reply_tx,
-            })
+            .send(job)
             .await
             .map_err(|_| StoreError::WriterClosed)?;
-        reply_rx.await.map_err(|_| StoreError::WriterClosed)
-    }
-
-    pub(crate) async fn submit_unit(&self, op: WriteOp) -> Result<()> {
-        match self.submit(op).await? {
-            OpOutcome::Unit(r) => r,
-            _ => unreachable!("unexpected outcome for unit write"),
-        }
-    }
-
-    pub(crate) async fn submit_cas(&self, op: WriteOp) -> Result<CasResult> {
-        match self.submit(op).await? {
-            OpOutcome::Cas(r) => r,
-            _ => unreachable!("unexpected outcome for cas write"),
-        }
-    }
-
-    pub(crate) async fn submit_enqueue(&self, op: WriteOp) -> Result<EnqueueResult> {
-        match self.submit(op).await? {
-            OpOutcome::Enqueue(r) => r,
-            _ => unreachable!("unexpected outcome for enqueue write"),
-        }
-    }
-
-    pub(crate) async fn submit_opt_event(&self, op: WriteOp) -> Result<Option<ScheduledEvent>> {
-        match self.submit(op).await? {
-            OpOutcome::OptEvent(r) => r,
-            _ => unreachable!("unexpected outcome for opt_event write"),
-        }
-    }
-
-    pub(crate) async fn submit_event(&self, op: WriteOp) -> Result<ScheduledEvent> {
-        match self.submit(op).await? {
-            OpOutcome::Event(r) => r,
-            _ => unreachable!("unexpected outcome for event write"),
-        }
-    }
-
-    pub(crate) async fn submit_inbox(&self, op: WriteOp) -> Result<InboxItem> {
-        match self.submit(op).await? {
-            OpOutcome::Inbox(r) => r,
-            _ => unreachable!("unexpected outcome for inbox write"),
-        }
-    }
-
-    pub(crate) async fn submit_count(&self, op: WriteOp) -> Result<usize> {
-        match self.submit(op).await? {
-            OpOutcome::Count(r) => r,
-            _ => unreachable!("unexpected outcome for count write"),
-        }
+        reply_rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 }
 
-fn execute_batch(writer: &Mutex<Connection>, batch: &[Envelope]) -> Vec<OpOutcome> {
+fn execute_batch(writer: &Mutex<Connection>, batch: Vec<TxJob>) {
     let mut conn = writer.lock();
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) => {
             let msg = e.to_string();
-            return batch
-                .iter()
-                .map(|_| OpOutcome::Unit(Err(StoreError::Io(std::io::Error::other(msg.clone())))))
-                .collect();
+            for job in batch {
+                let notify = job(Err(msg.clone()));
+                notify(Ok(()));
+            }
+            return;
         }
     };
 
-    let mut outcomes = Vec::with_capacity(batch.len());
-    for env in batch {
-        outcomes.push(execute_one(&tx, &env.op));
+    let mut notifiers = Vec::with_capacity(batch.len());
+    for job in batch {
+        notifiers.push(job(Ok(&tx)));
     }
 
-    if let Err(e) = tx.commit() {
-        let msg = e.to_string();
-        return batch
-            .iter()
-            .map(|_| OpOutcome::Unit(Err(StoreError::Io(std::io::Error::other(msg.clone())))))
-            .collect();
-    }
-
-    outcomes
-}
-
-fn execute_one(tx: &Transaction<'_>, op: &WriteOp) -> OpOutcome {
-    match op {
-        WriteOp::UpsertProject(p) => OpOutcome::Unit(upsert_project(tx, p)),
-        WriteOp::UpsertBot(b) => OpOutcome::Unit(upsert_bot(tx, b)),
-        WriteOp::UpdateBotState { bot_id, state } => {
-            OpOutcome::Unit(update_bot_state(tx, bot_id, *state))
+    match tx.commit() {
+        Ok(()) => {
+            for notify in notifiers {
+                notify(Ok(()));
+            }
         }
-        WriteOp::AppendChatMessage(m) => OpOutcome::Unit(append_chat_message(tx, m)),
-        WriteOp::InsertInboxItem(item) => OpOutcome::Unit(insert_inbox_item(tx, item)),
-        WriteOp::ResolveInboxItem { id, status } => {
-            OpOutcome::Inbox(resolve_inbox_item(tx, id, *status))
+        Err(e) => {
+            let msg = e.to_string();
+            for notify in notifiers {
+                notify(Err(msg.clone()));
+            }
         }
-        WriteOp::UpsertTask(t) => OpOutcome::Unit(upsert_task(tx, t)),
-        WriteOp::RecordCost(entry) => OpOutcome::Unit(record_cost(tx, entry)),
-        WriteOp::UpsertMemoryEntry(entry) => OpOutcome::Unit(upsert_memory_entry(tx, entry)),
-        WriteOp::DeleteMemoryEntry { id } => OpOutcome::Unit(delete_memory_entry(tx, id)),
-        WriteOp::CasSetBlackboard {
-            namespace,
-            key,
-            expected_version,
-            value_json,
-            updated_by,
-        } => OpOutcome::Cas(cas_set_blackboard(
-            tx,
-            namespace,
-            key,
-            *expected_version,
-            value_json,
-            updated_by,
-        )),
-        WriteOp::EnqueueEvent(new) => OpOutcome::Enqueue(enqueue_event(tx, new)),
-        WriteOp::DequeueNextEvent { now } => OpOutcome::OptEvent(dequeue_next_event(tx, *now)),
-        WriteOp::CompleteEvent { id } => OpOutcome::Unit(complete_event(tx, id)),
-        WriteOp::RequeueEvent { id } => OpOutcome::Count(requeue_event(tx, id)),
-        WriteOp::FailEvent {
-            id,
-            now,
-            max_attempts,
-            base_backoff_secs,
-        } => OpOutcome::Event(fail_event(tx, id, *now, *max_attempts, *base_backoff_secs)),
-        WriteOp::RecoverProcessingEvents => OpOutcome::Count(recover_processing_events(tx)),
-        WriteOp::Flush => OpOutcome::Unit(Ok(())),
     }
 }
 
@@ -277,7 +144,7 @@ pub(crate) fn row_to_event(r: &Row<'_>) -> rusqlite::Result<Result<ScheduledEven
     })())
 }
 
-fn enqueue_event(tx: &Transaction<'_>, new: &EventNew) -> Result<EnqueueResult> {
+pub(crate) fn enqueue_event(tx: &Transaction<'_>, new: &EventNew) -> Result<EnqueueResult> {
     let id = format!("evt-{}", Uuid::new_v4().simple());
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO event_queue (
@@ -325,7 +192,7 @@ fn enqueue_event(tx: &Transaction<'_>, new: &EventNew) -> Result<EnqueueResult> 
     })
 }
 
-fn dequeue_next_event(tx: &Transaction<'_>, now: i64) -> Result<Option<ScheduledEvent>> {
+pub(crate) fn dequeue_next_event(tx: &Transaction<'_>, now: i64) -> Result<Option<ScheduledEvent>> {
     let next = tx
         .query_row(
             "SELECT id, dedup_key, kind, target_bot_id, priority,
@@ -352,7 +219,7 @@ fn dequeue_next_event(tx: &Transaction<'_>, now: i64) -> Result<Option<Scheduled
     Ok(Some(ev))
 }
 
-fn complete_event(tx: &Transaction<'_>, id: &str) -> Result<()> {
+pub(crate) fn complete_event(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let changed = tx.execute(
         "UPDATE event_queue SET status = 'done' WHERE id = ?1",
         params![id],
@@ -363,7 +230,7 @@ fn complete_event(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn requeue_event(tx: &Transaction<'_>, id: &str) -> Result<usize> {
+pub(crate) fn requeue_event(tx: &Transaction<'_>, id: &str) -> Result<usize> {
     let changed = tx.execute(
         "UPDATE event_queue SET status = 'pending' WHERE id = ?1 AND status = 'processing'",
         params![id],
@@ -371,7 +238,7 @@ fn requeue_event(tx: &Transaction<'_>, id: &str) -> Result<usize> {
     Ok(changed)
 }
 
-fn fail_event(
+pub(crate) fn fail_event(
     tx: &Transaction<'_>,
     id: &str,
     now: i64,
@@ -415,7 +282,7 @@ fn fail_event(
     Ok(ev)
 }
 
-fn recover_processing_events(tx: &Transaction<'_>) -> Result<usize> {
+pub(crate) fn recover_processing_events(tx: &Transaction<'_>) -> Result<usize> {
     let count = tx.execute(
         "UPDATE event_queue SET status = 'pending' WHERE status = 'processing'",
         [],
@@ -423,7 +290,7 @@ fn recover_processing_events(tx: &Transaction<'_>) -> Result<usize> {
     Ok(count)
 }
 
-fn cas_set_blackboard(
+pub(crate) fn cas_set_blackboard(
     tx: &Transaction<'_>,
     namespace: &str,
     key: &str,
@@ -488,7 +355,7 @@ fn cas_set_blackboard(
     }
 }
 
-fn upsert_project(tx: &Transaction<'_>, p: &Project) -> Result<()> {
+pub(crate) fn upsert_project(tx: &Transaction<'_>, p: &Project) -> Result<()> {
     let readonly_repos: Vec<String> = p
         .readonly_repos
         .iter()
@@ -521,7 +388,7 @@ fn upsert_project(tx: &Transaction<'_>, p: &Project) -> Result<()> {
     Ok(())
 }
 
-fn upsert_bot(tx: &Transaction<'_>, b: &Bot) -> Result<()> {
+pub(crate) fn upsert_bot(tx: &Transaction<'_>, b: &Bot) -> Result<()> {
     tx.execute(
         "INSERT INTO bots (
             id, project_id, nickname, avatar_id, engine, role, model_slot,
@@ -559,7 +426,7 @@ fn upsert_bot(tx: &Transaction<'_>, b: &Bot) -> Result<()> {
     Ok(())
 }
 
-fn update_bot_state(tx: &Transaction<'_>, bot_id: &str, state: BotState) -> Result<()> {
+pub(crate) fn update_bot_state(tx: &Transaction<'_>, bot_id: &str, state: BotState) -> Result<()> {
     let changed = tx.execute(
         "UPDATE bots SET state = ?1 WHERE id = ?2",
         params![enum_to_str(&state)?, bot_id],
@@ -570,7 +437,7 @@ fn update_bot_state(tx: &Transaction<'_>, bot_id: &str, state: BotState) -> Resu
     Ok(())
 }
 
-fn append_chat_message(tx: &Transaction<'_>, m: &ChatMessage) -> Result<()> {
+pub(crate) fn append_chat_message(tx: &Transaction<'_>, m: &ChatMessage) -> Result<()> {
     tx.execute(
         "INSERT INTO chat_messages (
             id, project_id, channel_id, sender_bot_id, priority, content, created_at
@@ -588,7 +455,7 @@ fn append_chat_message(tx: &Transaction<'_>, m: &ChatMessage) -> Result<()> {
     Ok(())
 }
 
-fn insert_inbox_item(tx: &Transaction<'_>, item: &InboxItem) -> Result<()> {
+pub(crate) fn insert_inbox_item(tx: &Transaction<'_>, item: &InboxItem) -> Result<()> {
     tx.execute(
         "INSERT INTO inbox_items (
             id, scope, target_bot_id, project_id, category, status,
@@ -637,7 +504,7 @@ pub(crate) fn row_to_inbox_item(r: &Row<'_>) -> rusqlite::Result<Result<InboxIte
     })())
 }
 
-fn resolve_inbox_item(
+pub(crate) fn resolve_inbox_item(
     tx: &Transaction<'_>,
     id: &str,
     status: swarmoo_core::InboxStatus,
@@ -658,7 +525,7 @@ fn resolve_inbox_item(
     )?
 }
 
-fn record_cost(tx: &Transaction<'_>, entry: &CostLedgerEntry) -> Result<()> {
+pub(crate) fn record_cost(tx: &Transaction<'_>, entry: &CostLedgerEntry) -> Result<()> {
     tx.execute(
         "INSERT INTO cost_ledger (
             id, project_id, bot_id, role, engine, model_slot,
@@ -681,7 +548,7 @@ fn record_cost(tx: &Transaction<'_>, entry: &CostLedgerEntry) -> Result<()> {
     Ok(())
 }
 
-fn upsert_memory_entry(tx: &Transaction<'_>, entry: &MemoryEntry) -> Result<()> {
+pub(crate) fn upsert_memory_entry(tx: &Transaction<'_>, entry: &MemoryEntry) -> Result<()> {
     let tier = enum_to_str(&entry.tier)?;
     tx.execute(
         "INSERT INTO memory_entries (id, project_id, tier, ref_key, content, created_at)
@@ -710,13 +577,13 @@ fn upsert_memory_entry(tx: &Transaction<'_>, entry: &MemoryEntry) -> Result<()> 
     Ok(())
 }
 
-fn delete_memory_entry(tx: &Transaction<'_>, id: &str) -> Result<()> {
+pub(crate) fn delete_memory_entry(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM memory_entries WHERE id = ?1", params![id])?;
     tx.execute("DELETE FROM memory_fts WHERE entry_id = ?1", params![id])?;
     Ok(())
 }
 
-fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()> {
+pub(crate) fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()> {
     tx.execute(
         "INSERT INTO blackboard_tasks (
             id, project_id, swarm_id, title, deps_json, assignee_bot_id,
@@ -750,4 +617,34 @@ fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_begin_error_returns_typed_err_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("readonly.db");
+        let setup = Connection::open(&db).unwrap();
+        setup.execute_batch("CREATE TABLE t(x INT);").unwrap();
+        drop(setup);
+
+        let ro = Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let writer = GroupCommitWriter::spawn(Arc::new(Mutex::new(ro)));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res: Result<usize> = rt.block_on(writer.write(|tx| {
+            tx.execute("INSERT INTO t VALUES (1)", [])?;
+            Ok(1usize)
+        }));
+        assert!(res.is_err(), "read-only begin/write must return Err, not panic");
+    }
 }

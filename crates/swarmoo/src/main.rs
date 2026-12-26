@@ -231,7 +231,7 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
             }
             DaemonAction::Status => {
                 match IpcClient::request(&paths.ipc_socket(), &IpcRequest::Ping).await {
-                    Ok(IpcResponse::Ok(_)) => {
+                    Ok(resp) if resp.is_ok() => {
                         println!("{}", json!({ "running": true, "socket": paths.ipc_socket() }));
                         Ok(0)
                     }
@@ -484,10 +484,10 @@ fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str, label: &str) -> Result<
 fn print_response(resp: &IpcResponse) -> Result<i32> {
     println!("{}", serde_json::to_string(resp)?);
     Ok(match resp {
-        IpcResponse::Ok(_) => 0,
         IpcResponse::ShimVerdict { allow: true, .. } => 0,
         IpcResponse::ShimVerdict { allow: false, .. } => 126,
         IpcResponse::CasConflict { .. } => 2,
         IpcResponse::Error { .. } => 1,
+        _ => 0,
     })
 }

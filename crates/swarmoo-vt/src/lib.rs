@@ -1,6 +1,9 @@
+pub mod client;
 pub mod input;
 pub mod render;
 mod vte_backend;
+
+pub use client::ClientTerminal;
 
 pub use input::{
     KeyAction, KeyCode, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder,
@@ -25,24 +28,10 @@ impl Rgb {
     }
 }
 
-impl From<ghostty_vt_sys::GhosttyColorRgb> for Rgb {
-    fn from(c: ghostty_vt_sys::GhosttyColorRgb) -> Self {
-        Self::new(c.r, c.g, c.b)
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum VtError {
     #[error("vt operation failed with code {0}")]
     Backend(i32),
-}
-
-pub fn vt_build_id() -> &'static str {
-    ghostty_vt_sys::SWARMOO_VT_BUILD_ID
-}
-
-pub fn has_libghostty_vt() -> bool {
-    ghostty_vt_sys::HAS_LIBGHOSTTY_VT
 }
 
 pub fn format_plain_active_screen(term: &Terminal) -> String {

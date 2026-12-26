@@ -1,16 +1,16 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use swarmoo_core::{
     BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage,
-    ConfigPatch, EngineKind, InboxCategory, InboxItem, InboxScope, JrpgTheme, Locale, ModelSlot,
-    PaseoMode, PowEvidence, Project, ProjectSpec, PromptRecord, SafetyMode, SearchHit, TaskSpec,
-    TaskStatus, WorkspaceSnapshot, i18n,
+    ConfigPatch, EngineKind, InboxCategory, InboxItem, InboxScope, IpcEvent, IpcRequest,
+    IpcResponse, JrpgTheme, Locale, ModelSlot, PaseoMode, PowEvidence, Project, ProjectSpec,
+    PromptRecord, SafetyMode, SearchHit, TaskSpec, TaskStatus, WorkspaceSnapshot, i18n,
 };
-use swarmoo_core::IpcRequest;
 
 use crate::assets::BubbleKind;
 use crate::jrpg::{BubbleMessage, MapHit};
+use crate::terminal::{DEFAULT_MAX_SCROLLBACK, TerminalCanvasState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavTab {
@@ -70,6 +70,89 @@ pub struct KanbanColumns<'a> {
     pub escalated: Vec<&'a BlackboardTask>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FormDrafts {
+    pub proj_name: String,
+    pub proj_repo: String,
+    pub proj_theme: Option<JrpgTheme>,
+    pub proj_safety: Option<SafetyMode>,
+    pub paseo_goal: String,
+    pub paseo_mode: Option<PaseoMode>,
+    pub template_path: String,
+    pub template_repo: String,
+    pub bot_engine: Option<EngineKind>,
+    pub bot_role: Option<BotRole>,
+    pub bot_slot: Option<ModelSlot>,
+    pub chat_input: String,
+    pub channel_input: String,
+    pub inbox_note: String,
+    pub task_title: String,
+    pub pow_cmd: String,
+    pub pow_summary: String,
+    pub pow_diff: String,
+    pub bb_namespace: String,
+    pub bb_key: String,
+    pub bb_version: String,
+    pub bb_value: String,
+    pub bb_search_query: String,
+    pub prompt_role: String,
+    pub prompt_content: String,
+    pub prompt_zip_path: String,
+    pub prompt_backup_name: String,
+    pub remote_password: String,
+    pub api_base_url: String,
+    pub api_model: String,
+    pub api_key_env: String,
+    pub hook_cmd: String,
+    pub hook_args: String,
+    pub hook_pct: String,
+    pub hook_window: String,
+    pub hook_cooldown: String,
+}
+
+impl Default for FormDrafts {
+    fn default() -> Self {
+        Self {
+            proj_name: String::new(),
+            proj_repo: String::new(),
+            proj_theme: None,
+            proj_safety: None,
+            paseo_goal: String::new(),
+            paseo_mode: None,
+            template_path: String::new(),
+            template_repo: String::new(),
+            bot_engine: None,
+            bot_role: None,
+            bot_slot: None,
+            chat_input: String::new(),
+            channel_input: String::new(),
+            inbox_note: String::new(),
+            task_title: String::new(),
+            pow_cmd: "cargo test".into(),
+            pow_summary: String::new(),
+            pow_diff: String::new(),
+            bb_namespace: "project:default".into(),
+            bb_key: String::new(),
+            bb_version: "0".into(),
+            bb_value: "{}".into(),
+            bb_search_query: String::new(),
+            prompt_role: "worker".into(),
+            prompt_content: String::new(),
+            prompt_zip_path: String::new(),
+            prompt_backup_name: String::new(),
+            remote_password: String::new(),
+            api_base_url: String::new(),
+            api_model: String::new(),
+            api_key_env: String::new(),
+            hook_cmd: String::new(),
+            hook_args: String::new(),
+            hook_pct: "10".into(),
+            hook_window: "5h".into(),
+            hook_cooldown: "300".into(),
+        }
+    }
+}
+
 pub struct GuiController {
     pub snapshot: WorkspaceSnapshot,
     pub locale: Locale,
@@ -87,6 +170,8 @@ pub struct GuiController {
     pub status_banner: Option<String>,
     pub connection_status: String,
     pub anim_tick: u64,
+    pub drafts: FormDrafts,
+    pub terminals: HashMap<String, TerminalCanvasState>,
     pending_requests: VecDeque<IpcRequest>,
 }
 
@@ -115,7 +200,147 @@ impl GuiController {
             status_banner: None,
             connection_status: "connecting".into(),
             anim_tick: 0,
+            drafts: FormDrafts::default(),
+            terminals: HashMap::new(),
             pending_requests: VecDeque::new(),
+        }
+    }
+
+    /// Applies an incoming live `IpcEvent` from the Daemon directly to headless GUI state,
+    /// updating per-Bot `TerminalCanvasState` replicas, statuses, chat, and refresh cascades.
+    pub fn apply_event(&mut self, ev: IpcEvent) {
+        match &ev {
+            IpcEvent::PtySnapshot {
+                bot_id, cols, rows, ..
+            } => {
+                self.terminals
+                    .entry(bot_id.clone())
+                    .or_insert_with(|| {
+                        TerminalCanvasState::new(*cols, *rows, DEFAULT_MAX_SCROLLBACK)
+                    })
+                    .apply_event(&ev);
+            }
+            IpcEvent::PtyOutput { bot_id, .. } => {
+                self.terminals
+                    .entry(bot_id.clone())
+                    .or_insert_with(|| TerminalCanvasState::new(80, 24, DEFAULT_MAX_SCROLLBACK))
+                    .apply_event(&ev);
+            }
+            IpcEvent::BotStateChanged { bot_id, state } => {
+                self.apply_bot_state(bot_id, *state);
+            }
+            IpcEvent::InboxUpdated { .. } => {
+                self.refresh_snapshot();
+            }
+            IpcEvent::ChatMessageAdded(msg) => {
+                self.push_chat_message(msg.clone());
+            }
+        }
+    }
+
+    /// Applies a typed `IpcResponse` correlated with its originating `IpcRequest`,
+    /// updating controller data, form drafts, status banners, and follow-up refresh requests.
+    pub fn apply_response(&mut self, request: IpcRequest, response: IpcResponse) {
+        match response {
+            IpcResponse::Snapshot(snap) => {
+                self.apply_snapshot(snap);
+            }
+            IpcResponse::ChatMessages(msgs) => {
+                self.chat_messages = msgs;
+            }
+            IpcResponse::ChatMessage(_) => {
+                if let IpcRequest::ChatPost {
+                    project_id,
+                    channel_id,
+                    ..
+                } = request
+                {
+                    self.enqueue(IpcRequest::ChatList {
+                        project_id,
+                        channel_id,
+                        limit: 200,
+                    });
+                }
+            }
+            IpcResponse::Prompts(list) => {
+                if let Some(first) = list.first()
+                    && self.drafts.prompt_content.is_empty()
+                {
+                    self.drafts.prompt_role = first.role.clone();
+                    self.drafts.prompt_content = first.content.clone();
+                }
+                self.prompts = list;
+                if matches!(request, IpcRequest::PromptRollback { .. }) {
+                    self.status_banner = Some("ok: prompt rollback applied".into());
+                }
+            }
+            IpcResponse::Prompt(rec) => {
+                self.status_banner = Some(format!("ok: prompt `{}` updated", rec.role));
+                self.list_prompts();
+            }
+            IpcResponse::BackupResult { backup } => {
+                self.drafts.prompt_backup_name = backup.clone();
+                self.status_banner = Some(format!("ok: imported (backup={backup})"));
+                self.list_prompts();
+            }
+            IpcResponse::BlackboardEntry(entry) => {
+                if let Some(entry) = entry {
+                    self.drafts.bb_version = entry.version.to_string();
+                    self.drafts.bb_value = entry.value_json.clone();
+                    self.last_bb_entry = Some(entry);
+                } else {
+                    self.last_bb_entry = None;
+                    self.status_banner = Some("bb_get: not found".into());
+                }
+            }
+            IpcResponse::SearchHits(hits) => {
+                self.search_hits = hits;
+            }
+            IpcResponse::Project(_)
+            | IpcResponse::Bot(_)
+            | IpcResponse::InboxItem(_)
+            | IpcResponse::Task(_)
+            | IpcResponse::PaseoStarted(_)
+            | IpcResponse::Config(_)
+            | IpcResponse::RemoteStatus(_)
+            | IpcResponse::Quota(_)
+            | IpcResponse::Sleepytoken(_) => {
+                self.status_banner = Some(format!("ok: {}", response.to_payload_json()));
+                self.refresh_snapshot();
+            }
+            IpcResponse::Ack { message } => {
+                if matches!(request, IpcRequest::BotTeardown { .. }) {
+                    self.refresh_snapshot();
+                }
+                if !matches!(
+                    request,
+                    IpcRequest::PtyAttach { .. }
+                        | IpcRequest::PtyInput { .. }
+                        | IpcRequest::PtyResize { .. }
+                        | IpcRequest::Ping
+                        | IpcRequest::SubscribeEvents
+                ) {
+                    self.status_banner = Some(format!("ok: {message}"));
+                }
+            }
+            IpcResponse::PathResult { path } => {
+                self.status_banner = Some(format!("ok: {}", path.display()));
+            }
+            IpcResponse::InboxItems(_) => {}
+            IpcResponse::CasConflict {
+                current_version,
+                current_value_json,
+            } => {
+                self.status_banner = Some(format!(
+                    "CAS conflict (version={current_version}): {current_value_json}"
+                ));
+            }
+            IpcResponse::ShimVerdict { allow, reason, .. } => {
+                self.status_banner = Some(format!("shim allow={allow}: {reason:?}"));
+            }
+            IpcResponse::Error { code, message } => {
+                self.status_banner = Some(format!("{code}: {message}"));
+            }
         }
     }
 
@@ -146,6 +371,8 @@ impl GuiController {
     pub fn apply_bot_state(&mut self, bot_id: &str, state: BotState) {
         if let Some(bot) = self.snapshot.bots.iter_mut().find(|b| b.id == bot_id) {
             bot.state = state;
+        } else {
+            self.refresh_snapshot();
         }
     }
 

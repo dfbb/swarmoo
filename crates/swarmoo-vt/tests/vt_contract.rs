@@ -7,12 +7,9 @@ use swarmoo_vt::{
 };
 
 #[test]
-fn zigless_backend_exposes_consistent_api() {
+fn vte_backend_exposes_consistent_api() {
     let mut term = Terminal::new(40, 10, 100);
-    #[cfg(not(has_libghostty_vt))]
     assert_eq!(term.backend_name(), "vte");
-    #[cfg(has_libghostty_vt)]
-    assert_eq!(term.backend_name(), "libghostty-vt");
 
     term.feed(b"hello");
     let frame = term.render_frame();
@@ -140,4 +137,35 @@ fn ten_thousand_line_scrollback_renders_well_under_50ms() {
             "render_frame at offset {offset} took {elapsed:?}"
         );
     }
+}
+
+#[test]
+fn client_terminal_rebuilds_cleanly_on_snapshot_and_syncs_key_encoder() {
+    let mut client = swarmoo_vt::ClientTerminal::new(40, 10, 100);
+    client.apply_output(b"old-line-1\r\nold-line-2\r\n");
+    client.scroll_by(1);
+    client.apply_snapshot(40, 10, b"\x1b[?1h\x1b[?2004hfresh-replay");
+    assert_eq!(client.scroll_offset(), 0);
+    assert!(
+        client
+            .terminal()
+            .format_plain_active_screen()
+            .contains("fresh-replay")
+    );
+    assert!(
+        !client
+            .terminal()
+            .format_plain_active_screen()
+            .contains("old-line-1")
+    );
+    assert_eq!(
+        client.encode_key(&KeyInput {
+            action: KeyAction::Press,
+            key: KeyCode::Up,
+            mods: Mods::default(),
+            utf8: String::new(),
+        }),
+        b"\x1bOA"
+    );
+    assert_eq!(client.encode_paste("abc"), b"\x1b[200~abc\x1b[201~");
 }

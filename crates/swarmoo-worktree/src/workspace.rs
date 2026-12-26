@@ -33,6 +33,20 @@ impl WorkspaceConfig {
             Err(err) => Err(WorktreeError::Io(err)),
         }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.env_files.is_empty()
+            && self.readonly_mounts.is_empty()
+            && self.cache_links.is_empty()
+            && self.write_allowlist.is_empty()
+    }
+
+    pub fn save_to_repo(&self, repo_root: &Path) -> Result<PathBuf, WorktreeError> {
+        let path = repo_root.join(WORKSPACE_YAML_FILE);
+        let yaml = serde_yaml::to_string(self)?;
+        fs::write(&path, yaml)?;
+        Ok(path)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

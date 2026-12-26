@@ -13,7 +13,6 @@ pub use crate::rotation::{
 };
 
 pub const HOT_TOKEN_BUDGET: usize = 1_500;
-const MAX_SCAN_RECORDS: usize = 500;
 const MAX_REPO_FILE_BYTES: u64 = 512 * 1024;
 
 pub type Result<T> = std::result::Result<T, MemoryError>;
@@ -245,19 +244,17 @@ pub fn search_warm(
 
     if hits.len() < limit {
         let ns = project_namespace(project_id);
-        for entry in store.list_blackboard(&ns, None)? {
-            let combined = format!("{} {}", entry.key, entry.value_json);
-            if matches_all_terms(&combined, &terms) {
-                hits.push(SearchHit {
-                    id: format!("{ns}#{}", entry.key),
-                    tier: MemoryTier::Warm,
-                    ref_key: format!("{ns}/{}@v{}", entry.key, entry.version),
-                    snippet: make_snippet(&entry.value_json, &terms, 200),
-                    score: 0.5,
-                });
-                if hits.len() >= limit {
-                    return Ok(hits);
-                }
+        let remaining = limit - hits.len();
+        for entry in store.search_blackboard_terms(&ns, &terms, remaining)? {
+            hits.push(SearchHit {
+                id: format!("{ns}#{}", entry.key),
+                tier: MemoryTier::Warm,
+                ref_key: format!("{ns}/{}@v{}", entry.key, entry.version),
+                snippet: make_snippet(&entry.value_json, &terms, 200),
+                score: 0.5,
+            });
+            if hits.len() >= limit {
+                return Ok(hits);
             }
         }
     }
@@ -332,36 +329,33 @@ pub fn search_cold(
         .collect();
 
     if hits.len() < limit {
-        for msg in store.list_project_chat_messages(project_id, MAX_SCAN_RECORDS)? {
-            if matches_all_terms(&msg.content, &terms) {
-                hits.push(SearchHit {
-                    id: format!("chat:{}", msg.id),
-                    tier: MemoryTier::Cold,
-                    ref_key: format!("chat/{}/{}", msg.channel_id, msg.id),
-                    snippet: make_snippet(&msg.content, &terms, max_snippet_chars),
-                    score: 0.8,
-                });
-                if hits.len() >= limit {
-                    return Ok(hits);
-                }
+        let remaining = limit - hits.len();
+        for msg in store.search_project_chat_terms(project_id, &terms, remaining)? {
+            hits.push(SearchHit {
+                id: format!("chat:{}", msg.id),
+                tier: MemoryTier::Cold,
+                ref_key: format!("chat/{}/{}", msg.channel_id, msg.id),
+                snippet: make_snippet(&msg.content, &terms, max_snippet_chars),
+                score: 0.8,
+            });
+            if hits.len() >= limit {
+                return Ok(hits);
             }
         }
     }
 
     if hits.len() < limit {
-        for entry in store.list_cost_entries(Some(project_id), MAX_SCAN_RECORDS)? {
-            let combined = format!("{} {} {}", entry.bot_id, entry.reason, entry.est_usage_json);
-            if matches_all_terms(&combined, &terms) {
-                hits.push(SearchHit {
-                    id: format!("audit:{}", entry.id),
-                    tier: MemoryTier::Cold,
-                    ref_key: format!("audit/{}/{}", entry.bot_id, entry.id),
-                    snippet: make_snippet(&entry.reason, &terms, max_snippet_chars),
-                    score: 0.9,
-                });
-                if hits.len() >= limit {
-                    break;
-                }
+        let remaining = limit - hits.len();
+        for entry in store.search_cost_terms(project_id, &terms, remaining)? {
+            hits.push(SearchHit {
+                id: format!("audit:{}", entry.id),
+                tier: MemoryTier::Cold,
+                ref_key: format!("audit/{}/{}", entry.bot_id, entry.id),
+                snippet: make_snippet(&entry.reason, &terms, max_snippet_chars),
+                score: 0.9,
+            });
+            if hits.len() >= limit {
+                break;
             }
         }
     }

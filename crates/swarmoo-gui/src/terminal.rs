@@ -4,16 +4,14 @@ use egui::{
 };
 use swarmoo_core::IpcEvent;
 use swarmoo_vt::{
-    CursorStyle, KeyAction, KeyCode, KeyEncoder, KeyInput, Mods, RenderFrame, Rgb, Terminal,
-    UnderlineStyle, encode_paste_with_mode,
+    ClientTerminal, CursorStyle, KeyAction, KeyCode, KeyInput, Mods, RenderFrame, Rgb,
+    UnderlineStyle,
 };
 
 pub const DEFAULT_MAX_SCROLLBACK: usize = 12_000;
 
 pub struct TerminalCanvasState {
-    term: Terminal,
-    max_scrollback: usize,
-    key_encoder: KeyEncoder,
+    client: ClientTerminal,
     sel_anchor: Option<(u16, usize)>,
     ime_preedit: Option<String>,
     pub has_focus: bool,
@@ -27,12 +25,8 @@ pub struct TerminalCanvasOutput {
 
 impl TerminalCanvasState {
     pub fn new(cols: u16, rows: u16, max_scrollback: usize) -> Self {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
         Self {
-            term: Terminal::new(cols, rows, max_scrollback),
-            max_scrollback,
-            key_encoder: KeyEncoder::new(),
+            client: ClientTerminal::new(cols, rows, max_scrollback),
             sel_anchor: None,
             ime_preedit: None,
             has_focus: false,
@@ -40,38 +34,31 @@ impl TerminalCanvasState {
     }
 
     pub fn cols(&self) -> u16 {
-        self.term.cols()
+        self.client.cols()
     }
 
     pub fn rows(&self) -> u16 {
-        self.term.rows()
+        self.client.rows()
     }
 
     pub fn scrollback_len(&self) -> usize {
-        self.term.scrollback_len()
+        self.client.scrollback_len()
     }
 
     pub fn scroll_offset(&self) -> usize {
-        self.term.scroll_offset()
+        self.client.scroll_offset()
     }
 
     pub fn set_scroll_offset(&mut self, offset: usize) {
-        self.term.set_scroll_offset(offset);
+        self.client.set_scroll_offset(offset);
     }
 
     pub fn scroll_by(&mut self, delta_lines: isize) {
-        let cur = self.term.scroll_offset() as isize;
-        let max = self.term.scrollback_len() as isize;
-        let next = (cur + delta_lines).clamp(0, max) as usize;
-        self.term.set_scroll_offset(next);
+        self.client.scroll_by(delta_lines);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
-        if cols != self.term.cols() || rows != self.term.rows() {
-            self.term.resize(cols, rows);
-        }
+        self.client.resize(cols, rows);
     }
 
     pub fn apply_event(&mut self, event: &IpcEvent) {
@@ -82,16 +69,11 @@ impl TerminalCanvasState {
                 vt_replay,
                 ..
             } => {
-                let mut fresh = Terminal::new((*cols).max(1), (*rows).max(1), self.max_scrollback);
-                fresh.feed(vt_replay);
-                fresh.set_scroll_offset(0);
-                self.term = fresh;
+                self.client.apply_snapshot(*cols, *rows, vt_replay);
                 self.sel_anchor = None;
-                self.key_encoder.sync_from_terminal(&self.term);
             }
             IpcEvent::PtyOutput { data, .. } => {
-                self.term.feed(data);
-                self.key_encoder.sync_from_terminal(&self.term);
+                self.client.apply_output(data);
             }
             _ => {}
         }
@@ -99,23 +81,26 @@ impl TerminalCanvasState {
 
     pub fn begin_selection(&mut self, col: u16, viewport_row: usize) {
         self.sel_anchor = Some((col, viewport_row));
-        self.term
+        self.client
+            .terminal_mut()
             .set_selection((col, viewport_row), (col, viewport_row));
     }
 
     pub fn update_selection(&mut self, col: u16, viewport_row: usize) {
         if let Some(anchor) = self.sel_anchor {
-            self.term.set_selection(anchor, (col, viewport_row));
+            self.client
+                .terminal_mut()
+                .set_selection(anchor, (col, viewport_row));
         }
     }
 
     pub fn clear_selection(&mut self) {
         self.sel_anchor = None;
-        self.term.clear_selection();
+        self.client.terminal_mut().clear_selection();
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let s = self.term.selected_text();
+        let s = self.client.terminal().selected_text();
         if s.is_empty() { None } else { Some(s) }
     }
 
@@ -145,16 +130,15 @@ impl TerminalCanvasState {
     }
 
     pub fn encode_key(&mut self, input: &KeyInput) -> Vec<u8> {
-        self.key_encoder.sync_from_terminal(&self.term);
-        self.key_encoder.encode(input)
+        self.client.encode_key(input)
     }
 
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
-        encode_paste_with_mode(text, self.term.bracketed_paste_mode())
+        self.client.encode_paste(text)
     }
 
     pub fn render_frame(&mut self) -> RenderFrame {
-        self.term.render_frame()
+        self.client.render_frame()
     }
 }
 

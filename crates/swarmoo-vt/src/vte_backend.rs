@@ -739,14 +739,7 @@ impl Terminal {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        #[cfg(has_libghostty_vt)]
-        {
-            "libghostty-vt"
-        }
-        #[cfg(not(has_libghostty_vt))]
-        {
-            "vte"
-        }
+        "vte"
     }
 
     pub fn cols(&self) -> u16 {

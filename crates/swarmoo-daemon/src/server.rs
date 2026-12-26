@@ -39,7 +39,7 @@ pub async fn run_server_loop(
                 }
             }
             _ = tick.tick() => {
-                let _ = core.dispatch_next_event(Utc::now().timestamp()).await;
+                core.tick(Utc::now().timestamp()).await;
             }
             accepted = listener.accept() => {
                 let Ok(stream) = accepted else {
@@ -57,87 +57,64 @@ pub async fn run_server_loop(
 }
 
 async fn handle_connection(core: Arc<DaemonCore>, mut stream: swarmoo_core::IpcStream) {
-    while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
-        if let IpcRequest::PtyAttach { bot_id, cols, rows } = req {
-            handle_pty_stream(core, stream, bot_id, cols, rows).await;
-            return;
-        }
-        let resp = core.handle_request(req).await;
-        if write_frame(&mut stream, &resp).await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn handle_pty_stream(
-    core: Arc<DaemonCore>,
-    mut stream: swarmoo_core::IpcStream,
-    mut active_bot_id: String,
-    cols: u16,
-    rows: u16,
-) {
     let mut rx = core.subscribe_events();
-    let snap = core.pty_snapshot_event(&active_bot_id, cols, rows);
-    let resp = if snap.is_some() {
-        IpcResponse::Ok(serde_json::json!({ "attached": active_bot_id }))
-    } else {
-        IpcResponse::Error {
-            code: "not_found".into(),
-            message: format!("no active PTY for {active_bot_id}"),
-        }
-    };
-    if write_frame(&mut stream, &IpcFrame::Response(resp))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    if let Some(ev) = snap
-        && write_frame(&mut stream, &IpcFrame::Event(ev))
-            .await
-            .is_err()
-    {
-        return;
-    }
+    let mut subscribed = false;
+    let mut active_bot_id: Option<String> = None;
+
     loop {
         tokio::select! {
-            incoming = read_frame::<_, IpcRequest>(&mut stream) => {
+            incoming = read_frame::<_, IpcFrame>(&mut stream) => {
                 match incoming {
-                    Ok(Some(IpcRequest::PtyAttach { bot_id, cols, rows })) => {
-                        active_bot_id = bot_id;
-                        let snap = core.pty_snapshot_event(&active_bot_id, cols, rows);
-                        let resp = if snap.is_some() {
-                            IpcResponse::Ok(serde_json::json!({ "attached": active_bot_id }))
-                        } else {
-                            IpcResponse::Error {
-                                code: "not_found".into(),
-                                message: format!("no active PTY for {active_bot_id}"),
+                    Ok(Some(IpcFrame::Request { id, req })) => {
+                        match req {
+                            IpcRequest::SubscribeEvents => {
+                                subscribed = true;
+                                let resp = IpcResponse::ack("subscribed");
+                                if write_frame(&mut stream, &IpcFrame::Response { id, resp }).await.is_err() {
+                                    break;
+                                }
                             }
-                        };
-                        if write_frame(&mut stream, &IpcFrame::Response(resp)).await.is_err() {
-                            break;
-                        }
-                        if let Some(ev) = snap
-                            && write_frame(&mut stream, &IpcFrame::Event(ev)).await.is_err()
-                        {
-                            break;
+                            IpcRequest::PtyAttach { bot_id, cols, rows } => {
+                                subscribed = true;
+                                active_bot_id = Some(bot_id.clone());
+                                let snap = core.pty_snapshot_event(&bot_id, cols, rows);
+                                let resp = if snap.is_some() {
+                                    IpcResponse::ack(format!("attached:{bot_id}"))
+                                } else {
+                                    IpcResponse::Error {
+                                        code: "not_found".into(),
+                                        message: format!("no active PTY for {bot_id}"),
+                                    }
+                                };
+                                if write_frame(&mut stream, &IpcFrame::Response { id, resp }).await.is_err() {
+                                    break;
+                                }
+                                if let Some(ev) = snap
+                                    && write_frame(&mut stream, &IpcFrame::Event(ev)).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            other => {
+                                let resp = core.handle_request(other).await;
+                                if write_frame(&mut stream, &IpcFrame::Response { id, resp }).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    Ok(Some(req)) => {
-                        let r = core.handle_request(req).await;
-                        if write_frame(&mut stream, &IpcFrame::Response(r)).await.is_err() {
-                            break;
-                        }
-                    }
+                    Ok(Some(_)) => {}
                     _ => break,
                 }
             }
-            event = rx.recv() => {
+            event = rx.recv(), if subscribed => {
                 match event {
                     Ok(ev) => {
                         let relevant = match &ev {
                             IpcEvent::PtyOutput { bot_id: id, .. }
-                            | IpcEvent::PtySnapshot { bot_id: id, .. } => id == &active_bot_id,
+                            | IpcEvent::PtySnapshot { bot_id: id, .. } => {
+                                active_bot_id.as_deref() == Some(id.as_str())
+                            }
                             _ => true,
                         };
                         if relevant && write_frame(&mut stream, &IpcFrame::Event(ev)).await.is_err() {

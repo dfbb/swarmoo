@@ -64,10 +64,15 @@ async fn spawn_mock_ipc(
             let recorded = Arc::clone(&recorded_clone);
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
-                while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
+                while let Ok(Some(swarmoo_core::IpcFrame::Request { id, req })) =
+                    read_frame::<_, swarmoo_core::IpcFrame>(&mut stream).await
+                {
                     recorded.lock().unwrap().push(req.clone());
                     let resp = handler(req);
-                    if write_frame(&mut stream, &resp).await.is_err() {
+                    if write_frame(&mut stream, &swarmoo_core::IpcFrame::Response { id, resp })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -132,23 +137,43 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
     let (_dir, paths) = test_paths();
     let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
         IpcRequest::BbGet { namespace, key } => {
-            IpcResponse::Ok(json!({ "namespace": namespace, "key": key, "version": 3 }))
+            IpcResponse::BlackboardEntry(Some(swarmoo_core::BlackboardEntry {
+                namespace,
+                key,
+                version: 3,
+                value_json: "{}".into(),
+                updated_by: "bot-42".into(),
+                updated_at: 1,
+            }))
         }
-        IpcRequest::BbCasSet { expected_version, .. } => {
-            IpcResponse::Ok(json!({ "version": expected_version + 1 }))
-        }
-        IpcRequest::BbSearch { query, .. } => {
-            IpcResponse::Ok(json!([{ "id": "hit-1", "query": query }]))
-        }
-        IpcRequest::InboxSend(_) => IpcResponse::Ok(json!({ "item_id": "inbox-1" })),
+        IpcRequest::BbCasSet {
+            namespace,
+            key,
+            expected_version,
+            value_json,
+            updated_by,
+        } => IpcResponse::BlackboardEntry(Some(swarmoo_core::BlackboardEntry {
+            namespace,
+            key,
+            version: expected_version + 1,
+            value_json,
+            updated_by,
+            updated_at: 2,
+        })),
+        IpcRequest::BbSearch { query, .. } => IpcResponse::SearchHits(vec![swarmoo_core::SearchHit {
+            id: "hit-1".into(),
+            tier: swarmoo_core::MemoryTier::Warm,
+            ref_key: query,
+            snippet: "matched".into(),
+            score: 1.0,
+        }]),
+        IpcRequest::InboxSend(_) => IpcResponse::ack("inbox-1"),
         IpcRequest::InboxResolve { item_id, approved, .. } => {
-            IpcResponse::Ok(json!({ "item_id": item_id, "approved": approved }))
+            IpcResponse::ack(format!("{item_id}:{approved}"))
         }
-        IpcRequest::ChatPost { channel_id, .. } => {
-            IpcResponse::Ok(json!({ "msg_id": "msg-1", "channel_id": channel_id }))
-        }
+        IpcRequest::ChatPost { channel_id, .. } => IpcResponse::ack(format!("msg-1:{channel_id}")),
         IpcRequest::TaskSubmitPow { task_id, .. } => {
-            IpcResponse::Ok(json!({ "task_id": task_id, "status": "ready_for_review" }))
+            IpcResponse::ack(format!("{task_id}:ready_for_review"))
         }
         other => IpcResponse::Error {
             code: "unexpected".into(),
@@ -286,7 +311,7 @@ async fn tools_call_surfaces_cas_conflict_ipc_error_and_jsonrpc_errors_faithfull
             code: "pow_missing".into(),
             message: "commands required".into(),
         },
-        _ => IpcResponse::Ok(json!({})),
+        _ => IpcResponse::ack("ok"),
     })
     .await;
 

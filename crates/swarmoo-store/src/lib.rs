@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue};
 use swarmoo_core::{
     BlackboardEntry, BlackboardTask, Bot, BotState, ChatMessage, InboxItem, InboxStatus,
     LedgerBucket, LedgerSummary, MemoryTier, Project, ScheduledEvent, SearchHit,
@@ -26,7 +26,7 @@ use crate::codec::{enum_to_str, opt_str_to_enum, str_to_enum};
 pub use crate::error::{Result, StoreError};
 pub use crate::queue::{EnqueueResult, EventNew};
 pub use crate::records::{CostLedgerEntry, LedgerReport, MemoryEntry, UsageTotals, escape_fts5_query};
-use crate::writer::{GroupCommitWriter, WriteOp, row_to_event, row_to_inbox_item};
+use crate::writer::{GroupCommitWriter, row_to_event, row_to_inbox_item};
 
 const DEFAULT_READ_POOL_SIZE: usize = 4;
 
@@ -89,7 +89,7 @@ impl SwarmooStore {
     }
 
     pub async fn flush(&self) -> Result<()> {
-        self.writer.submit_unit(WriteOp::Flush).await
+        self.writer.write(|_| Ok(())).await
     }
 
     fn reader(&self) -> parking_lot::MutexGuard<'_, Connection> {
@@ -101,7 +101,9 @@ impl SwarmooStore {
     }
 
     pub async fn upsert_project(&self, project: Project) -> Result<()> {
-        self.writer.submit_unit(WriteOp::UpsertProject(project)).await
+        self.writer
+            .write(move |tx| writer::upsert_project(tx, &project))
+            .await
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
@@ -130,15 +132,15 @@ impl SwarmooStore {
     }
 
     pub async fn upsert_bot(&self, bot: Bot) -> Result<()> {
-        self.writer.submit_unit(WriteOp::UpsertBot(bot)).await
+        self.writer
+            .write(move |tx| writer::upsert_bot(tx, &bot))
+            .await
     }
 
     pub async fn update_bot_state(&self, bot_id: &str, state: BotState) -> Result<()> {
+        let bot_id = bot_id.to_owned();
         self.writer
-            .submit_unit(WriteOp::UpdateBotState {
-                bot_id: bot_id.to_owned(),
-                state,
-            })
+            .write(move |tx| writer::update_bot_state(tx, &bot_id, state))
             .await
     }
 
@@ -183,7 +185,7 @@ impl SwarmooStore {
 
     pub async fn append_chat_message(&self, msg: ChatMessage) -> Result<()> {
         self.writer
-            .submit_unit(WriteOp::AppendChatMessage(msg))
+            .write(move |tx| writer::append_chat_message(tx, &msg))
             .await
     }
 
@@ -243,15 +245,15 @@ impl SwarmooStore {
     }
 
     pub async fn insert_inbox_item(&self, item: InboxItem) -> Result<()> {
-        self.writer.submit_unit(WriteOp::InsertInboxItem(item)).await
+        self.writer
+            .write(move |tx| writer::insert_inbox_item(tx, &item))
+            .await
     }
 
     pub async fn resolve_inbox_item(&self, id: &str, status: InboxStatus) -> Result<InboxItem> {
+        let id = id.to_owned();
         self.writer
-            .submit_inbox(WriteOp::ResolveInboxItem {
-                id: id.to_owned(),
-                status,
-            })
+            .write(move |tx| writer::resolve_inbox_item(tx, &id, status))
             .await
     }
 
@@ -319,13 +321,20 @@ impl SwarmooStore {
         updated_by: &str,
     ) -> Result<CasResult> {
         validate_namespace(namespace)?;
+        let namespace = namespace.to_owned();
+        let key = key.to_owned();
+        let value_json = value_json.to_owned();
+        let updated_by = updated_by.to_owned();
         self.writer
-            .submit_cas(WriteOp::CasSetBlackboard {
-                namespace: namespace.to_owned(),
-                key: key.to_owned(),
-                expected_version,
-                value_json: value_json.to_owned(),
-                updated_by: updated_by.to_owned(),
+            .write(move |tx| {
+                writer::cas_set_blackboard(
+                    tx,
+                    &namespace,
+                    &key,
+                    expected_version,
+                    &value_json,
+                    &updated_by,
+                )
             })
             .await
     }
@@ -380,28 +389,139 @@ impl SwarmooStore {
         Ok(out)
     }
 
+    pub fn search_blackboard_terms(
+        &self,
+        namespace: &str,
+        terms: &[String],
+        limit: usize,
+    ) -> Result<Vec<BlackboardEntry>> {
+        validate_namespace(namespace)?;
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT namespace, key, version, value_json, updated_by, updated_at
+             FROM blackboard_entries
+             WHERE namespace = ?1",
+        );
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(terms.len() + 2);
+        bind.push(SqlValue::Text(namespace.to_owned()));
+        for (idx, term) in terms.iter().enumerate() {
+            let p = idx + 2;
+            sql.push_str(&format!(
+                " AND LOWER(key || ' ' || value_json) LIKE ?{p} ESCAPE '\\'"
+            ));
+            bind.push(SqlValue::Text(escape_like_contains(term)));
+        }
+        let lim_p = terms.len() + 2;
+        sql.push_str(&format!(" ORDER BY key ASC LIMIT ?{lim_p}"));
+        bind.push(SqlValue::Integer(limit as i64));
+
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), row_to_blackboard_entry)?;
+        rows.map(|r| r.map_err(StoreError::from)).collect()
+    }
+
+    pub fn search_project_chat_terms(
+        &self,
+        project_id: &str,
+        terms: &[String],
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT id, project_id, channel_id, sender_bot_id, priority, content, created_at
+             FROM chat_messages
+             WHERE project_id = ?1",
+        );
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(terms.len() + 2);
+        bind.push(SqlValue::Text(project_id.to_owned()));
+        for (idx, term) in terms.iter().enumerate() {
+            let p = idx + 2;
+            sql.push_str(&format!(" AND LOWER(content) LIKE ?{p} ESCAPE '\\'"));
+            bind.push(SqlValue::Text(escape_like_contains(term)));
+        }
+        let lim_p = terms.len() + 2;
+        sql.push_str(&format!(" ORDER BY created_at DESC, id ASC LIMIT ?{lim_p}"));
+        bind.push(SqlValue::Integer(limit as i64));
+
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok(ChatMessage {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                channel_id: r.get(2)?,
+                sender_bot_id: r.get(3)?,
+                priority: r.get(4)?,
+                content: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        rows.map(|r| r.map_err(StoreError::from)).collect()
+    }
+
+    pub fn search_cost_terms(
+        &self,
+        project_id: &str,
+        terms: &[String],
+        limit: usize,
+    ) -> Result<Vec<CostLedgerEntry>> {
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT id, project_id, bot_id, role, engine, model_slot,
+                    duration_ms, turns, est_usage_json, reason, created_at
+             FROM cost_ledger
+             WHERE project_id = ?1",
+        );
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(terms.len() + 2);
+        bind.push(SqlValue::Text(project_id.to_owned()));
+        for (idx, term) in terms.iter().enumerate() {
+            let p = idx + 2;
+            sql.push_str(&format!(
+                " AND LOWER(bot_id || ' ' || reason || ' ' || est_usage_json) LIKE ?{p} ESCAPE '\\'"
+            ));
+            bind.push(SqlValue::Text(escape_like_contains(term)));
+        }
+        let lim_p = terms.len() + 2;
+        sql.push_str(&format!(" ORDER BY created_at DESC, id ASC LIMIT ?{lim_p}"));
+        bind.push(SqlValue::Integer(limit as i64));
+
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), row_to_cost_entry)?;
+        rows.map(|r| r?).collect()
+    }
+
     pub async fn enqueue_event(&self, event: EventNew) -> Result<EnqueueResult> {
         self.writer
-            .submit_enqueue(WriteOp::EnqueueEvent(event))
+            .write(move |tx| writer::enqueue_event(tx, &event))
             .await
     }
 
     pub async fn dequeue_next_event(&self, now: i64) -> Result<Option<ScheduledEvent>> {
         self.writer
-            .submit_opt_event(WriteOp::DequeueNextEvent { now })
+            .write(move |tx| writer::dequeue_next_event(tx, now))
             .await
     }
 
     pub async fn complete_event(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
         self.writer
-            .submit_unit(WriteOp::CompleteEvent { id: id.to_owned() })
+            .write(move |tx| writer::complete_event(tx, &id))
             .await
     }
 
     pub async fn requeue_event(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
         let changed = self
             .writer
-            .submit_count(WriteOp::RequeueEvent { id: id.to_owned() })
+            .write(move |tx| writer::requeue_event(tx, &id))
             .await?;
         Ok(changed > 0)
     }
@@ -413,19 +533,15 @@ impl SwarmooStore {
         max_attempts: u32,
         base_backoff_secs: i64,
     ) -> Result<ScheduledEvent> {
+        let id = id.to_owned();
         self.writer
-            .submit_event(WriteOp::FailEvent {
-                id: id.to_owned(),
-                now,
-                max_attempts,
-                base_backoff_secs,
-            })
+            .write(move |tx| writer::fail_event(tx, &id, now, max_attempts, base_backoff_secs))
             .await
     }
 
     pub async fn recover_processing_events(&self) -> Result<usize> {
         self.writer
-            .submit_count(WriteOp::RecoverProcessingEvents)
+            .write(|tx| writer::recover_processing_events(tx))
             .await
     }
 
@@ -444,7 +560,9 @@ impl SwarmooStore {
     }
 
     pub async fn record_cost(&self, entry: CostLedgerEntry) -> Result<()> {
-        self.writer.submit_unit(WriteOp::RecordCost(entry)).await
+        self.writer
+            .write(move |tx| writer::record_cost(tx, &entry))
+            .await
     }
 
     pub fn list_cost_entries(
@@ -528,13 +646,14 @@ impl SwarmooStore {
 
     pub async fn upsert_memory_entry(&self, entry: MemoryEntry) -> Result<()> {
         self.writer
-            .submit_unit(WriteOp::UpsertMemoryEntry(entry))
+            .write(move |tx| writer::upsert_memory_entry(tx, &entry))
             .await
     }
 
     pub async fn delete_memory_entry(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
         self.writer
-            .submit_unit(WriteOp::DeleteMemoryEntry { id: id.to_owned() })
+            .write(move |tx| writer::delete_memory_entry(tx, &id))
             .await
     }
 
@@ -605,7 +724,9 @@ impl SwarmooStore {
     }
 
     pub async fn upsert_task(&self, task: BlackboardTask) -> Result<()> {
-        self.writer.submit_unit(WriteOp::UpsertTask(task)).await
+        self.writer
+            .write(move |tx| writer::upsert_task(tx, &task))
+            .await
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<BlackboardTask>> {
@@ -784,6 +905,15 @@ fn accumulate_usage(totals: &mut UsageTotals, usage_json: &str) {
     if let Some(cost) = val.get("estimated_cost_usd").and_then(|v| v.as_f64()) {
         totals.estimated_cost_usd += cost;
     }
+}
+
+fn escape_like_contains(term: &str) -> String {
+    let escaped = term
+        .to_ascii_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
 }
 
 fn row_to_blackboard_entry(r: &Row<'_>) -> rusqlite::Result<BlackboardEntry> {

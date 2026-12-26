@@ -3,24 +3,24 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use swarmoo_cli_adapter::{
     ProfileSpec, SUBMIT_DELAY, StateDetector, build_launch_plan, is_bare_profile_default,
-    plan_injection,
 };
 use swarmoo_core::{
     BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, Config, EngineKind,
     EventStatus, InboxCategory, InboxItem, InboxNew, InboxScope, InboxStatus, IpcEvent,
     IpcRequest, IpcResponse, ModelSlot, ModelTieringConfig, PRIORITY_ADMIN, PRIORITY_HUMAN,
-    PRIORITY_WORKER, PaseoMode, PowEvidence, Project, ProjectSpec, QuotaSnapshot, SafetyMode,
-    SwarmooPaths, TaskSpec, TaskStatus, WorkspaceSnapshot, i18n,
+    PRIORITY_WORKER, PaseoMode, PaseoStartResult, PowEvidence, Project, ProjectSpec, QuotaSnapshot,
+    SafetyMode, SleepytokenTickResult, SwarmooPaths, TaskSpec, TaskStatus, WorkspaceSnapshot, i18n,
 };
 use swarmoo_memory::{
-    DEFAULT_ROTATION_THRESHOLD, HandoffInput, HotContextInput, build_handoff_md,
-    compile_hot_context, evaluate_rotation, search_cold, search_warm,
+    DEFAULT_ROTATION_THRESHOLD, HandoffInput, build_handoff_md, estimate_tokens,
+    evaluate_rotation, search_cold, search_warm,
 };
 use swarmoo_prompts::{
     PromptRegistry, ProjectExportSource, TemplateBotExport, WorkspaceTemplate,
@@ -28,14 +28,16 @@ use swarmoo_prompts::{
 };
 use swarmoo_pty::{PtyOutputMsg, PtySize, PtySpawnOpts};
 use swarmoo_quota::{
-    AccountCandidate, HandoffRequest, OsProbeEnv, ProbeEnv, RateLimitMatcher, ResetHookScheduler,
-    SleepytokenContext, collect_candidates, evaluate_trigger, merge_project_tiering,
-    needs_handoff, probe_all, resolve_slot, select_handoff, validate_tiering,
+    CustomSummarizerClient, HandoffRequest, OsProbeEnv, ProbeEnv, RateLimitMatcher,
+    ResetHookScheduler, SleepytokenContext, collect_candidates, evaluate_trigger,
+    merge_project_tiering, needs_handoff, probe_all, resolve_slot, select_handoff,
+    validate_tiering,
 };
 use swarmoo_store::{
     CasResult, CostLedgerEntry, EventNew, SwarmooStore, bot_namespace, issue_canonical_swarm_id,
     issue_canonical_task_id, issue_task_key, project_namespace, swarm_namespace,
 };
+use swarmoo_tunnel::{DefaultTunnelBackend, TunnelBackend};
 use swarmoo_vt::{OscEvent, Terminal};
 use swarmoo_worktree::{
     CommandContext, CommandVerdict, DEFAULT_SHIM_TOOLS, PolicyMode, WorktreeCreateOptions,
@@ -45,15 +47,17 @@ use swarmoo_worktree::{
 use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 
+use crate::bot_session::{
+    BotRuntime, DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK, DeliverOutcome, deliver_to_session,
+    detect_worktree_branch, discover_handoff_candidates, extract_error_fingerprint,
+    materialize_hot_context_for_bot, maybe_summarize_handoff, release_inhibition,
+    reset_runtime_after_rotation,
+};
 use crate::pty_backend::{NativePtyBackend, PtyBackend, PtySession};
 use crate::remote::RemoteActor;
-use crate::remote_hook::{RemoteContext, RemoteController};
 use crate::service::AntiSleepController;
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
-const DEFAULT_SCROLLBACK: usize = 10_000;
-const DEFAULT_COLS: u16 = 120;
-const DEFAULT_ROWS: u16 = 36;
 
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -61,6 +65,7 @@ pub struct DaemonOptions {
     pub breaker_max_errors: u32,
     pub breaker_max_turns: u32,
     pub breaker_stall_secs: i64,
+    pub context_budget_tokens: usize,
     pub enable_os_inhibit: bool,
 }
 
@@ -71,6 +76,7 @@ impl Default for DaemonOptions {
             breaker_max_errors: 3,
             breaker_max_turns: 40,
             breaker_stall_secs: 300,
+            context_budget_tokens: 100_000,
             enable_os_inhibit: true,
         }
     }
@@ -79,7 +85,8 @@ impl Default for DaemonOptions {
 pub struct DaemonDeps {
     pub pty_backend: Arc<dyn PtyBackend>,
     pub probe_env: Arc<dyn ProbeEnv>,
-    pub remote: Arc<dyn RemoteController>,
+    pub tunnel_backend: Arc<dyn TunnelBackend>,
+    pub remote_bind_addr: Option<String>,
     pub options: DaemonOptions,
 }
 
@@ -88,27 +95,11 @@ impl Default for DaemonDeps {
         Self {
             pty_backend: Arc::new(NativePtyBackend),
             probe_env: Arc::new(OsProbeEnv),
-            remote: Arc::new(RemoteActor::new()),
+            tunnel_backend: Arc::new(DefaultTunnelBackend),
+            remote_bind_addr: None,
             options: DaemonOptions::default(),
         }
     }
-}
-
-struct BotRuntime {
-    session: Box<dyn PtySession>,
-    terminal: Terminal,
-    detector: StateDetector,
-    seq: u64,
-    last_state: BotState,
-    last_error_fingerprint: Option<String>,
-    error_streak: u32,
-    turns: u32,
-    last_progress_ts: i64,
-    read_only: bool,
-    inhibiting: bool,
-    branch: Option<String>,
-    worktree_path: Option<PathBuf>,
-    primary_repo: Option<PathBuf>,
 }
 
 pub struct DaemonCore {
@@ -118,12 +109,14 @@ pub struct DaemonCore {
     prompts: PromptRegistry,
     pty_backend: Arc<dyn PtyBackend>,
     probe_env: Arc<dyn ProbeEnv>,
-    remote: Arc<dyn RemoteController>,
+    remote: Arc<RemoteActor>,
+    summarizer: Option<CustomSummarizerClient>,
     options: DaemonOptions,
     rt_handle: Option<tokio::runtime::Handle>,
     config: Mutex<Config>,
     last_quota: Mutex<QuotaSnapshot>,
     reset_scheduler: Mutex<ResetHookScheduler>,
+    next_session_id: AtomicU64,
     sessions: Mutex<HashMap<String, BotRuntime>>,
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     preempted_bots: Mutex<HashSet<String>>,
@@ -150,6 +143,10 @@ impl DaemonCore {
         let prompts = PromptRegistry::new(paths.clone());
 
         let enable_os_inhibit = deps.options.enable_os_inhibit;
+        let remote = Arc::new(RemoteActor::with_backend(
+            deps.remote_bind_addr,
+            deps.tunnel_backend,
+        ));
         let core = Arc::new(Self {
             paths,
             store,
@@ -157,12 +154,14 @@ impl DaemonCore {
             prompts,
             pty_backend: deps.pty_backend,
             probe_env: deps.probe_env,
-            remote: deps.remote,
+            remote,
+            summarizer: CustomSummarizerClient::new().ok(),
             options: deps.options,
             rt_handle: tokio::runtime::Handle::try_current().ok(),
             config: Mutex::new(config),
             last_quota: Mutex::new(QuotaSnapshot::default()),
             reset_scheduler: Mutex::new(ResetHookScheduler::new()),
+            next_session_id: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             preempted_bots: Mutex::new(HashSet::new()),
@@ -183,18 +182,21 @@ impl DaemonCore {
             if matches!(bot.state, BotState::Done | BotState::Error) {
                 continue;
             }
-            let _ = self
-                .attach_runtime_session(
-                    &bot,
-                    bot.role == BotRole::Reviewer,
-                    bot.worktree_path.clone(),
-                    None,
-                    self.store
-                        .get_project(&bot.project_id)
-                        .ok()
-                        .flatten()
-                        .map(|p| p.primary_repo_path),
-                );
+            let branch = bot
+                .worktree_path
+                .as_deref()
+                .and_then(detect_worktree_branch);
+            let _ = self.attach_runtime_session(
+                &bot,
+                bot.role == BotRole::Reviewer,
+                bot.worktree_path.clone(),
+                branch,
+                self.store
+                    .get_project(&bot.project_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.primary_repo_path),
+            );
         }
     }
 
@@ -219,10 +221,11 @@ impl DaemonCore {
             .map(|r| r.model);
         let account_source_dir =
             self.resolve_account_source_dir(bot.engine, bot.account_profile.as_deref(), None);
-        let session =
+        let (session_id, session) =
             self.spawn_pty_with_profile(bot, &cwd, read_only, account_source_dir, model)?;
 
         let rt = BotRuntime {
+            session_id,
             session,
             terminal: Terminal::new(DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK),
             detector: StateDetector::new(bot.engine),
@@ -230,6 +233,9 @@ impl DaemonCore {
             last_state: bot.state,
             last_error_fingerprint: None,
             error_streak: 0,
+            pending_breaker_reason: None,
+            pending_handoff_reason: None,
+            estimated_tokens: 0,
             turns: 0,
             last_progress_ts: self.now_ts(),
             read_only,
@@ -250,7 +256,7 @@ impl DaemonCore {
         read_only: bool,
         account_source_dir: Option<PathBuf>,
         model: Option<String>,
-    ) -> Result<Box<dyn PtySession>, (String, String)> {
+    ) -> Result<(u64, Arc<dyn PtySession>), (String, String)> {
         let shim_dir = self.paths.shim_dir(&bot.id);
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("swarmoo"));
         let _ = generate_shims(&shim_dir, &exe, &DEFAULT_SHIM_TOOLS);
@@ -276,9 +282,11 @@ impl DaemonCore {
         })
         .map_err(|e| ("adapter_error".into(), e.to_string()))?;
 
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let core_weak = Arc::downgrade(self);
         let bot_id_cb = bot.id.clone();
-        self.pty_backend
+        let session = self
+            .pty_backend
             .spawn(
                 PtySpawnOpts {
                     shell: Some(plan.program),
@@ -294,11 +302,12 @@ impl DaemonCore {
                 },
                 Box::new(move |msg| {
                     if let Some(core) = core_weak.upgrade() {
-                        core.on_pty_output(&bot_id_cb, msg);
+                        core.on_pty_output(&bot_id_cb, session_id, msg);
                     }
                 }),
             )
-            .map_err(|e| ("pty_error".into(), e.to_string()))
+            .map_err(|e| ("pty_error".into(), e.to_string()))?;
+        Ok((session_id, Arc::from(session)))
     }
 
     fn effective_project_tiering(&self, project: &Project) -> swarmoo_core::ModelTieringConfig {
@@ -344,8 +353,61 @@ impl DaemonCore {
         &self.store
     }
 
-    pub fn remote(&self) -> &Arc<dyn RemoteController> {
+    pub fn remote(&self) -> &Arc<RemoteActor> {
         &self.remote
+    }
+
+    pub fn remote_bind_addr(&self) -> String {
+        self.config.lock().remote.bind_addr.clone()
+    }
+
+    pub fn list_live_bots(&self) -> Vec<Bot> {
+        let mut bots = self.store.list_bots(None).unwrap_or_default();
+        let sessions = self.sessions.lock();
+        for bot in &mut bots {
+            if let Some(rt) = sessions.get(&bot.id) {
+                bot.state = rt.last_state;
+            }
+        }
+        bots
+    }
+
+    pub fn list_user_inbox(&self) -> Vec<InboxItem> {
+        self.store.list_user_inbox(None, None).unwrap_or_default()
+    }
+
+    pub fn send_pty_input(&self, bot_id: &str, bytes: &[u8]) -> Result<(), (String, String)> {
+        let res = {
+            let g = self.sessions.lock();
+            match g.get(bot_id) {
+                Some(rt) => rt.session.write_all(bytes),
+                None => {
+                    return Err(("not_found".into(), format!("no active PTY for {bot_id}")));
+                }
+            }
+        };
+        res.map_err(|e| ("io_error".into(), e.to_string()))
+    }
+
+    pub fn resize_pty(&self, bot_id: &str, cols: u16, rows: u16) -> Result<(), (String, String)> {
+        let mut g = self.sessions.lock();
+        let rt = g
+            .get_mut(bot_id)
+            .ok_or_else(|| ("not_found".into(), format!("no active PTY for {bot_id}")))?;
+        rt.session
+            .resize(cols, rows)
+            .map_err(|e| ("io_error".into(), e.to_string()))?;
+        rt.terminal.resize(cols, rows);
+        Ok(())
+    }
+
+    pub async fn resolve_inbox_direct(
+        &self,
+        item_id: &str,
+        approved: bool,
+        note: Option<String>,
+    ) -> Result<InboxItem, (String, String)> {
+        self.resolve_inbox(item_id, approved, note).await
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<IpcEvent> {
@@ -360,8 +422,12 @@ impl DaemonCore {
         let _ = self.shutdown_tx.send(true);
     }
 
-    fn now_ts(&self) -> i64 {
+    pub fn now_utc_ts(&self) -> i64 {
         self.probe_env.now_utc().timestamp()
+    }
+
+    fn now_ts(&self) -> i64 {
+        self.now_utc_ts()
     }
 
     pub fn emit_event(&self, event: IpcEvent) {
@@ -393,17 +459,14 @@ impl DaemonCore {
         req: IpcRequest,
     ) -> Result<IpcResponse, (String, String)> {
         match req {
-            IpcRequest::Ping => Ok(IpcResponse::Ok(json!({ "pong": true }))),
+            IpcRequest::Ping => Ok(IpcResponse::ack("pong")),
             IpcRequest::DaemonStop => {
                 self.shutdown_signal();
-                Ok(IpcResponse::Ok(json!({ "stopping": true })))
+                Ok(IpcResponse::ack("stopping"))
             }
-            IpcRequest::GetSnapshot => Ok(IpcResponse::Ok(
-                serde_json::to_value(self.build_snapshot()?).map_err(err_serde)?,
-            )),
-            IpcRequest::ConfigGet => Ok(IpcResponse::Ok(
-                serde_json::to_value(self.config.lock().clone()).map_err(err_serde)?,
-            )),
+            IpcRequest::SubscribeEvents => Ok(IpcResponse::ack("subscribed")),
+            IpcRequest::GetSnapshot => Ok(IpcResponse::Snapshot(self.build_snapshot()?)),
+            IpcRequest::ConfigGet => Ok(IpcResponse::Config(self.config.lock().clone())),
             IpcRequest::ConfigUpdate(patch) => {
                 let updated = {
                     let mut candidate = self.config.lock().clone();
@@ -416,64 +479,39 @@ impl DaemonCore {
                 updated
                     .save_to(&self.paths.config_file())
                     .map_err(|e| ("config_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(updated).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Config(updated))
             }
             IpcRequest::ProjectUpsert(spec) => {
                 let project = self.upsert_project_and_ensure_admin(spec).await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(project).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Project(project))
             }
             IpcRequest::BotSpawn(spec) => {
                 let bot = self.spawn_bot(spec).await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(bot).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Bot(bot))
             }
             IpcRequest::BotTeardown { bot_id } => {
                 self.teardown_bot(&bot_id, true).await?;
-                Ok(IpcResponse::Ok(json!({ "torn_down": bot_id })))
+                Ok(IpcResponse::ack(format!("torn_down:{bot_id}")))
             }
             IpcRequest::BotHookReport { bot_id, state_hint } => {
                 self.apply_hook_report(&bot_id, state_hint).await?;
-                Ok(IpcResponse::Ok(json!({ "bot_id": bot_id, "state": state_hint })))
+                Ok(IpcResponse::ack(format!("hook:{bot_id}:{state_hint:?}")))
             }
             IpcRequest::PtyAttach { bot_id, cols, rows } => {
                 let ev = self
                     .pty_snapshot_event(&bot_id, cols, rows)
                     .ok_or_else(|| ("not_found".into(), format!("no active PTY for {bot_id}")))?;
                 self.emit_event(ev);
-                Ok(IpcResponse::Ok(json!({ "attached": bot_id })))
+                Ok(IpcResponse::ack(format!("attached:{bot_id}")))
             }
             IpcRequest::PtyInput { bot_id, bytes } => {
                 // Hard interrupt (0x03 Ctrl+C) and interactive keys bypass event_queue immediately.
-                let res = {
-                    let g = self.sessions.lock();
-                    match g.get(&bot_id) {
-                        Some(rt) => rt.session.write_all(&bytes),
-                        None => {
-                            return Err((
-                                "not_found".into(),
-                                format!("no active PTY for {bot_id}"),
-                            ));
-                        }
-                    }
-                };
-                res.map_err(|e| ("io_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(json!({ "written": bytes.len() })))
+                self.send_pty_input(&bot_id, &bytes)?;
+                Ok(IpcResponse::ack(format!("written:{}", bytes.len())))
             }
             IpcRequest::PtyResize { bot_id, cols, rows } => {
-                let mut g = self.sessions.lock();
-                let rt = g
-                    .get_mut(&bot_id)
-                    .ok_or_else(|| ("not_found".into(), format!("no active PTY for {bot_id}")))?;
-                rt.session
-                    .resize(cols, rows)
-                    .map_err(|e| ("io_error".into(), e.to_string()))?;
-                rt.terminal.resize(cols, rows);
-                Ok(IpcResponse::Ok(json!({ "resized": [cols, rows] })))
+                self.resize_pty(&bot_id, cols, rows)?;
+                Ok(IpcResponse::ack(format!("resized:{cols}x{rows}")))
             }
             IpcRequest::ChatPost {
                 project_id,
@@ -484,9 +522,7 @@ impl DaemonCore {
                 let msg = self
                     .post_chat(&project_id, &channel_id, &sender_id, &content)
                     .await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(msg).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::ChatMessage(msg))
             }
             IpcRequest::ChatList {
                 project_id,
@@ -497,15 +533,11 @@ impl DaemonCore {
                     .store
                     .list_chat_messages(&project_id, &channel_id, limit)
                     .map_err(err_store)?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(msgs).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::ChatMessages(msgs))
             }
             IpcRequest::InboxSend(new_item) => {
                 let item = self.send_inbox(new_item).await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(item).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::InboxItem(item))
             }
             IpcRequest::InboxList {
                 scope,
@@ -522,9 +554,7 @@ impl DaemonCore {
                         .list_user_inbox(project_id.as_deref(), None)
                         .map_err(err_store)?
                 };
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(items).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::InboxItems(items))
             }
             IpcRequest::InboxResolve {
                 item_id,
@@ -532,18 +562,14 @@ impl DaemonCore {
                 note,
             } => {
                 let resolved = self.resolve_inbox(&item_id, approved, note).await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(resolved).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::InboxItem(resolved))
             }
             IpcRequest::BbGet { namespace, key } => {
                 let entry = self
                     .store
                     .get_blackboard(&namespace, &key)
                     .map_err(err_store)?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(entry).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::BlackboardEntry(entry))
             }
             IpcRequest::BbCasSet {
                 namespace,
@@ -558,9 +584,7 @@ impl DaemonCore {
                     .await
                     .map_err(err_store)?
                 {
-                    CasResult::Ok(entry) => Ok(IpcResponse::Ok(
-                        serde_json::to_value(entry).map_err(err_serde)?,
-                    )),
+                    CasResult::Ok(entry) => Ok(IpcResponse::BlackboardEntry(Some(entry))),
                     CasResult::Conflict {
                         current_version,
                         current_value_json,
@@ -590,15 +614,11 @@ impl DaemonCore {
                             .map_err(|e| ("memory_error".into(), e.to_string()))?
                     }
                 };
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(hits).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::SearchHits(hits))
             }
             IpcRequest::TaskUpsert(spec) => {
                 let task = self.upsert_task(spec).await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(task).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Task(task))
             }
             IpcRequest::PaseoStart {
                 project_id,
@@ -606,13 +626,21 @@ impl DaemonCore {
                 goal,
             } => {
                 let result = self.start_paseo(&project_id, mode, &goal).await?;
-                Ok(IpcResponse::Ok(result))
+                Ok(IpcResponse::PaseoStarted(result))
             }
             IpcRequest::TaskSubmitPow { task_id, pow } => {
                 let task = self.submit_task_pow(&task_id, pow).await?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(task).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Task(task))
+            }
+            IpcRequest::TaskReviewVerdict {
+                task_id,
+                approved,
+                findings,
+            } => {
+                let task = self
+                    .submit_review_verdict(&task_id, approved, &findings)
+                    .await?;
+                Ok(IpcResponse::Task(task))
             }
             IpcRequest::ShimCheck {
                 bot_id,
@@ -622,63 +650,60 @@ impl DaemonCore {
             } => Ok(self.check_shim(&bot_id, &program, &args, &cwd).await?),
             IpcRequest::QuotaProbeNow => {
                 let snap = self.probe_quota_now().await;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(snap).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Quota(snap))
             }
             IpcRequest::SleepytokenTick { project_id } => {
                 let res = self.sleepytoken_tick(&project_id).await?;
-                Ok(IpcResponse::Ok(res))
+                Ok(IpcResponse::Sleepytoken(res))
             }
             IpcRequest::PromptList => {
                 let list = self
                     .prompts
                     .list()
                     .map_err(|e| ("prompt_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(list).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Prompts(list))
             }
             IpcRequest::PromptSave { role, content } => {
                 let rec = self
                     .prompts
                     .save_override(&role, &content)
                     .map_err(|e| ("prompt_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(rec).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Prompt(rec))
             }
             IpcRequest::PromptReset { role } => {
                 let rec = self
                     .prompts
                     .reset(&role)
                     .map_err(|e| ("prompt_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(rec).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Prompt(rec))
             }
             IpcRequest::PromptExportZip { dest } => {
                 let out = self
                     .prompts
                     .export_zip(&dest)
                     .map_err(|e| ("prompt_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(json!({ "path": out })))
+                Ok(IpcResponse::PathResult { path: out })
             }
             IpcRequest::PromptImportZip { src } => {
                 let backup = self
                     .prompts
                     .import_zip(&src)
                     .map_err(|e| ("prompt_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(json!({ "backup": backup })))
+                let backup_name = backup
+                    .file_name()
+                    .unwrap_or(backup.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                Ok(IpcResponse::BackupResult {
+                    backup: backup_name,
+                })
             }
             IpcRequest::PromptRollback { backup_name } => {
                 let recs = self
                     .prompts
                     .rollback(&backup_name)
                     .map_err(|e| ("prompt_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(recs).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Prompts(recs))
             }
             IpcRequest::TemplateExport { project_id, dest } => {
                 let project = self
@@ -745,7 +770,7 @@ impl DaemonCore {
                 };
                 let out = export_project_template(&source, &dest)
                     .map_err(|e| ("template_error".into(), e.to_string()))?;
-                Ok(IpcResponse::Ok(json!({ "path": out })))
+                Ok(IpcResponse::PathResult { path: out })
             }
             IpcRequest::TemplateImport { src, repo_path } => {
                 let imported = import_project_template(&src, &repo_path)
@@ -777,57 +802,24 @@ impl DaemonCore {
                         .await;
                 }
                 let ws_path = repo_path.join(swarmoo_worktree::WORKSPACE_YAML_FILE);
-                let ws_non_empty = !imported.workspace.env_files.is_empty()
-                    || !imported.workspace.readonly_mounts.is_empty()
-                    || !imported.workspace.cache_links.is_empty()
-                    || !imported.workspace.write_allowlist.is_empty();
-                if ws_non_empty && !ws_path.exists() {
-                    let mut yaml = String::new();
-                    if !imported.workspace.env_files.is_empty() {
-                        yaml.push_str("env_files:\n");
-                        for f in &imported.workspace.env_files {
-                            yaml.push_str(&format!("  - \"{f}\"\n"));
-                        }
-                    }
-                    if !imported.workspace.readonly_mounts.is_empty() {
-                        yaml.push_str("readonly_mounts:\n");
-                        for f in &imported.workspace.readonly_mounts {
-                            yaml.push_str(&format!("  - \"{f}\"\n"));
-                        }
-                    }
-                    if !imported.workspace.cache_links.is_empty() {
-                        yaml.push_str("cache_links:\n");
-                        for f in &imported.workspace.cache_links {
-                            yaml.push_str(&format!("  - \"{f}\"\n"));
-                        }
-                    }
-                    if !imported.workspace.write_allowlist.is_empty() {
-                        yaml.push_str("write_allowlist:\n");
-                        for f in &imported.workspace.write_allowlist {
-                            yaml.push_str(&format!("  - \"{f}\"\n"));
-                        }
-                    }
-                    let _ = fs::write(&ws_path, yaml);
+                let ws_cfg = WorkspaceConfig {
+                    env_files: imported.workspace.env_files,
+                    readonly_mounts: imported.workspace.readonly_mounts,
+                    cache_links: imported.workspace.cache_links,
+                    write_allowlist: imported.workspace.write_allowlist,
+                };
+                if !ws_cfg.is_empty() && !ws_path.exists() {
+                    let _ = ws_cfg.save_to_repo(&repo_path);
                 }
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(project).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::Project(project))
             }
             IpcRequest::RemoteToggle { enabled, password } => {
                 let status = self
                     .remote
-                    .toggle(
-                        enabled,
-                        password,
-                        RemoteContext {
-                            core: Arc::clone(self),
-                        },
-                    )
+                    .toggle(enabled, password, Arc::clone(self))
                     .await
                     .map_err(|e| ("remote_error".into(), e))?;
-                Ok(IpcResponse::Ok(
-                    serde_json::to_value(status).map_err(err_serde)?,
-                ))
+                Ok(IpcResponse::RemoteStatus(status))
             }
         }
     }
@@ -982,9 +974,10 @@ impl DaemonCore {
             bot.account_profile.as_deref(),
             explicit_account_dir,
         );
-        let session =
+        let (session_id, session) =
             self.spawn_pty_with_profile(&bot, &cwd, read_only, account_source_dir, Some(model))?;
         let rt = BotRuntime {
+            session_id,
             session,
             terminal: Terminal::new(DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK),
             detector: StateDetector::new(spec.engine),
@@ -992,6 +985,9 @@ impl DaemonCore {
             last_state: BotState::Idle,
             last_error_fingerprint: None,
             error_streak: 0,
+            pending_breaker_reason: None,
+            pending_handoff_reason: None,
+            estimated_tokens: 0,
             turns: 0,
             last_progress_ts: self.now_ts(),
             read_only,
@@ -1004,11 +1000,29 @@ impl DaemonCore {
         self.sessions.lock().insert(id.clone(), rt);
         self.anti_sleep.acquire();
         if let Err(err) = self.store.upsert_bot(bot.clone()).await {
-            if let Some(mut rt) = self.sessions.lock().remove(&id) {
+            let removed = self.sessions.lock().remove(&id);
+            if let Some(mut rt) = removed {
                 let _ = rt.session.kill();
                 release_inhibition(&mut rt, &self.anti_sleep);
             }
             return Err(err_store(err));
+        }
+        // Materialize store-backed Hot Memory (<=1500 tokens) and inject compact bootstrap.
+        let hot_ctx = materialize_hot_context_for_bot(
+            &self.store,
+            &self.prompts,
+            &self.paths.profile_dir(&bot.id),
+            &bot,
+        );
+        if !hot_ctx.trim().is_empty() {
+            let _ = deliver_to_session(
+                &self.sessions,
+                &id,
+                &hot_ctx,
+                self.options.submit_delay,
+                false,
+            )
+            .await;
         }
         self.emit_event(IpcEvent::BotStateChanged {
             bot_id: id,
@@ -1027,7 +1041,7 @@ impl DaemonCore {
         }
     }
 
-    fn on_pty_output(&self, bot_id: &str, msg: PtyOutputMsg) {
+    fn on_pty_output(&self, bot_id: &str, session_id: u64, msg: PtyOutputMsg) {
         match msg {
             PtyOutputMsg::Data(bytes) => {
                 let (seq, new_state, rate_limited) = {
@@ -1035,6 +1049,9 @@ impl DaemonCore {
                     let Some(rt) = g.get_mut(bot_id) else {
                         return;
                     };
+                    if rt.session_id != session_id {
+                        return;
+                    }
                     rt.terminal.feed(&bytes);
                     rt.seq += 1;
                     let titles: Vec<String> = rt
@@ -1048,9 +1065,28 @@ impl DaemonCore {
                         .collect();
                     let detected = rt.detector.detect_from_terminal(&rt.terminal, &titles);
                     let text = String::from_utf8_lossy(&bytes);
+                    rt.estimated_tokens = rt
+                        .estimated_tokens
+                        .saturating_add(estimate_tokens(&text));
                     let limited =
                         self.rate_matcher
                             .hit(&text, swarmoo_quota::ExitStatus::Ok, 0);
+                    if limited && rt.pending_handoff_reason.is_none() {
+                        rt.pending_handoff_reason = Some("rate limit hit".into());
+                    }
+                    if let Some(fp) = extract_error_fingerprint(&text) {
+                        if rt.last_error_fingerprint.as_deref() == Some(fp.as_str()) {
+                            rt.error_streak += 1;
+                        } else {
+                            rt.last_error_fingerprint = Some(fp);
+                            rt.error_streak = 1;
+                        }
+                        if rt.error_streak >= self.options.breaker_max_errors
+                            && rt.pending_breaker_reason.is_none()
+                        {
+                            rt.pending_breaker_reason = rt.last_error_fingerprint.clone();
+                        }
+                    }
                     let target_state = if limited {
                         BotState::Sleeping
                     } else {
@@ -1081,15 +1117,26 @@ impl DaemonCore {
                 }
             }
             PtyOutputMsg::Exited(_) => {
-                if let Some(rt) = self.sessions.lock().get_mut(bot_id) {
-                    rt.last_state = BotState::Done;
-                    release_inhibition(rt, &self.anti_sleep);
+                let transitioned = {
+                    let mut g = self.sessions.lock();
+                    if let Some(rt) = g.get_mut(bot_id)
+                        && rt.session_id == session_id
+                        && !matches!(rt.last_state, BotState::Error | BotState::Done)
+                    {
+                        rt.last_state = BotState::Done;
+                        release_inhibition(rt, &self.anti_sleep);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if transitioned {
+                    self.persist_bot_state_async(bot_id, BotState::Done);
+                    self.emit_event(IpcEvent::BotStateChanged {
+                        bot_id: bot_id.to_string(),
+                        state: BotState::Done,
+                    });
                 }
-                self.persist_bot_state_async(bot_id, BotState::Done);
-                self.emit_event(IpcEvent::BotStateChanged {
-                    bot_id: bot_id.to_string(),
-                    state: BotState::Done,
-                });
             }
         }
     }
@@ -1291,6 +1338,87 @@ impl DaemonCore {
         Ok(resolved)
     }
 
+    /// Runs one Scheduler tick: dispatches queued wake events and executes automatic
+    /// session maintenance (circuit breakers, Hot Handoff, and ~60% context rotation).
+    pub async fn tick(self: &Arc<Self>, now: i64) {
+        let _ = self.dispatch_next_event(now).await;
+        self.run_session_maintenance(now).await;
+    }
+
+    async fn run_session_maintenance(self: &Arc<Self>, now: i64) {
+        let mut breaker_due: Vec<(String, String)> = Vec::new();
+        let mut handoff_due: Vec<(String, String)> = Vec::new();
+        let mut rotate_due: Vec<String> = Vec::new();
+
+        let snap = self.last_quota.lock().clone();
+        let reserve = self.config.lock().reserve_percent;
+
+        {
+            let mut g = self.sessions.lock();
+            for (bot_id, rt) in g.iter_mut() {
+                if matches!(rt.last_state, BotState::Done | BotState::Error) {
+                    continue;
+                }
+                if let Some(reason) = rt.pending_breaker_reason.take() {
+                    breaker_due.push((bot_id.clone(), reason));
+                    continue;
+                }
+                if rt.turns >= self.options.breaker_max_turns {
+                    breaker_due.push((bot_id.clone(), "max_turns_exceeded".into()));
+                    continue;
+                }
+                if now - rt.last_progress_ts >= self.options.breaker_stall_secs {
+                    breaker_due.push((bot_id.clone(), "session_stalled".into()));
+                    continue;
+                }
+                if let Some(reason) = rt.pending_handoff_reason.take() {
+                    handoff_due.push((bot_id.clone(), reason));
+                    continue;
+                }
+                if evaluate_rotation(
+                    rt.estimated_tokens,
+                    self.options.context_budget_tokens,
+                    DEFAULT_ROTATION_THRESHOLD,
+                    false,
+                )
+                .should_rotate
+                {
+                    rotate_due.push(bot_id.clone());
+                }
+            }
+        }
+
+        for (bot_id, reason) in breaker_due {
+            let _ = self.trip_circuit_breaker(&bot_id, &reason, 0).await;
+        }
+
+        // Also check quota reserve breach for active Worker bots if not already queued.
+        if !snap.windows.is_empty() {
+            let active_ids: Vec<String> = self.sessions.lock().keys().cloned().collect();
+            for bot_id in active_ids {
+                if handoff_due.iter().any(|(id, _)| id == &bot_id) {
+                    continue;
+                }
+                if let Ok(Some(bot)) = self.store.get_bot(&bot_id)
+                    && bot.role == BotRole::Worker
+                    && !matches!(bot.state, BotState::Done | BotState::Error)
+                    && let Some(reason) =
+                        needs_handoff(&snap, bot.engine, bot.account_profile.as_deref(), reserve)
+                {
+                    handoff_due.push((bot_id, reason));
+                }
+            }
+        }
+
+        for (bot_id, reason) in handoff_due {
+            let _ = self.perform_hot_handoff_internal(&bot_id, &reason).await;
+        }
+
+        for bot_id in rotate_due {
+            let _ = self.rotate_session_context(&bot_id).await;
+        }
+    }
+
     /// Consumes the next highest-priority dispatchable event from `event_queue`,
     /// enforcing Human soft-preemption and the `WaitingHuman` PTY guard.
     pub async fn dispatch_next_event(&self, now: i64) -> Result<Option<String>, (String, String)> {
@@ -1310,42 +1438,20 @@ impl DaemonCore {
                 continue;
             }
 
-            let state = self
-                .sessions
-                .lock()
-                .get(&target)
-                .map(|rt| rt.last_state)
-                .unwrap_or(BotState::Idle);
             let payload: Value = serde_json::from_str(&ev.payload_json).unwrap_or_else(|_| json!({}));
             let text = payload
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or(&ev.payload_json);
 
-            match plan_injection(state, text) {
-                swarmoo_cli_adapter::DeliveryPlan::DeferredWaitingHuman => {
+            match deliver_to_session(&self.sessions, &target, text, self.options.submit_delay, true)
+                .await
+            {
+                DeliverOutcome::DeferredWaitingHuman | DeliverOutcome::NoSession => {
                     deferred.push(ev);
                     continue;
                 }
-                swarmoo_cli_adapter::DeliveryPlan::Ready {
-                    paste_bytes,
-                    submit_bytes,
-                    ..
-                } => {
-                    let write_paste = self
-                        .sessions
-                        .lock()
-                        .get(&target)
-                        .map(|rt| rt.session.write_all(&paste_bytes));
-                    if write_paste.is_some() {
-                        if !self.options.submit_delay.is_zero() {
-                            tokio::time::sleep(self.options.submit_delay).await;
-                        }
-                        if let Some(rt) = self.sessions.lock().get_mut(&target) {
-                            let _ = rt.session.write_all(&submit_bytes);
-                            rt.turns += 1;
-                        }
-                    }
+                DeliverOutcome::Delivered => {
                     if ev.priority >= PRIORITY_HUMAN {
                         self.preempted_bots.lock().remove(&target);
                     }
@@ -1388,7 +1494,7 @@ impl DaemonCore {
         project_id: &str,
         mode: PaseoMode,
         goal: &str,
-    ) -> Result<Value, (String, String)> {
+    ) -> Result<PaseoStartResult, (String, String)> {
         let swarm_id = issue_canonical_swarm_id();
         let task_id = issue_canonical_task_id();
         let slug = format!("paseo-{}", &task_id[task_id.len().saturating_sub(8)..]);
@@ -1453,11 +1559,11 @@ impl DaemonCore {
             )
             .await;
 
-        Ok(json!({
-            "swarm_id": swarm_id,
-            "task_id": task_id,
-            "worker_bot_id": worker.id,
-        }))
+        Ok(PaseoStartResult {
+            swarm_id,
+            task_id,
+            worker_bot_id: worker.id,
+        })
     }
 
     async fn submit_task_pow(
@@ -1547,7 +1653,7 @@ impl DaemonCore {
         Ok(task)
     }
 
-    pub async fn submit_review_verdict(
+    async fn submit_review_verdict(
         &self,
         task_id: &str,
         approved: bool,
@@ -1628,35 +1734,6 @@ impl DaemonCore {
         Ok(task)
     }
 
-    pub async fn record_bot_error(
-        &self,
-        bot_id: &str,
-        fingerprint: &str,
-        duration_ms: u64,
-    ) -> Result<bool, (String, String)> {
-        let should_trip = {
-            let mut g = self.sessions.lock();
-            let Some(rt) = g.get_mut(bot_id) else {
-                return Err(("not_found".into(), format!("bot session not found: {bot_id}")));
-            };
-            if rt.last_error_fingerprint.as_deref() == Some(fingerprint) {
-                rt.error_streak += 1;
-            } else {
-                rt.last_error_fingerprint = Some(fingerprint.to_string());
-                rt.error_streak = 1;
-            }
-            rt.error_streak >= self.options.breaker_max_errors
-                || rt.turns >= self.options.breaker_max_turns
-                || self.now_ts() - rt.last_progress_ts >= self.options.breaker_stall_secs
-        };
-
-        if should_trip {
-            self.trip_circuit_breaker(bot_id, fingerprint, duration_ms)
-                .await?;
-        }
-        Ok(should_trip)
-    }
-
     async fn trip_circuit_breaker(
         &self,
         bot_id: &str,
@@ -1669,10 +1746,17 @@ impl DaemonCore {
             .map_err(err_store)?
             .ok_or_else(|| ("not_found".into(), format!("bot not found: {bot_id}")))?;
 
-        if let Some(rt) = self.sessions.lock().get_mut(bot_id) {
-            let _ = rt.session.kill();
-            rt.last_state = BotState::Error;
-            release_inhibition(rt, &self.anti_sleep);
+        let to_kill = {
+            let mut g = self.sessions.lock();
+            g.get_mut(bot_id).map(|rt| {
+                rt.session_id = 0;
+                rt.last_state = BotState::Error;
+                release_inhibition(rt, &self.anti_sleep);
+                Arc::clone(&rt.session)
+            })
+        };
+        if let Some(session) = to_kill {
+            let _ = session.kill();
         }
         self.store
             .update_bot_state(bot_id, BotState::Error)
@@ -1831,10 +1915,9 @@ impl DaemonCore {
         snap
     }
 
-    pub async fn perform_hot_handoff(
+    async fn perform_hot_handoff_internal(
         self: &Arc<Self>,
         bot_id: &str,
-        candidates: &[AccountCandidate],
         reason: &str,
     ) -> Result<String, (String, String)> {
         let bot = self
@@ -1844,18 +1927,20 @@ impl DaemonCore {
             .ok_or_else(|| ("not_found".into(), format!("bot not found: {bot_id}")))?;
         let snap = self.last_quota.lock().clone();
         let reserve = self.config.lock().reserve_percent;
-        let _ = needs_handoff(&snap, bot.engine, bot.account_profile.as_deref(), reserve);
+        let candidates =
+            discover_handoff_candidates(&*self.probe_env, bot.engine, bot.account_profile.as_deref());
         let branch = self
             .sessions
             .lock()
             .get(bot_id)
             .and_then(|rt| rt.branch.clone())
+            .or_else(|| bot.worktree_path.as_deref().and_then(detect_worktree_branch))
             .unwrap_or_else(|| "HEAD".into());
 
         let decision = select_handoff(HandoffRequest {
             current_engine: bot.engine,
             current_profile: bot.account_profile.as_deref(),
-            candidates,
+            candidates: &candidates,
             snapshot: &snap,
             reserve_percent: reserve,
             slot: bot.model_slot,
@@ -1873,7 +1958,7 @@ impl DaemonCore {
                 .output();
         }
 
-        let handoff_md = build_handoff_md(&HandoffInput {
+        let base_handoff_md = build_handoff_md(&HandoffInput {
             task_id: Some(bot.id.clone()),
             goals: vec![format!("Continue branch {branch}")],
             verified_progress: vec![reason.to_string()],
@@ -1884,6 +1969,10 @@ impl DaemonCore {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         });
+        let api_cfg = self.config.lock().custom_llm_api.clone();
+        let handoff_md =
+            maybe_summarize_handoff(self.summarizer.as_ref(), api_cfg.as_ref(), base_handoff_md)
+                .await;
 
         self.teardown_bot(bot_id, false).await?;
 
@@ -1912,15 +2001,22 @@ impl DaemonCore {
 
         if let Some(rt) = self.sessions.lock().get_mut(&next_bot.id) {
             rt.branch = Some(branch);
-            let _ = rt.session.write_all(format!("handoff.md\n{handoff_md}").as_bytes());
         }
+        let _ = deliver_to_session(
+            &self.sessions,
+            &next_bot.id,
+            &format!("handoff.md\n{handoff_md}"),
+            self.options.submit_delay,
+            false,
+        )
+        .await;
         Ok(next_bot.id)
     }
 
     async fn sleepytoken_tick(
         self: &Arc<Self>,
         project_id: &str,
-    ) -> Result<Value, (String, String)> {
+    ) -> Result<SleepytokenTickResult, (String, String)> {
         const ALL_ENGINES: &[EngineKind] = &[
             EngineKind::ClaudeCode,
             EngineKind::Codex,
@@ -1931,7 +2027,13 @@ impl DaemonCore {
         ];
         let cfg = self.config.lock().sleepytoken.clone();
         if !cfg.enabled {
-            return Ok(json!({ "ran": false, "reason": "disabled" }));
+            return Ok(SleepytokenTickResult {
+                ran: false,
+                reason: Some("disabled".into()),
+                bot_id: None,
+                branch: None,
+                candidate_text: None,
+            });
         }
         let project = self
             .store
@@ -1957,7 +2059,13 @@ impl DaemonCore {
             ALL_ENGINES,
             &candidates,
         ) else {
-            return Ok(json!({ "ran": false, "reason": "gate_not_met" }));
+            return Ok(SleepytokenTickResult {
+                ran: false,
+                reason: Some("gate_not_met".into()),
+                bot_id: None,
+                branch: None,
+                candidate_text: None,
+            });
         };
 
         let slug = swarmoo_worktree::branch_to_path_slug(&decision.branch);
@@ -1996,26 +2104,30 @@ impl DaemonCore {
             })
             .await;
 
-        Ok(json!({
-            "ran": true,
-            "bot_id": worker.id,
-            "branch": decision.branch,
-            "candidate_text": decision.candidate.text,
-        }))
+        Ok(SleepytokenTickResult {
+            ran: true,
+            reason: None,
+            bot_id: Some(worker.id),
+            branch: Some(decision.branch),
+            candidate_text: Some(decision.candidate.text),
+        })
     }
 
-    pub async fn rotate_context_if_needed(
+    async fn rotate_session_context(
         self: &Arc<Self>,
         bot_id: &str,
-        used_tokens: usize,
-        budget_tokens: usize,
-        milestone_complete: bool,
     ) -> Result<bool, (String, String)> {
+        let used_tokens = self
+            .sessions
+            .lock()
+            .get(bot_id)
+            .map(|rt| rt.estimated_tokens)
+            .unwrap_or(0);
         let decision = evaluate_rotation(
             used_tokens,
-            budget_tokens,
+            self.options.context_budget_tokens,
             DEFAULT_ROTATION_THRESHOLD,
-            milestone_complete,
+            false,
         );
         if !decision.should_rotate {
             return Ok(false);
@@ -2025,24 +2137,13 @@ impl DaemonCore {
             .get_bot(bot_id)
             .map_err(err_store)?
             .ok_or_else(|| ("not_found".into(), format!("bot not found: {bot_id}")))?;
-        let role_name = match bot.role {
-            BotRole::Admin => "admin",
-            BotRole::Reviewer => "reviewer",
-            BotRole::Worker | BotRole::Human => "worker",
-        };
-        let hot = compile_hot_context(
-            &HotContextInput {
-                project_constraints: vec!["Stay within workspace.yaml write_allowlist".into()],
-                blackboard_pointers: vec![format!("{}/plan", project_namespace(&bot.project_id))],
-                role_card: self
-                    .prompts
-                    .get(role_name)
-                    .map(|p| p.content)
-                    .unwrap_or_default(),
-            },
-            1500,
+        let hot = materialize_hot_context_for_bot(
+            &self.store,
+            &self.prompts,
+            &self.paths.profile_dir(&bot.id),
+            &bot,
         );
-        let handoff_md = build_handoff_md(&HandoffInput {
+        let base_handoff_md = build_handoff_md(&HandoffInput {
             task_id: Some(bot.id.clone()),
             goals: vec!["Resume after context rotation".into()],
             verified_progress: vec![format!("usage_ratio={:.2}", decision.usage_ratio)],
@@ -2054,28 +2155,34 @@ impl DaemonCore {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         });
+        let api_cfg = self.config.lock().custom_llm_api.clone();
+        let handoff_md =
+            maybe_summarize_handoff(self.summarizer.as_ref(), api_cfg.as_ref(), base_handoff_md)
+                .await;
 
         let project = self.store.get_project(&bot.project_id).ok().flatten();
-        let (wt, read_only) = {
+        let Some((old_session, wt, read_only)) = ({
             let mut g = self.sessions.lock();
-            if let Some(rt) = g.get_mut(bot_id) {
-                let _ = rt.session.kill();
+            g.get_mut(bot_id).and_then(|rt| {
+                if matches!(rt.last_state, BotState::Done | BotState::Error) {
+                    return None;
+                }
+                rt.session_id = 0;
                 release_inhibition(rt, &self.anti_sleep);
-                (
+                Some((
+                    Arc::clone(&rt.session),
                     rt.worktree_path
                         .clone()
                         .or_else(|| project.as_ref().map(|p| p.primary_repo_path.clone())),
                     rt.read_only,
-                )
-            } else {
-                (
-                    bot.worktree_path
-                        .clone()
-                        .or_else(|| project.as_ref().map(|p| p.primary_repo_path.clone())),
-                    bot.role == BotRole::Reviewer,
-                )
-            }
+                ))
+            })
+        }) else {
+            return Ok(false);
         };
+        let _ = old_session.kill();
+        drop(old_session);
+
         let cwd = wt.unwrap_or_else(|| self.paths.home().to_path_buf());
         let model = project
             .as_ref()
@@ -2083,18 +2190,48 @@ impl DaemonCore {
             .map(|r| r.model);
         let account_source_dir =
             self.resolve_account_source_dir(bot.engine, bot.account_profile.as_deref(), None);
-        let fresh =
+        let (fresh_session_id, fresh) =
             self.spawn_pty_with_profile(&bot, &cwd, read_only, account_source_dir, model)?;
-        let _ = fresh.write_all(format!("{hot}\n\n{handoff_md}").as_bytes());
-        if let Some(rt) = self.sessions.lock().get_mut(bot_id) {
-            rt.session = fresh;
-            rt.terminal = Terminal::new(DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK);
-            rt.seq = 0;
-            rt.turns = 0;
-            rt.last_progress_ts = self.now_ts();
-            rt.inhibiting = true;
-            self.anti_sleep.acquire();
-        }
+        let mut fresh_opt = Some(fresh);
+        let rotated = {
+            let mut g = self.sessions.lock();
+            g.get_mut(bot_id).and_then(|rt| {
+                if matches!(rt.last_state, BotState::Done | BotState::Error) {
+                    return None;
+                }
+                let fresh = fresh_opt.take().expect("fresh session");
+                Some(reset_runtime_after_rotation(
+                    rt,
+                    &bot,
+                    fresh_session_id,
+                    fresh,
+                    self.now_ts(),
+                    &self.anti_sleep,
+                ))
+            })
+        };
+        let Some((displaced_session, ev)) = rotated else {
+            if let Some(unused_fresh) = fresh_opt {
+                let _ = unused_fresh.kill();
+                drop(unused_fresh);
+            }
+            return Ok(false);
+        };
+        drop(displaced_session);
+        self.emit_event(ev);
+        self.persist_bot_state_async(bot_id, BotState::Idle);
+        self.emit_event(IpcEvent::BotStateChanged {
+            bot_id: bot_id.to_string(),
+            state: BotState::Idle,
+        });
+        let _ = deliver_to_session(
+            &self.sessions,
+            bot_id,
+            &format!("{hot}\n\n{handoff_md}"),
+            self.options.submit_delay,
+            false,
+        )
+        .await;
         Ok(true)
     }
 
@@ -2114,20 +2251,14 @@ impl DaemonCore {
         self.remote.shutdown().await;
         let ids: Vec<String> = self.sessions.lock().keys().cloned().collect();
         for id in ids {
-            if let Some(mut rt) = self.sessions.lock().remove(&id) {
+            let removed = self.sessions.lock().remove(&id);
+            if let Some(mut rt) = removed {
                 let _ = rt.session.kill();
                 release_inhibition(&mut rt, &self.anti_sleep);
             }
         }
         let _ = self.store.flush().await;
         let _ = fs::remove_file(self.paths.pid_file());
-    }
-}
-
-fn release_inhibition(rt: &mut BotRuntime, anti_sleep: &AntiSleepController) {
-    if rt.inhibiting {
-        rt.inhibiting = false;
-        anti_sleep.release();
     }
 }
 

@@ -1330,10 +1330,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ghostty-vt-sys"
-version = "0.1.0"
-
-[[package]]
 name = "gl_generator"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4389,7 +4385,6 @@ dependencies = [
 name = "swarmoo-vt"
 version = "0.1.0"
 dependencies = [
- "ghostty-vt-sys",
  "smallvec",
  "thiserror 2.0.24",
  "unicode-width",

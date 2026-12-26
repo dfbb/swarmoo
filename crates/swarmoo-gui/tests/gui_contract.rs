@@ -698,7 +698,7 @@ fn controller_enqueues_pty_attach_on_initial_selection_and_map_focus() {
 }
 
 #[test]
-fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
+fn ipc_bridge_multiplexes_rpcs_and_live_events_before_and_after_pty_attach() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let sock = tmp.path().join("daemon.sock");
     let sock_srv = sock.clone();
@@ -712,7 +712,7 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
         rt.block_on(async move {
             let listener = IpcListener::bind(&sock_srv).await.expect("bind");
             let mut tasks = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let Ok(Ok(mut stream)) =
                     tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
                 else {
@@ -720,14 +720,36 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
                 };
                 let stop_tx = stop_tx.clone();
                 tasks.push(tokio::spawn(async move {
-                    while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
+                    while let Ok(Some(IpcFrame::Request { id, req })) =
+                        read_frame::<_, IpcFrame>(&mut stream).await
+                    {
                         match req {
+                            IpcRequest::SubscribeEvents => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcFrame::Response {
+                                        id,
+                                        resp: IpcResponse::ack("subscribed"),
+                                    },
+                                )
+                                .await;
+                                // Emit a live InboxUpdated event BEFORE any PtyAttach!
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcFrame::Event(IpcEvent::InboxUpdated {
+                                        item_id: "urgent-1".into(),
+                                        scope: "user".into(),
+                                    }),
+                                )
+                                .await;
+                            }
                             IpcRequest::PtyAttach { bot_id, cols, rows } => {
                                 let _ = write_frame(
                                     &mut stream,
-                                    &IpcFrame::Response(IpcResponse::Ok(
-                                        serde_json::json!({ "attached": bot_id }),
-                                    )),
+                                    &IpcFrame::Response {
+                                        id,
+                                        resp: IpcResponse::ack(format!("attached:{bot_id}")),
+                                    },
                                 )
                                 .await;
                                 let _ = write_frame(
@@ -749,19 +771,24 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
                                     }),
                                 )
                                 .await;
-                                break;
                             }
                             IpcRequest::Ping => {
                                 let _ = write_frame(
                                     &mut stream,
-                                    &IpcResponse::Ok(serde_json::json!({ "pong": true })),
+                                    &IpcFrame::Response {
+                                        id,
+                                        resp: IpcResponse::ack("pong"),
+                                    },
                                 )
                                 .await;
                             }
                             IpcRequest::DaemonStop => {
                                 let _ = write_frame(
                                     &mut stream,
-                                    &IpcResponse::Ok(serde_json::json!({ "stopping": true })),
+                                    &IpcFrame::Response {
+                                        id,
+                                        resp: IpcResponse::ack("stopping"),
+                                    },
                                 )
                                 .await;
                                 let _ = stop_tx.send(());
@@ -770,7 +797,10 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
                             _ => {
                                 let _ = write_frame(
                                     &mut stream,
-                                    &IpcResponse::Ok(serde_json::json!({})),
+                                    &IpcFrame::Response {
+                                        id,
+                                        resp: IpcResponse::ack("ok"),
+                                    },
                                 )
                                 .await;
                             }
@@ -798,23 +828,30 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
         rows: 24,
     });
 
+    let mut saw_pre_attach_inbox = false;
     let mut saw_ping = false;
     let mut saw_attach_resp = false;
     let mut saw_snapshot = false;
     let mut saw_output = false;
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !(saw_ping && saw_attach_resp && saw_snapshot && saw_output) && Instant::now() < deadline
+    while !(saw_pre_attach_inbox && saw_ping && saw_attach_resp && saw_snapshot && saw_output)
+        && Instant::now() < deadline
     {
         for msg in bridge.drain_messages() {
             match msg {
                 BridgeMessage::Response {
                     request: IpcRequest::Ping,
-                    response: IpcResponse::Ok(_),
+                    response: IpcResponse::Ack { .. },
                 } => saw_ping = true,
                 BridgeMessage::Response {
                     request: IpcRequest::PtyAttach { .. },
-                    response: IpcResponse::Ok(_),
+                    response: IpcResponse::Ack { .. },
                 } => saw_attach_resp = true,
+                BridgeMessage::Event(IpcEvent::InboxUpdated { item_id, .. })
+                    if item_id == "urgent-1" =>
+                {
+                    saw_pre_attach_inbox = true;
+                }
                 BridgeMessage::Event(IpcEvent::PtySnapshot { vt_replay, .. }) => {
                     assert_eq!(vt_replay, b"snap-ok");
                     saw_snapshot = true;
@@ -828,6 +865,10 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        saw_pre_attach_inbox,
+        "GUI must receive live InboxUpdated before any PtyAttach"
+    );
     assert!(saw_ping, "missing Ping RPC response");
     assert!(saw_attach_resp, "missing PtyAttach IpcFrame::Response");
     assert!(saw_snapshot, "missing PtySnapshot IpcFrame::Event");
@@ -839,4 +880,84 @@ fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
         .expect("server must receive synchronous DaemonStop");
     drop(bridge);
     server.join().expect("server thread");
+}
+
+#[test]
+fn headless_gui_controller_handles_typed_responses_drafts_cascades_and_terminal_events() {
+    let mut ctrl = GuiController::new();
+
+    // BbGet populates last_bb_entry and FormDrafts without needing eframe.
+    ctrl.apply_response(
+        IpcRequest::BbGet {
+            namespace: "project:p1".into(),
+            key: "spec".into(),
+        },
+        IpcResponse::BlackboardEntry(Some(swarmoo_core::BlackboardEntry {
+            namespace: "project:p1".into(),
+            key: "spec".into(),
+            version: 4,
+            value_json: r#"{"ok":true}"#.into(),
+            updated_by: "human".into(),
+            updated_at: 10,
+        })),
+    );
+    assert_eq!(ctrl.drafts.bb_version, "4");
+    assert_eq!(ctrl.drafts.bb_value, r#"{"ok":true}"#);
+    assert!(ctrl.last_bb_entry.is_some());
+
+    // CasConflict surfaces banner directly in headless controller.
+    ctrl.apply_response(
+        IpcRequest::BbCasSet {
+            namespace: "project:p1".into(),
+            key: "spec".into(),
+            expected_version: 3,
+            value_json: "{}".into(),
+            updated_by: "human".into(),
+        },
+        IpcResponse::CasConflict {
+            current_version: 4,
+            current_value_json: r#"{"ok":true}"#.into(),
+        },
+    );
+    assert!(
+        ctrl.status_banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("CAS conflict (version=4)")
+    );
+
+    // InboxUpdated triggers GetSnapshot refresh cascade; PtySnapshot updates shared ClientTerminal replica.
+    let _ = ctrl.drain_requests();
+    ctrl.apply_event(IpcEvent::InboxUpdated {
+        item_id: "i1".into(),
+        scope: "user".into(),
+    });
+    assert!(ctrl.drain_requests().contains(&IpcRequest::GetSnapshot));
+
+    ctrl.apply_event(IpcEvent::PtySnapshot {
+        bot_id: "b1".into(),
+        cols: 80,
+        rows: 24,
+        vt_replay: b"headless-term".to_vec(),
+    });
+    assert!(ctrl.terminals.contains_key("b1"));
+
+    // BotStateChanged for an unknown bot (0-Bot startup or Hot Handoff replacement) refreshes snapshot.
+    let _ = ctrl.drain_requests();
+    ctrl.apply_event(IpcEvent::BotStateChanged {
+        bot_id: "handoff-bot-2".into(),
+        state: BotState::Running,
+    });
+    assert!(ctrl.drain_requests().contains(&IpcRequest::GetSnapshot));
+
+    // BackupResult populates prompt_backup_name directly for PromptRollback.
+    ctrl.apply_response(
+        IpcRequest::PromptImportZip {
+            src: PathBuf::from("/tmp/prompts.zip"),
+        },
+        IpcResponse::BackupResult {
+            backup: "prompts-123.zip".into(),
+        },
+    );
+    assert_eq!(ctrl.drafts.prompt_backup_name, "prompts-123.zip");
 }

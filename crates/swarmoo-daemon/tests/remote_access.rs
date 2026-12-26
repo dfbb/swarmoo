@@ -20,14 +20,13 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use swarmoo_core::{
     BotRole, BotSpawnSpec, EngineKind, IpcRequest, IpcResponse, JrpgTheme, ModelSlot, ProjectSpec,
-    RemoteStatus, SafetyMode, SwarmooPaths,
+    RemoteStatus, SafetyMode,
 };
 use swarmoo_pty::PtyOutputMsg;
 use swarmoo_daemon::remote::{
-    RemoteActor, WS_TAG_PTY_INPUT, WS_TAG_PTY_OUTPUT, WS_TAG_PTY_SNAPSHOT, WsServerMsg,
+    WS_TAG_PTY_INPUT, WS_TAG_PTY_OUTPUT, WS_TAG_PTY_SNAPSHOT, WsServerMsg,
 };
-use swarmoo_daemon::{DaemonCore, DaemonDeps, DaemonOptions, ScriptedPtyBackend};
-use swarmoo_quota::OsProbeEnv;
+use swarmoo_daemon::DaemonHarness;
 use swarmoo_tunnel::capnp_wire::{
     ConnectionDetails, ConnectionResponse, METHOD_REGISTER_CONNECTION,
     METHOD_UNREGISTER_CONNECTION, REGISTRATION_SERVER_INTERFACE_ID, RpcMessage,
@@ -40,7 +39,6 @@ use swarmoo_tunnel::{
     QuickTunnelCredentials, SupervisorTimings, TunnelBackend, TunnelError, verify_announcement,
 };
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 struct MockCert {
@@ -243,31 +241,6 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
     (tmp, repo)
 }
 
-async fn setup_core(
-    home: PathBuf,
-    remote: Arc<RemoteActor>,
-) -> (Arc<DaemonCore>, ScriptedPtyBackend) {
-    let pty = ScriptedPtyBackend::new();
-    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
-    let core = DaemonCore::init(
-        SwarmooPaths::from_home(home),
-        DaemonDeps {
-            pty_backend: Arc::new(pty.clone()),
-            probe_env: Arc::new(OsProbeEnv),
-            remote,
-            options: DaemonOptions {
-                submit_delay: Duration::ZERO,
-                enable_os_inhibit: false,
-                ..Default::default()
-            },
-        },
-        shutdown_tx,
-    )
-    .await
-    .unwrap();
-    (core, pty)
-}
-
 #[tokio::test]
 async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox_approval() {
     let cert = generate_mock_edge_cert();
@@ -283,22 +256,21 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
         cert_pem: cert.cert_pem,
         hostname: "swarmoo-remote-test.trycloudflare.com".into(),
     });
-    let remote = Arc::new(RemoteActor::with_bind_and_backend(
-        "127.0.0.1:0".into(),
-        backend,
-    ));
 
     let (tmp, repo) = init_temp_repo();
-    let (core, pty) = setup_core(tmp.path().join("home"), Arc::clone(&remote)).await;
+    let harness = DaemonHarness::start_with_tunnel(tmp.path().join("home"), backend).await;
+    let core = Arc::clone(harness.core());
+    let pty = harness.pty().clone();
+    let remote = Arc::clone(core.remote());
 
     // 1. OFF by default: zero tunnel provision calls, disabled status.
     assert_eq!(provision_calls.load(Ordering::SeqCst), 0);
     let snap = match core.handle_request(IpcRequest::GetSnapshot).await {
-        IpcResponse::Ok(v) => v,
+        IpcResponse::Snapshot(s) => s,
         other => panic!("unexpected snapshot: {other:?}"),
     };
-    assert_eq!(snap["remote"]["enabled"], false);
-    assert!(snap["remote"]["lan_url"].is_null());
+    assert!(!snap.remote.enabled);
+    assert!(snap.remote.lan_url.is_none());
 
     // Create a project and a worker bot to test live PTY streaming + ShimCheck approval.
     let proj_resp = core
@@ -313,7 +285,7 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
             config_json: None,
         }))
         .await;
-    assert!(matches!(proj_resp, IpcResponse::Ok(_)));
+    assert!(matches!(proj_resp, IpcResponse::Project(_)));
 
     let bot_resp = core
         .handle_request(IpcRequest::BotSpawn(BotSpawnSpec {
@@ -332,7 +304,7 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
             branch: None,
         }))
         .await;
-    assert!(matches!(bot_resp, IpcResponse::Ok(_)));
+    assert!(matches!(bot_resp, IpcResponse::Bot(_)));
 
     // 2. Enable Remote Access via IpcRequest::RemoteToggle.
     let toggle_resp = core
@@ -342,7 +314,7 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
         })
         .await;
     let initial_status: RemoteStatus = match toggle_resp {
-        IpcResponse::Ok(v) => serde_json::from_value(v).unwrap(),
+        IpcResponse::RemoteStatus(st) => st,
         other => panic!("RemoteToggle failed: {other:?}"),
     };
     assert!(initial_status.enabled);
@@ -529,6 +501,25 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
         }
     }
 
+    // Context rotation broadcasts IpcEvent::PtySnapshot -> Remote WS must forward WS_TAG_PTY_SNAPSHOT.
+    pty.emit_output("bot-1", PtyOutputMsg::Data(vec![b'x'; 250_000]));
+    harness.tick().await;
+    let mut saw_rotation_snapshot = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !saw_rotation_snapshot {
+        let msg = tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            ws.next(),
+        )
+        .await
+        .expect("timed out waiting for WS_TAG_PTY_SNAPSHOT after rotation")
+        .unwrap()
+        .unwrap();
+        if let Message::Binary(bin) = msg && bin.first() == Some(&WS_TAG_PTY_SNAPSHOT) {
+            saw_rotation_snapshot = true;
+        }
+    }
+
     // Send raw Ctrl+C (0x03) over binary WS_TAG_PTY_INPUT and verify it reaches the Bot PTY.
     ws.send(Message::Binary(vec![WS_TAG_PTY_INPUT, 0x03].into()))
         .await
@@ -612,7 +603,7 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
         })
         .await;
     let off_status: RemoteStatus = match off_resp {
-        IpcResponse::Ok(v) => serde_json::from_value(v).unwrap(),
+        IpcResponse::RemoteStatus(st) => st,
         other => panic!("RemoteToggle off failed: {other:?}"),
     };
     assert!(!off_status.enabled);

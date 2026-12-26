@@ -195,10 +195,7 @@ fn render_pty_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
     }
 
     let Some(active_id) = app.active_bot_id.as_deref() else {
-        let msg = match app.locale {
-            Locale::En => "No bots running",
-            Locale::Zh => "暂无运行中的机器人",
-        };
+        let msg = swarmoo_core::i18n::t(app.locale, "tui.no_bots");
         frame.render_widget(Paragraph::new(msg), area);
         return;
     };
@@ -217,7 +214,7 @@ fn render_pty_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
         return;
     };
 
-    let rf = pane.terminal.render_frame();
+    let rf = pane.client.render_frame();
     let default_bg = rf.default_bg;
     let buf = frame.buffer_mut();
     let base_style = Style::default()
@@ -275,7 +272,7 @@ fn render_footer(app: &TuiApp, frame: &mut Frame<'_>, area: Rect) {
         .active_bot_id
         .as_deref()
         .and_then(|id| app.panes.get(id))
-        .map(|p| (p.terminal.scroll_offset(), p.terminal.scrollback_len()))
+        .map(|p| (p.client.scroll_offset(), p.client.scrollback_len()))
         .filter(|(offset, _)| *offset > 0)
         .map(|(offset, total)| match app.locale {
             Locale::En => format!(" +{offset}/{total} "),
@@ -304,10 +301,7 @@ fn render_footer(app: &TuiApp, frame: &mut Frame<'_>, area: Rect) {
         right_limit
     };
 
-    let hints = match app.locale {
-        Locale::En => " Alt+←/→ Switch | Alt+1-9 Jump | Ctrl+C Interrupt | Alt+L EN/中文 | Ctrl+Q Quit",
-        Locale::Zh => " Alt+←/→ 切换 | Alt+1-9 跳转 | Ctrl+C 中断 | Alt+L EN/中文 | Ctrl+Q 退出",
-    };
+    let hints = swarmoo_core::i18n::t(app.locale, "tui.footer");
     let avail = hints_limit.saturating_sub(area.x) as usize;
     buf.set_stringn(area.x, area.y, hints, avail, bar_style);
 }

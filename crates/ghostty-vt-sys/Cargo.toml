@@ -1,7 +1,0 @@
-[package]
-name = "ghostty-vt-sys"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-links = "ghostty-vt"
-build = "build.rs"

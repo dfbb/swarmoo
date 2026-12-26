@@ -5,8 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use swarmoo_core::{Bot, BotState, IpcEvent, IpcRequest, Locale, WorkspaceSnapshot};
 use swarmoo_vt::{
-    KeyAction, KeyCode as VtKeyCode, KeyEncoder, KeyInput, Mods, Terminal as VtTerminal,
-    encode_paste_with_mode,
+    ClientTerminal, KeyAction, KeyCode as VtKeyCode, KeyInput, Mods,
 };
 
 use crate::render;
@@ -15,13 +14,13 @@ pub(crate) const MAX_SCROLLBACK: usize = 10_000;
 const WHEEL_SCROLL_LINES: usize = 3;
 
 pub(crate) struct BotPane {
-    pub terminal: VtTerminal,
+    pub client: ClientTerminal,
 }
 
 impl BotPane {
     fn new(cols: u16, rows: u16) -> Self {
         Self {
-            terminal: VtTerminal::new(cols.max(1), rows.max(1), MAX_SCROLLBACK),
+            client: ClientTerminal::new(cols, rows, MAX_SCROLLBACK),
         }
     }
 }
@@ -86,11 +85,11 @@ impl TuiApp {
         let Some(bot_id) = self.active_bot_id.clone() else {
             return Vec::new();
         };
-        let bracketed = self
+        let bytes = self
             .panes
             .get(&bot_id)
-            .is_some_and(|p| p.terminal.bracketed_paste_mode());
-        let bytes = encode_paste_with_mode(text, bracketed);
+            .map(|p| p.client.encode_paste(text))
+            .unwrap_or_else(|| text.as_bytes().to_vec());
         if bytes.is_empty() {
             Vec::new()
         } else {
@@ -102,7 +101,7 @@ impl TuiApp {
         self.viewport = (cols.max(1), rows.max(1));
         let (pty_cols, pty_rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
         for pane in self.panes.values_mut() {
-            pane.terminal.resize(pty_cols, pty_rows);
+            pane.client.resize(pty_cols, pty_rows);
         }
         let Some(bot_id) = self.active_bot_id.clone() else {
             return Vec::new();
@@ -152,11 +151,11 @@ impl TuiApp {
         let Some(input) = to_vt_key_input(key) else {
             return Vec::new();
         };
-        let mut encoder = KeyEncoder::new();
-        if let Some(pane) = self.panes.get(&bot_id) {
-            encoder.sync_from_terminal(&pane.terminal);
-        }
-        let bytes = encoder.encode(&input);
+        let bytes = self
+            .panes
+            .get(&bot_id)
+            .map(|pane| pane.client.encode_key(&input))
+            .unwrap_or_else(|| swarmoo_vt::KeyEncoder::new().encode(&input));
         if bytes.is_empty() {
             Vec::new()
         } else {
@@ -194,10 +193,7 @@ impl TuiApp {
         let Some(pane) = self.panes.get_mut(active_id) else {
             return;
         };
-        let cur = pane.terminal.scroll_offset() as isize;
-        let max = pane.terminal.scrollback_len() as isize;
-        let next = (cur + delta_from_bottom).clamp(0, max) as usize;
-        pane.terminal.set_scroll_offset(next);
+        pane.client.scroll_by(delta_from_bottom);
     }
 
     fn cycle_bot(&mut self, delta: isize) -> Vec<IpcRequest> {
@@ -266,9 +262,11 @@ impl TuiApp {
                 rows,
                 vt_replay,
             } => {
-                let mut pane = BotPane::new(cols, rows);
-                pane.terminal.feed(&vt_replay);
-                self.panes.insert(bot_id, pane);
+                let pane = self
+                    .panes
+                    .entry(bot_id)
+                    .or_insert_with(|| BotPane::new(cols, rows));
+                pane.client.apply_snapshot(cols, rows, &vt_replay);
             }
             IpcEvent::PtyOutput { bot_id, data, .. } => {
                 let (cols, rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
@@ -276,7 +274,7 @@ impl TuiApp {
                     .panes
                     .entry(bot_id)
                     .or_insert_with(|| BotPane::new(cols, rows));
-                pane.terminal.feed(&data);
+                pane.client.apply_output(&data);
             }
             IpcEvent::BotStateChanged { bot_id, state } => {
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {

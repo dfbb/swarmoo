@@ -145,7 +145,9 @@ impl WorktreeManager {
             clear_readonly_tree(worktree_path)?;
         }
 
-        let path_str = worktree_path.to_string_lossy().into_owned();
+        let canonical =
+            fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let path_str = canonical.to_string_lossy().into_owned();
         let mut args = vec!["worktree", "remove"];
         if force {
             args.push("--force");
@@ -524,5 +526,22 @@ pub(crate) fn clear_readonly_tree(root: &Path) -> Result<(), WorktreeError> {
 }
 
 pub(crate) fn canonical_or_original(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }

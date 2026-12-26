@@ -266,10 +266,6 @@ async fn handle_tool_call(id: Value, params: Value, ctx: &McpContext) -> Value {
     };
 
     let result = match IpcClient::request(&ctx.socket_path, &ipc_req).await {
-        Ok(IpcResponse::Ok(val)) => {
-            let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-            tool_result(text, false)
-        }
         Ok(IpcResponse::CasConflict {
             current_version,
             current_value_json,
@@ -305,6 +301,11 @@ async fn handle_tool_call(id: Value, params: Value, ctx: &McpContext) -> Value {
             .to_string(),
             true,
         ),
+        Ok(resp) => {
+            let val = resp.to_payload_json();
+            let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+            tool_result(text, false)
+        }
         Err(err) => tool_result(
             json!({
                 "status": "ipc_error",

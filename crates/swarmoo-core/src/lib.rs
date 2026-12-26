@@ -19,8 +19,9 @@ pub use domain::{
     TaskStatus, WorkspaceSnapshot,
 };
 pub use ipc::{
-    IpcClient, IpcEvent, IpcFrame, IpcListener, IpcRequest, IpcResponse, IpcStream,
-    MAX_IPC_FRAME_BYTES, read_frame, write_frame,
+    IpcClient, IpcEvent, IpcFrame, IpcListener, IpcRequest, IpcResponse, IpcSession,
+    IpcSessionHandle, IpcStream, MAX_IPC_FRAME_BYTES, PaseoStartResult, SleepytokenTickResult,
+    read_frame, write_frame,
 };
 pub use paths::SwarmooPaths;
 pub use redact::redact_secrets;

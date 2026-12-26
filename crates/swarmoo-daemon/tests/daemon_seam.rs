@@ -11,10 +11,12 @@ use swarmoo_core::{
     PRIORITY_WORKER, PaseoMode, PowCommandResult, PowEvidence, ProjectSpec, ResetCardHookConfig,
     SafetyMode, SleepytokenConfig, SleepytokenSourcesConfig, TaskSpec, TaskStatus,
 };
+use swarmoo_daemon::engine::DaemonOptions;
 use swarmoo_daemon::harness::DaemonHarness;
 use swarmoo_daemon::service::render_service_unit;
-use swarmoo_quota::{AccountCandidate, FixtureProbeEnv, QuotaRoots};
+use swarmoo_quota::{FixtureProbeEnv, OsProbeEnv, QuotaRoots};
 use swarmoo_store::EventNew;
+use swarmoo_tunnel::DefaultTunnelBackend;
 
 fn init_git_repo(dir: &Path) {
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -50,7 +52,7 @@ async fn upsert_default_project(h: &DaemonHarness, repo: &Path, safety_mode: Saf
         }))
         .await;
     match resp {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Project(p) => p.id,
         other => panic!("unexpected response: {other:?}"),
     }
 }
@@ -90,7 +92,7 @@ async fn project_upsert_creates_single_admin_and_human_soft_preempts_and_ctrl_c_
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Bot(b) => b.id,
         other => panic!("spawn failed: {other:?}"),
     };
 
@@ -234,11 +236,11 @@ async fn paseo_three_modes_spawn_bare_worktree_workers_and_teardown_on_accept() 
             })
             .await;
         let v = match resp {
-            IpcResponse::Ok(v) => v,
+            IpcResponse::PaseoStarted(v) => v,
             other => panic!("PaseoStart failed: {other:?}"),
         };
-        let task_id = v["task_id"].as_str().unwrap();
-        let worker_id = v["worker_bot_id"].as_str().unwrap();
+        let task_id = &v.task_id;
+        let worker_id = &v.worker_bot_id;
         let worker = h.core().store().get_bot(worker_id).unwrap().unwrap();
         assert!(worker.bare_profile);
         let wt = worker.worktree_path.as_ref().unwrap().clone();
@@ -274,7 +276,7 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Bot(b) => b.id,
         other => panic!("{other:?}"),
     };
     let task_id = match h
@@ -292,7 +294,7 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Task(t) => t.id,
         other => panic!("{other:?}"),
     };
 
@@ -355,7 +357,7 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
             },
         })
         .await;
-    assert!(matches!(ok, IpcResponse::Ok(_)), "unexpected: {ok:?}");
+    assert!(matches!(ok, IpcResponse::Task(_)), "unexpected: {ok:?}");
     let task = h.core().store().get_task(&task_id).unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::ReadyForReview);
     let rev_id = task.reviewer_bot_id.unwrap();
@@ -363,28 +365,43 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
     assert_eq!(rev.role, BotRole::Reviewer);
     assert_ne!(rev.engine, EngineKind::Codex);
 
-    // Blocking review without `file:line` is rejected.
+    // Blocking review without `file:line` is rejected via Local IPC TaskReviewVerdict.
     let no_line = h
-        .core()
-        .submit_review_verdict(&task_id, false, "looks buggy")
+        .request(IpcRequest::TaskReviewVerdict {
+            task_id: task_id.clone(),
+            approved: false,
+            findings: "looks buggy".into(),
+        })
         .await;
-    assert!(no_line.is_err());
+    assert!(matches!(no_line, IpcResponse::Error { .. }));
 
     // Round 1 blocking finding -> automatic rework.
-    let r1 = h
-        .core()
-        .submit_review_verdict(&task_id, false, "src/lib.rs:2 missing doc and edge check")
+    let r1 = match h
+        .request(IpcRequest::TaskReviewVerdict {
+            task_id: task_id.clone(),
+            approved: false,
+            findings: "src/lib.rs:2 missing doc and edge check".into(),
+        })
         .await
-        .unwrap();
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("expected Task on r1, got {other:?}"),
+    };
     assert_eq!(r1.status, TaskStatus::Rework);
     assert_eq!(r1.review_rounds, 1);
 
     // Round 2 blocking finding -> cap exceeded -> escalated to Global User Inbox.
-    let r2 = h
-        .core()
-        .submit_review_verdict(&task_id, false, "src/lib.rs:2 still broken on empty input")
+    let r2 = match h
+        .request(IpcRequest::TaskReviewVerdict {
+            task_id: task_id.clone(),
+            approved: false,
+            findings: "src/lib.rs:2 still broken on empty input".into(),
+        })
         .await
-        .unwrap();
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("expected Task on r2, got {other:?}"),
+    };
     assert_eq!(r2.status, TaskStatus::Escalated);
     let blockers = h
         .core()
@@ -402,12 +419,15 @@ async fn circuit_breaker_freezes_bot_after_three_identical_errors_and_emits_bloc
     let h = DaemonHarness::start(tmp.path().join("home")).await;
     let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
 
+    // Emit 3 consecutive identical error lines through the real ScriptedPtyBackend seam.
     for _ in 0..3 {
-        h.core()
-            .record_bot_error("admin-proj-1", "compile_error_e0308", 100)
-            .await
-            .unwrap();
+        h.pty().emit_output(
+            "admin-proj-1",
+            swarmoo_pty::PtyOutputMsg::Data(b"error[E0308]: mismatched types\n".to_vec()),
+        );
     }
+    h.tick().await;
+
     let bot = h.core().store().get_bot("admin-proj-1").unwrap().unwrap();
     assert_eq!(bot.state, BotState::Error);
     let ledger = h.core().store().ledger_summary(Some(&project_id)).unwrap();
@@ -560,7 +580,9 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
 
     let now = Utc.with_ymd_and_hms(2026, 12, 26, 10, 0, 0).unwrap();
     let codex_home = tmp.path().join("codex-a");
+    let codex_b = tmp.path().join("codex-b");
     fs::create_dir_all(codex_home.join("sessions")).unwrap();
+    fs::create_dir_all(&codex_b).unwrap();
     let reset_epoch = (now + chrono::Duration::minutes(90)).timestamp();
     let line = serde_json::json!({
         "type": "event_msg",
@@ -577,13 +599,24 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
     let probe = FixtureProbeEnv::new(
         now,
         QuotaRoots {
-            codex_homes: vec![codex_home.clone()],
+            codex_homes: vec![codex_home.clone(), codex_b],
             claude_config_dirs: vec![],
             agy_bin: Some("agy".into()),
         },
     );
 
-    let h = DaemonHarness::start_with_probe(tmp.path().join("home"), Arc::new(probe)).await;
+    let h = DaemonHarness::start_with_options(
+        tmp.path().join("home"),
+        Arc::new(probe),
+        Arc::new(DefaultTunnelBackend),
+        DaemonOptions {
+            submit_delay: Duration::ZERO,
+            enable_os_inhibit: false,
+            context_budget_tokens: 400,
+            ..Default::default()
+        },
+    )
+    .await;
     let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
 
     // Sleepytoken OFF by default returns skipped.
@@ -594,7 +627,7 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
         })
         .await
     {
-        IpcResponse::Ok(v) => assert_eq!(v["ran"], false),
+        IpcResponse::Sleepytoken(res) => assert!(!res.ran),
         other => panic!("{other:?}"),
     }
 
@@ -626,7 +659,7 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
         .await;
     assert!(matches!(
         h.core().handle_request(IpcRequest::QuotaProbeNow).await,
-        IpcResponse::Ok(_)
+        IpcResponse::Quota(_)
     ));
 
     match h
@@ -636,10 +669,15 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
         })
         .await
     {
-        IpcResponse::Ok(v) => {
-            assert_eq!(v["ran"], true);
-            assert!(v["branch"].as_str().unwrap().starts_with("sleepytoken/"));
-            assert!(!v["candidate_text"].as_str().unwrap().contains("sk-1234567890"));
+        IpcResponse::Sleepytoken(res) => {
+            assert!(res.ran);
+            assert!(res.branch.as_deref().unwrap().starts_with("sleepytoken/"));
+            assert!(
+                !res.candidate_text
+                    .as_deref()
+                    .unwrap()
+                    .contains("sk-1234567890")
+            );
         }
         other => panic!("sleepytoken failed: {other:?}"),
     }
@@ -664,7 +702,7 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Bot(b) => b.id,
         other => panic!("{other:?}"),
     };
     let wt_path = h
@@ -677,32 +715,38 @@ async fn quota_hot_handoff_sleepytoken_and_context_rotation() {
         .unwrap();
     fs::write(wt_path.join("src/progress.rs"), "pub fn step() {}\n").unwrap();
 
-    let next_id = h
-        .core()
-        .perform_hot_handoff(
-            &worker_id,
-            &[AccountCandidate {
-                engine: EngineKind::Codex,
-                account_profile: Some("b".into()),
-                config_dir: Some(tmp.path().join("codex-b")),
-                cost_rank: 1,
-            }],
-            "quota reserve reached",
-        )
-        .await
-        .unwrap();
-    let replacement = h.core().store().get_bot(&next_id).unwrap().unwrap();
-    assert_eq!(replacement.worktree_path.as_deref(), Some(wt_path.as_path()));
-    assert!(h.pty().sent_bytes(&next_id).windows(10).any(|w| w == b"handoff.md" || w == b"## Handoff"));
+    // Emit a rate-limit banner on the worker's PTY -> Scheduler tick triggers automatic Hot Handoff.
+    h.pty().emit_output(
+        &worker_id,
+        swarmoo_pty::PtyOutputMsg::Data(b"HTTP 429 rate limit exceeded\n".to_vec()),
+    );
+    h.tick().await;
 
-    // ~60% context rotation rebuilds handoff.md and restarts PTY cleanly.
-    let rotated = h
+    let replacement = h
         .core()
-        .rotate_context_if_needed(&next_id, 65_000, 100_000, false)
-        .await
-        .unwrap();
-    assert!(rotated);
-    assert!(h.pty().kills(&next_id) >= 1);
+        .store()
+        .list_bots(Some(&project_id))
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id != worker_id && b.nickname.ends_with("-ho"))
+        .expect("automatic Hot Handoff must spawn replacement bot");
+    let next_id = replacement.id.clone();
+    assert_eq!(replacement.worktree_path.as_deref(), Some(wt_path.as_path()));
+    assert!(
+        h.pty()
+            .sent_bytes(&next_id)
+            .windows(10)
+            .any(|w| w == b"handoff.md" || w == b"## Handoff")
+    );
+
+    // Exceeding ~60% of context_budget_tokens triggers automatic context rotation on tick.
+    let big_output = "a".repeat(1200);
+    h.pty().emit_output(
+        &next_id,
+        swarmoo_pty::PtyOutputMsg::Data(big_output.into_bytes()),
+    );
+    h.tick().await;
+    assert!(h.pty().kills(&next_id) >= 1, "context rotation must recycle old PTY");
 
     // InboxSend smoke check for zero-egress local store.
     let _ = h
@@ -746,7 +790,7 @@ async fn anti_sleep_tracks_active_bots_and_service_descriptors_are_valid() {
 
 #[tokio::test]
 async fn ipc_server_supports_persistent_rpc_and_pty_attach_ipc_frames() {
-    use swarmoo_core::{IpcClient, IpcEvent, IpcFrame, read_frame, write_frame};
+    use swarmoo_core::IpcEvent;
     use swarmoo_daemon::run_server_loop;
     use tokio::sync::watch;
 
@@ -770,42 +814,63 @@ async fn ipc_server_supports_persistent_rpc_and_pty_attach_ipc_frames() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Persistent RPC connection (GUI pattern): multiple bare IpcResponse frames on one stream.
-    let mut rpc = IpcClient::connect(&sock).await.unwrap();
+    // Unified Local IPC Session: SubscribeEvents receives live events BEFORE any PtyAttach,
+    // and multiplexes typed RPCs + PTY streaming on the exact same socket.
+    let mut session = swarmoo_core::IpcSession::connect(&sock).await.unwrap();
+    session.subscribe_events().await.unwrap();
     assert!(matches!(
-        IpcClient::send_request(&mut rpc, &IpcRequest::Ping)
-            .await
-            .unwrap(),
-        IpcResponse::Ok(_)
+        session.request(IpcRequest::Ping).await.unwrap(),
+        IpcResponse::Ack { .. }
     ));
     assert!(matches!(
-        IpcClient::send_request(&mut rpc, &IpcRequest::GetSnapshot)
-            .await
-            .unwrap(),
-        IpcResponse::Ok(_)
+        session.request(IpcRequest::GetSnapshot).await.unwrap(),
+        IpcResponse::Snapshot(_)
     ));
-    drop(rpc);
 
-    // Streaming PTY attach connection (TUI pattern): every reply is IpcFrame::{Response, Event}.
-    let mut stream = IpcClient::connect(&sock).await.unwrap();
-    write_frame(
-        &mut stream,
-        &IpcRequest::PtyAttach {
-            bot_id: bot_id.clone(),
+    // Pre-attach live event push works immediately (fixes 0-Bot TUI & pre-attach GUI blindness).
+    let _ = session
+        .request(IpcRequest::ChatPost {
+            project_id: project_id.clone(),
+            channel_id: "main".into(),
+            sender_id: "human".into(),
+            content: "pre-attach live event".into(),
+        })
+        .await
+        .unwrap();
+    let pre_ev = tokio::time::timeout(Duration::from_secs(2), session.recv_event())
+        .await
+        .expect("must receive ChatMessageAdded before any PtyAttach")
+        .unwrap();
+    assert!(matches!(pre_ev, IpcEvent::ChatMessageAdded(_)));
+
+    // PtyAttach on the same multiplexed session delivers Ack + PtySnapshot event.
+    assert!(matches!(
+        session
+            .request(IpcRequest::PtyAttach {
+                bot_id: bot_id.clone(),
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Ack { .. }
+    ));
+    let mut saw_snap = false;
+    for _ in 0..8 {
+        if let Ok(Some(IpcEvent::PtySnapshot {
+            bot_id: id,
             cols: 80,
             rows: 24,
-        },
-    )
-    .await
-    .unwrap();
-    let first: IpcFrame = read_frame(&mut stream).await.unwrap().unwrap();
-    assert!(matches!(first, IpcFrame::Response(IpcResponse::Ok(_))));
-    let second: IpcFrame = read_frame(&mut stream).await.unwrap().unwrap();
-    assert!(matches!(
-        second,
-        IpcFrame::Event(IpcEvent::PtySnapshot { bot_id: id, cols: 80, rows: 24, .. }) if id == bot_id
-    ));
-    drop(stream);
+            ..
+        })) = tokio::time::timeout(Duration::from_secs(2), session.recv_event()).await
+            && id == bot_id
+        {
+            saw_snap = true;
+            break;
+        }
+    }
+    assert!(saw_snap, "expected PtySnapshot event on unified IpcSession");
+    drop(session);
 
     let _ = stop_tx.send(true);
     server.await.unwrap();
@@ -821,6 +886,15 @@ async fn mf04_restart_and_rotation_preserve_engine_bare_profile_shims_and_output
     let worker_id = {
         let h = DaemonHarness::start(home.clone()).await;
         let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+        let _ = h
+            .request(IpcRequest::BbCasSet {
+                namespace: format!("project:{project_id}"),
+                key: "spec/goals".into(),
+                expected_version: 0,
+                value_json: r#"{"milestone":"m1"}"#.into(),
+                updated_by: "human".into(),
+            })
+            .await;
         match h
             .request(IpcRequest::BotSpawn(BotSpawnSpec {
                 id: Some("w-rot".into()),
@@ -839,7 +913,15 @@ async fn mf04_restart_and_rotation_preserve_engine_bare_profile_shims_and_output
             }))
             .await
         {
-            IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+            IpcResponse::Bot(b) => {
+                // Initial spawn injects real store-backed Hot Memory (spec/goals pointer).
+                let initial_sent = String::from_utf8_lossy(&h.pty().sent_bytes(&b.id)).to_string();
+                assert!(
+                    initial_sent.contains("spec/goals"),
+                    "initial spawn must inject store-backed Hot Memory: {initial_sent}"
+                );
+                b.id
+            }
             other => panic!("{other:?}"),
         }
     };
@@ -847,7 +929,18 @@ async fn mf04_restart_and_rotation_preserve_engine_bare_profile_shims_and_output
     // Restart removes nothing from disk; wipe shim/profile to prove restore regenerates them.
     let _ = fs::remove_dir_all(home.join("shims").join(&worker_id));
     let _ = fs::remove_dir_all(home.join("profiles").join(&worker_id));
-    let h2 = DaemonHarness::start(home.clone()).await;
+    let h2 = DaemonHarness::start_with_options(
+        home.clone(),
+        Arc::new(OsProbeEnv),
+        Arc::new(DefaultTunnelBackend),
+        DaemonOptions {
+            submit_delay: Duration::ZERO,
+            enable_os_inhibit: false,
+            context_budget_tokens: 400,
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(
         home.join("shims").join(&worker_id).join("git").exists(),
         "restart must regenerate shims"
@@ -857,29 +950,46 @@ async fn mf04_restart_and_rotation_preserve_engine_bare_profile_shims_and_output
         "restart must rebuild Bare Profile"
     );
 
-    // Rotation must keep `on_pty_output` live instead of blackholing output.
+    // Rotation triggered automatically via PTY output + tick emits PtySnapshot,
+    // injects real store-backed Hot Memory, and keeps `on_pty_output` live.
     let mut rx = h2.core().subscribe_events();
-    assert!(
-        h2.core()
-            .rotate_context_if_needed(&worker_id, 65_000, 100_000, false)
-            .await
-            .unwrap()
+    h2.pty().emit_output(
+        &worker_id,
+        swarmoo_pty::PtyOutputMsg::Data("b".repeat(1200).into_bytes()),
     );
+    h2.tick().await;
+    assert!(h2.pty().kills(&worker_id) >= 1, "tick must rotate over-budget session");
+    let rotated_sent = String::from_utf8_lossy(&h2.pty().sent_bytes(&worker_id)).to_string();
+    assert!(
+        rotated_sent.contains("spec/goals") && rotated_sent.contains("# Handoff"),
+        "rotation must inject store-backed Hot Memory + handoff.md: {rotated_sent}"
+    );
+
     h2.pty().emit_output(
         &worker_id,
         swarmoo_pty::PtyOutputMsg::Data(b"after-rotate-banner".to_vec()),
     );
+    let mut saw_snapshot = false;
     let mut saw_output = false;
-    for _ in 0..20 {
-        if let Ok(Ok(swarmoo_core::IpcEvent::PtyOutput { bot_id, data, .. })) =
-            tokio::time::timeout(Duration::from_millis(20), rx.recv()).await
-            && bot_id == worker_id
-            && data.windows(12).any(|w| w == b"after-rotate")
-        {
-            saw_output = true;
-            break;
+    for _ in 0..30 {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await {
+            match ev {
+                swarmoo_core::IpcEvent::PtySnapshot { bot_id, .. } if bot_id == worker_id => {
+                    saw_snapshot = true;
+                }
+                swarmoo_core::IpcEvent::PtyOutput { bot_id, data, .. }
+                    if bot_id == worker_id && data.windows(12).any(|w| w == b"after-rotate") =>
+                {
+                    saw_output = true;
+                }
+                _ => {}
+            }
+            if saw_snapshot && saw_output {
+                break;
+            }
         }
     }
+    assert!(saw_snapshot, "rotation must broadcast a fresh IpcEvent::PtySnapshot");
     assert!(saw_output, "rotated PTY must continue streaming IpcEvent::PtyOutput");
 }
 
@@ -892,19 +1002,27 @@ async fn mf05_hot_handoff_links_account_auth_into_bare_profile() {
     fs::create_dir_all(&codex_b).unwrap();
     fs::write(codex_b.join("auth.json"), "opaque-auth-b").unwrap();
 
-    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let probe = FixtureProbeEnv::new(
+        Utc::now(),
+        QuotaRoots {
+            codex_homes: vec![codex_b.clone()],
+            claude_config_dirs: vec![],
+            agy_bin: None,
+        },
+    );
+    let h = DaemonHarness::start_with_probe(tmp.path().join("home"), Arc::new(probe)).await;
     let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
     let worker_id = match h
         .request(IpcRequest::BotSpawn(BotSpawnSpec {
             id: Some("w-auth".into()),
-            project_id,
+            project_id: project_id.clone(),
             nickname: None,
             avatar_id: None,
             engine: EngineKind::Codex,
             role: BotRole::Worker,
             model_slot: ModelSlot::Coder,
             safety_mode: None,
-            account_profile: Some("a".into()),
+            account_profile: Some("codex-a".into()),
             mcp_enabled: false,
             bare_profile: true,
             worktree_slug: Some("auth-wt".into()),
@@ -912,25 +1030,24 @@ async fn mf05_hot_handoff_links_account_auth_into_bare_profile() {
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Bot(b) => b.id,
         other => panic!("{other:?}"),
     };
-    let next_id = h
+    h.pty().emit_output(
+        &worker_id,
+        swarmoo_pty::PtyOutputMsg::Data(b"429 rate limit exceeded\n".to_vec()),
+    );
+    h.tick().await;
+    let next = h
         .core()
-        .perform_hot_handoff(
-            &worker_id,
-            &[AccountCandidate {
-                engine: EngineKind::Codex,
-                account_profile: Some("b".into()),
-                config_dir: Some(codex_b.clone()),
-                cost_rank: 1,
-            }],
-            "quota reserve",
-        )
-        .await
-        .unwrap();
+        .store()
+        .list_bots(Some(&project_id))
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id != worker_id && b.nickname.ends_with("-ho"))
+        .expect("rate limit + tick must trigger automatic Hot Handoff");
     assert!(
-        h.core().paths().profile_dir(&next_id).join("auth.json").exists(),
+        h.core().paths().profile_dir(&next.id).join("auth.json").exists(),
         "hot handoff must link whitelisted auth.json into replacement Bare Profile"
     );
 }
@@ -978,7 +1095,7 @@ async fn mf06_tiering_denies_unapproved_flagship_and_merges_project_overrides() 
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Project(p) => p.id,
         other => panic!("{other:?}"),
     };
     let denied = h
@@ -1027,7 +1144,7 @@ async fn mf07_waiting_human_requeue_preserves_attempts_and_bot_wakes_route() {
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Bot(b) => b.id,
         other => panic!("{other:?}"),
     };
 
@@ -1104,7 +1221,7 @@ async fn mf08_pow_allowlist_catches_already_committed_out_of_allowlist_file() {
         }))
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Bot(b) => b.id,
         other => panic!("{other:?}"),
     };
     let wt = h
@@ -1168,10 +1285,9 @@ async fn mf09_live_state_overlays_snapshot_and_natural_exit_releases_anti_sleep(
     );
     assert!(!h.core().anti_sleep_active(), "natural PTY exit must release anti-sleep");
     match h.request(IpcRequest::GetSnapshot).await {
-        IpcResponse::Ok(v) => {
-            let bots = v["bots"].as_array().unwrap();
-            let admin = bots.iter().find(|b| b["id"] == admin_id.as_str()).unwrap();
-            assert_eq!(admin["state"], "done");
+        IpcResponse::Snapshot(snap) => {
+            let admin = snap.bots.iter().find(|b| b.id == admin_id).unwrap();
+            assert_eq!(admin.state, BotState::Done);
         }
         other => panic!("{other:?}"),
     }
@@ -1210,7 +1326,7 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
             dest: tpl_path.clone(),
         })
         .await,
-        IpcResponse::Ok(_)
+        IpcResponse::PathResult { .. }
     ));
     let _ = h
         .request(IpcRequest::PromptReset {
@@ -1224,7 +1340,7 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
         })
         .await
     {
-        IpcResponse::Ok(v) => v["id"].as_str().unwrap().to_string(),
+        IpcResponse::Project(p) => p.id,
         other => panic!("TemplateImport failed: {other:?}"),
     };
     assert!(repo2.join("workspace.yaml").is_file(), "imported workspace.yaml must be materialized");
@@ -1237,14 +1353,9 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
         "imported blackboard_keys must be seeded"
     );
     match h.request(IpcRequest::PromptList).await {
-        IpcResponse::Ok(v) => {
-            let worker = v
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["role"] == "worker")
-                .unwrap();
-            assert!(worker["content"].as_str().unwrap().contains("Custom poteto prompt"));
+        IpcResponse::Prompts(list) => {
+            let worker = list.iter().find(|p| p.role == "worker").unwrap();
+            assert!(worker.content.contains("Custom poteto prompt"));
         }
         other => panic!("{other:?}"),
     }
@@ -1299,15 +1410,243 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
         .request(IpcRequest::SleepytokenTick { project_id: p_st })
         .await
     {
-        IpcResponse::Ok(v) => {
-            assert_eq!(v["ran"], true);
+        IpcResponse::Sleepytoken(res) => {
+            assert!(res.ran);
             assert!(
-                v["candidate_text"]
-                    .as_str()
+                res.candidate_text
+                    .as_deref()
                     .unwrap()
                     .contains("Improve diagnostics export")
             );
         }
         other => panic!("sleepytoken sessions tick failed: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pty_rotation_drop_exited_breaker_and_shutdown_preserve_state_without_deadlock() {
+    use parking_lot::Mutex;
+    use swarmoo_core::SwarmooPaths;
+    use swarmoo_daemon::{DaemonCore, DaemonDeps, PtyBackend, PtySession};
+    use swarmoo_pty::{PtyExitStatus, PtyOutputMsg, PtySpawnOpts};
+    use tokio::sync::watch;
+
+    type Callback = Arc<Mutex<Box<dyn FnMut(PtyOutputMsg) + Send>>>;
+
+    #[derive(Clone, Default)]
+    struct DropExitedBackend {
+        callbacks: Arc<Mutex<Vec<(String, Callback)>>>,
+    }
+
+    struct DropExitedSession {
+        cb: Callback,
+    }
+
+    impl PtySession for DropExitedSession {
+        fn write_all(&self, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn kill(&self) -> std::io::Result<()> {
+            // Mirrors Windows ClosePseudoConsole + POSIX read_loop drain synchronously invoking
+            // on_output(Data) and on_output(Exited) during kill().
+            (self.cb.lock())(PtyOutputMsg::Data(b"trailing-after-kill\n".to_vec()));
+            (self.cb.lock())(PtyOutputMsg::Exited(PtyExitStatus {
+                code: 0,
+                signal: None,
+            }));
+            Ok(())
+        }
+    }
+
+    impl Drop for DropExitedSession {
+        fn drop(&mut self) {
+            // Mirrors PosixPty::drop / WindowsPty::drop synchronously invoking on_output(Exited).
+            (self.cb.lock())(PtyOutputMsg::Exited(PtyExitStatus {
+                code: 0,
+                signal: None,
+            }));
+        }
+    }
+
+    impl PtyBackend for DropExitedBackend {
+        fn spawn(
+            &self,
+            opts: PtySpawnOpts,
+            on_output: Box<dyn FnMut(PtyOutputMsg) + Send>,
+        ) -> std::io::Result<Box<dyn PtySession>> {
+            let bot_id = opts
+                .env
+                .iter()
+                .find(|(k, _)| k == "SWARMOO_BOT_ID")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let cb = Arc::new(Mutex::new(on_output));
+            self.callbacks.lock().push((bot_id, Arc::clone(&cb)));
+            Ok(Box::new(DropExitedSession { cb }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let home = tmp.path().join("home");
+    let backend = DropExitedBackend::default();
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+    let core = DaemonCore::init(
+        SwarmooPaths::from_home(home.clone()),
+        DaemonDeps {
+            pty_backend: Arc::new(backend.clone()),
+            probe_env: Arc::new(OsProbeEnv),
+            tunnel_backend: Arc::new(DefaultTunnelBackend),
+            remote_bind_addr: None,
+            options: DaemonOptions {
+                submit_delay: Duration::ZERO,
+                enable_os_inhibit: false,
+                context_budget_tokens: 400,
+                breaker_max_errors: 2,
+                ..Default::default()
+            },
+        },
+        shutdown_tx,
+    )
+    .await
+    .unwrap();
+
+    let project_id = match core
+        .handle_request(IpcRequest::ProjectUpsert(ProjectSpec {
+            id: None,
+            name: "DropLock".into(),
+            primary_repo_path: repo,
+            readonly_repos: vec![],
+            safety_mode: SafetyMode::Tiered,
+            jrpg_theme: JrpgTheme::Office,
+            template_source: None,
+            config_json: None,
+        }))
+        .await
+    {
+        IpcResponse::Project(p) => p.id,
+        other => panic!("{other:?}"),
+    };
+
+    // Spawn two bots: b-rot (tests rotation + shutdown) and b-brk (tests circuit breaker + Exited).
+    for id in ["b-rot", "b-brk"] {
+        let resp = core
+            .handle_request(IpcRequest::BotSpawn(BotSpawnSpec {
+                id: Some(id.into()),
+                project_id: project_id.clone(),
+                nickname: Some(id.into()),
+                avatar_id: None,
+                engine: EngineKind::Codex,
+                role: BotRole::Worker,
+                model_slot: ModelSlot::Coder,
+                safety_mode: None,
+                account_profile: None,
+                mcp_enabled: false,
+                bare_profile: true,
+                worktree_slug: None,
+                branch: None,
+            }))
+            .await;
+        assert!(matches!(resp, IpcResponse::Bot(_)));
+    }
+
+    let old_rot_cb = backend
+        .callbacks
+        .lock()
+        .iter()
+        .find(|(id, _)| id == "b-rot")
+        .unwrap()
+        .1
+        .clone();
+    // Push over context budget and tick: DropExitedSession::drop emits Exited synchronously.
+    (old_rot_cb.lock())(PtyOutputMsg::Data(vec![b'a'; 1200]));
+    tokio::time::timeout(Duration::from_secs(2), core.tick(core.now_utc_ts()))
+        .await
+        .expect("rotation must not deadlock when old PTY Drop emits Exited");
+
+    // Trailing stale Data / Exited from old rotated session must not mark rotated bot Done.
+    (old_rot_cb.lock())(PtyOutputMsg::Data(b"stale-data".to_vec()));
+    (old_rot_cb.lock())(PtyOutputMsg::Exited(PtyExitStatus {
+        code: 0,
+        signal: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let rot_bot = core.store().get_bot("b-rot").unwrap().unwrap();
+    assert_eq!(
+        rot_bot.state,
+        BotState::Idle,
+        "stale Exited from old PTY must not overwrite rotated session state"
+    );
+
+    // Trip circuit breaker on b-brk, then emit trailing Exited(1): must remain Error.
+    let brk_cb = backend
+        .callbacks
+        .lock()
+        .iter()
+        .find(|(id, _)| id == "b-brk")
+        .unwrap()
+        .1
+        .clone();
+    (brk_cb.lock())(PtyOutputMsg::Data(b"error: boom\n".to_vec()));
+    (brk_cb.lock())(PtyOutputMsg::Data(b"error: boom\n".to_vec()));
+    core.tick(core.now_utc_ts()).await;
+    (brk_cb.lock())(PtyOutputMsg::Exited(PtyExitStatus {
+        code: 1,
+        signal: None,
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let brk_bot = core.store().get_bot("b-brk").unwrap().unwrap();
+    assert_eq!(
+        brk_bot.state,
+        BotState::Error,
+        "Exited after circuit breaker must not overwrite BotState::Error"
+    );
+
+    // Clean shutdown drops b-rot's PTY (triggering Exited): SQLite state must stay active for restore.
+    core.shutdown().await;
+    let store = swarmoo_store::SwarmooStore::open(SwarmooPaths::from_home(home).db_file()).unwrap();
+    let persisted = store.get_bot("b-rot").unwrap().unwrap();
+    assert_eq!(
+        persisted.state,
+        BotState::Idle,
+        "clean shutdown must not persist BotState::Done and break session restore"
+    );
+}
+
+#[tokio::test]
+async fn prompt_import_zip_returns_rollback_compatible_backup_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let zip_path = tmp.path().join("exported.zip");
+    assert!(matches!(
+        h.request(IpcRequest::PromptExportZip {
+            dest: zip_path.clone(),
+        })
+        .await,
+        IpcResponse::PathResult { .. }
+    ));
+    let backup = match h
+        .request(IpcRequest::PromptImportZip { src: zip_path })
+        .await
+    {
+        IpcResponse::BackupResult { backup } => backup,
+        other => panic!("PromptImportZip failed: {other:?}"),
+    };
+    assert!(
+        !backup.contains('/') && !backup.contains('\\'),
+        "BackupResult must return archive basename, got: {backup}"
+    );
+    match h
+        .request(IpcRequest::PromptRollback {
+            backup_name: backup,
+        })
+        .await
+    {
+        IpcResponse::Prompts(recs) => assert!(!recs.is_empty()),
+        other => panic!("PromptRollback rejected returned backup name: {other:?}"),
     }
 }

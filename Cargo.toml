@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/ghostty-vt-sys",
     "crates/swarmoo-vt",
     "crates/swarmoo-pty",
     "crates/swarmoo-core",
@@ -26,7 +25,6 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal workspace crates
-ghostty-vt-sys = { path = "crates/ghostty-vt-sys" }
 swarmoo-vt = { path = "crates/swarmoo-vt" }
 swarmoo-pty = { path = "crates/swarmoo-pty" }
 swarmoo-core = { path = "crates/swarmoo-core" }

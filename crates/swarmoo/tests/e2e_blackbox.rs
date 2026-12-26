@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use swarmoo_core::{
     BotRole, BotSpawnSpec, BotState, EngineKind, InboxCategory, InboxStatus, IpcClient, IpcEvent,
-    IpcFrame, IpcRequest, IpcResponse, JrpgTheme, ModelSlot, ProjectSpec, SafetyMode,
-    SwarmooPaths, TaskSpec, TaskStatus, read_frame, write_frame,
+    IpcRequest, IpcResponse, JrpgTheme, ModelSlot, ProjectSpec, SafetyMode,
+    SwarmooPaths, TaskSpec, TaskStatus,
 };
 use swarmoo_worktree::{DEFAULT_SHIM_TOOLS, build_shim_env, generate_shims};
 
@@ -278,7 +278,7 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
         )
         .await
         .unwrap();
-        assert!(matches!(resp, IpcResponse::Ok(_)), "ProjectUpsert={resp:?}");
+        assert!(matches!(resp, IpcResponse::Project(_)), "ProjectUpsert={resp:?}");
         let _ = IpcClient::request(
             &sock,
             &IpcRequest::TaskUpsert(TaskSpec {
@@ -428,7 +428,7 @@ fn cwd_root_shim_tiered_hold_reject_hooks_and_readonly() {
         )
         .await
         .unwrap();
-        assert!(matches!(resp, IpcResponse::Ok(_)), "ProjectUpsert={resp:?}");
+        assert!(matches!(resp, IpcResponse::Project(_)), "ProjectUpsert={resp:?}");
         let resp = IpcClient::request(
             &sock,
             &IpcRequest::BotSpawn(BotSpawnSpec {
@@ -449,7 +449,7 @@ fn cwd_root_shim_tiered_hold_reject_hooks_and_readonly() {
         )
         .await
         .unwrap();
-        assert!(matches!(resp, IpcResponse::Ok(_)), "BotSpawn={resp:?}");
+        assert!(matches!(resp, IpcResponse::Bot(_)), "BotSpawn={resp:?}");
     });
 
     let shim_dir = paths.shim_dir("admin-p1");
@@ -504,7 +504,7 @@ fn cwd_root_shim_tiered_hold_reject_hooks_and_readonly() {
     rt.block_on(async {
         let mut approval_id = None;
         for _ in 0..80 {
-            if let IpcResponse::Ok(v) = IpcClient::request(
+            if let IpcResponse::InboxItems(items) = IpcClient::request(
                 &sock,
                 &IpcRequest::InboxList {
                     scope: "user".into(),
@@ -514,13 +514,11 @@ fn cwd_root_shim_tiered_hold_reject_hooks_and_readonly() {
             )
             .await
             .unwrap()
-                && let Some(arr) = v.as_array()
-                && let Some(it) = arr.iter().find(|i| {
-                    i["category"] == serde_json::to_value(InboxCategory::Approval).unwrap()
-                        && i["status"] == serde_json::to_value(InboxStatus::Pending).unwrap()
+                && let Some(it) = items.iter().find(|i| {
+                    i.category == InboxCategory::Approval && i.status == InboxStatus::Pending
                 })
             {
-                approval_id = it["id"].as_str().map(String::from);
+                approval_id = Some(it.id.clone());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -577,33 +575,30 @@ fn cwd_root_real_daemon_pty_ctrl_c_and_grandchild_reaping() {
         )
         .await
         .unwrap();
-        assert!(matches!(resp, IpcResponse::Ok(_)), "ProjectUpsert={resp:?}");
+        assert!(matches!(resp, IpcResponse::Project(_)), "ProjectUpsert={resp:?}");
 
-        let mut stream = IpcClient::connect(&sock).await.unwrap();
-        write_frame(
-            &mut stream,
-            &IpcRequest::PtyAttach {
+        let mut session = swarmoo_core::IpcSession::connect(&sock).await.unwrap();
+        let attach_resp = session
+            .request(IpcRequest::PtyAttach {
                 bot_id: "admin-p1".into(),
                 cols: 80,
                 rows: 24,
-            },
-        )
-        .await
-        .unwrap();
-        let first: IpcFrame = read_frame(&mut stream).await.unwrap().unwrap();
-        assert!(matches!(first, IpcFrame::Response(IpcResponse::Ok(_))));
+            })
+            .await
+            .unwrap();
+        assert!(matches!(attach_resp, IpcResponse::Ack { .. }));
 
         let mut captured = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(Ok(Some(frame))) =
-                tokio::time::timeout(Duration::from_millis(200), read_frame::<_, IpcFrame>(&mut stream)).await
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), session.recv_event()).await
             {
-                match frame {
-                    IpcFrame::Event(IpcEvent::PtySnapshot { vt_replay, .. }) => {
+                match ev {
+                    IpcEvent::PtySnapshot { vt_replay, .. } => {
                         captured.extend_from_slice(&vt_replay);
                     }
-                    IpcFrame::Event(IpcEvent::PtyOutput { data, .. }) => {
+                    IpcEvent::PtyOutput { data, .. } => {
                         captured.extend_from_slice(&data);
                     }
                     _ => {}

@@ -15,7 +15,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use swarmoo_core::{Bot, InboxItem, IpcEvent, IpcRequest, IpcResponse, RemoteStatus};
+use swarmoo_core::{IpcEvent, RemoteStatus};
 use swarmoo_tunnel::{
     TunnelHttpRequest, TunnelHttpResponse, TunnelOrigin, TunnelWsDecision, TunnelWsRequest,
 };
@@ -282,14 +282,14 @@ async fn handle_http_request(
                 )
             }
             (Method::GET, "/_remote/bots") => {
-                let bots = fetch_bots(&state.core).await;
+                let bots = state.core.list_live_bots();
                 json_response(
                     StatusCode::OK,
                     serde_json::to_string(&bots).unwrap_or_else(|_| "[]".into()),
                 )
             }
             (Method::GET, "/_remote/inbox") => {
-                let items = fetch_user_inbox(&state.core).await;
+                let items = state.core.list_user_inbox();
                 json_response(
                     StatusCode::OK,
                     serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()),
@@ -301,19 +301,17 @@ async fn handle_http_request(
                 };
                 match state
                     .core
-                    .handle_request(IpcRequest::InboxResolve {
-                        item_id: payload.item_id,
-                        approved: payload.approved,
-                        note: payload.note,
-                    })
+                    .resolve_inbox_direct(&payload.item_id, payload.approved, payload.note)
                     .await
                 {
-                    IpcResponse::Ok(v) => json_response(StatusCode::OK, v.to_string()),
-                    IpcResponse::Error { message, .. } => json_response(
+                    Ok(item) => json_response(
+                        StatusCode::OK,
+                        serde_json::to_string(&item).unwrap_or_else(|_| "{}".into()),
+                    ),
+                    Err((_, message)) => json_response(
                         StatusCode::BAD_REQUEST,
                         serde_json::json!({ "error": message }).to_string(),
                     ),
-                    _ => json_response(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"internal"}"#),
                 }
             }
             _ => json_response(StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#),
@@ -371,6 +369,18 @@ async fn serve_ws_session<S>(
             }
             ev_res = events.recv() => {
                 match ev_res {
+                    Ok(IpcEvent::PtySnapshot {
+                        bot_id, vt_replay, ..
+                    }) => {
+                        if attached_bot.as_deref() == Some(bot_id.as_str()) {
+                            let mut frame = Vec::with_capacity(1 + vt_replay.len());
+                            frame.push(WS_TAG_PTY_SNAPSHOT);
+                            frame.extend_from_slice(&vt_replay);
+                            if sink.send(Message::Binary(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Ok(IpcEvent::PtyOutput { bot_id, data, .. }) => {
                         if attached_bot.as_deref() == Some(bot_id.as_str()) {
                             let mut frame = Vec::with_capacity(1 + data.len());
@@ -388,7 +398,7 @@ async fn serve_ws_session<S>(
                         }
                     }
                     Ok(IpcEvent::InboxUpdated { item_id, scope }) if scope == "user" => {
-                        let items = fetch_user_inbox(&core).await;
+                        let items = core.list_user_inbox();
                         let msg = WsServerMsg::InboxUpdated { item_id, scope, items };
                         if send_json(&mut sink, &msg).await.is_err() {
                             break;
@@ -407,19 +417,14 @@ async fn serve_ws_session<S>(
                         if bin.first() == Some(&WS_TAG_PTY_INPUT)
                             && let Some(ref bot_id) = attached_bot
                         {
-                            let _ = core
-                                .handle_request(IpcRequest::PtyInput {
-                                    bot_id: bot_id.clone(),
-                                    bytes: bin[1..].to_vec(),
-                                })
-                                .await;
+                            let _ = core.send_pty_input(bot_id, &bin[1..]);
                         }
                     }
                     Message::Text(txt) => {
                         let parsed: Result<WsClientMsg, _> = serde_json::from_str(&txt);
                         match parsed {
                             Ok(WsClientMsg::ListBots) => {
-                                let bots = fetch_bots(&core).await;
+                                let bots = core.list_live_bots();
                                 if send_json(&mut sink, &WsServerMsg::Bots { bots }).await.is_err() {
                                     break;
                                 }
@@ -451,20 +456,13 @@ async fn serve_ws_session<S>(
                                 }
                             }
                             Ok(WsClientMsg::PtyResize { bot_id, cols, rows }) => {
-                                let _ = core
-                                    .handle_request(IpcRequest::PtyResize { bot_id, cols, rows })
-                                    .await;
+                                let _ = core.resize_pty(&bot_id, cols, rows);
                             }
                             Ok(WsClientMsg::PtyInput { bot_id, text }) => {
-                                let _ = core
-                                    .handle_request(IpcRequest::PtyInput {
-                                        bot_id,
-                                        bytes: text.into_bytes(),
-                                    })
-                                    .await;
+                                let _ = core.send_pty_input(&bot_id, text.as_bytes());
                             }
                             Ok(WsClientMsg::InboxList) => {
-                                let items = fetch_user_inbox(&core).await;
+                                let items = core.list_user_inbox();
                                 if send_json(&mut sink, &WsServerMsg::InboxItems { items })
                                     .await
                                     .is_err()
@@ -477,27 +475,19 @@ async fn serve_ws_session<S>(
                                 approved,
                                 note,
                             }) => {
-                                match core
-                                    .handle_request(IpcRequest::InboxResolve {
-                                        item_id: item_id.clone(),
-                                        approved,
-                                        note,
-                                    })
-                                    .await
-                                {
-                                    IpcResponse::Ok(_) => {
+                                match core.resolve_inbox_direct(&item_id, approved, note).await {
+                                    Ok(_) => {
                                         let _ = send_json(
                                             &mut sink,
                                             &WsServerMsg::InboxResolved { item_id, approved },
                                         )
                                         .await;
                                     }
-                                    IpcResponse::Error { message, .. } => {
+                                    Err((_, message)) => {
                                         let _ =
                                             send_json(&mut sink, &WsServerMsg::Error { message })
                                                 .await;
                                     }
-                                    _ => {}
                                 }
                             }
                             Err(err) => {
@@ -534,31 +524,6 @@ where
 {
     let txt = serde_json::to_string(msg).unwrap_or_else(|_| r#"{"type":"error","message":"encode"}"#.into());
     sink.send(Message::Text(txt.into())).await
-}
-
-async fn fetch_bots(core: &Arc<DaemonCore>) -> Vec<Bot> {
-    match core.handle_request(IpcRequest::GetSnapshot).await {
-        IpcResponse::Ok(v) => v
-            .get("bots")
-            .cloned()
-            .and_then(|b| serde_json::from_value(b).ok())
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
-async fn fetch_user_inbox(core: &Arc<DaemonCore>) -> Vec<InboxItem> {
-    match core
-        .handle_request(IpcRequest::InboxList {
-            scope: "user".into(),
-            project_id: None,
-            bot_id: None,
-        })
-        .await
-    {
-        IpcResponse::Ok(v) => serde_json::from_value(v).unwrap_or_default(),
-        _ => Vec::new(),
-    }
 }
 
 fn validate_ws_key(headers: &HeaderMap) -> Option<String> {
