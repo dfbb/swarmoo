@@ -187,8 +187,10 @@ pub fn has_active_choice_chrome(tail: &str) -> bool {
 }
 
 fn anchors_overlap(a: &[String], b: &[String]) -> bool {
-    a.iter()
-        .any(|l| b.iter().any(|r| r == l || r.contains(l) || l.contains(r)))
+    a.iter().any(|l| {
+        b.iter()
+            .any(|r| r == l || (r.len() >= 6 && l.len() >= 6 && (r.contains(l) || l.contains(r))))
+    })
 }
 
 fn strip_box_and_spinner(line: &str) -> String {
@@ -247,7 +249,7 @@ fn strip_elapsed_timers(s: &str) -> String {
 }
 
 fn is_transient_status_line(lower: &str) -> bool {
-    ["running command", "working ("]
+    ["running command", "working (", "⎿ tip:"]
         .iter()
         .any(|needle| lower.contains(needle))
 }

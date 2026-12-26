@@ -610,6 +610,7 @@ async fn shim_check_holds_in_tiered_allows_in_yolo_and_denies_in_readonly() {
                 .list_user_inbox(Some(&project_id), Some(InboxStatus::Pending))
                 .unwrap();
             if let Some(it) = items.into_iter().find(|i| i.category == InboxCategory::Approval) {
+                assert_eq!(it.target_bot_id.as_deref(), Some("admin-proj-1"));
                 found = Some(it.id);
                 break;
             }

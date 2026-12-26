@@ -808,7 +808,8 @@ impl SwarmooStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
                         reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
-                 FROM blackboard_tasks WHERE project_id = ?1 ORDER BY id ASC",
+                 FROM blackboard_tasks WHERE project_id = ?1
+                 ORDER BY CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC, rowid DESC",
             )?;
             for row in stmt.query_map(params![pid], row_to_task)? {
                 out.push(row??);
@@ -817,7 +818,8 @@ impl SwarmooStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
                         reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
-                 FROM blackboard_tasks ORDER BY id ASC",
+                 FROM blackboard_tasks
+                 ORDER BY CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC, rowid DESC",
             )?;
             for row in stmt.query_map([], row_to_task)? {
                 out.push(row??);

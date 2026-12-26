@@ -1,10 +1,12 @@
 use serde_json::{Value, json};
 
 use crate::domain::{
-    BotRole, BotSpawnSpec, EngineKind, InboxCategory, InboxNew, InboxScope, ModelSlot,
-    PRIORITY_ADMIN, PRIORITY_WORKER, PowEvidence, SafetyMode, TaskSpec, TaskStatus,
+    BotRole, BotSpawnSpec, EngineKind, InboxCategory, InboxNew, InboxScope, InboxStatus,
+    ModelSlot, PRIORITY_ADMIN, PRIORITY_WORKER, PowEvidence, SafetyMode, TaskSpec, TaskStatus,
 };
 use crate::ipc::{IpcRequest, IpcResponse};
+
+pub const DEFAULT_LIST_LIMIT: usize = 20;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollabContext {
@@ -18,7 +20,17 @@ pub enum PostFilter {
     #[default]
     None,
     BotsByProject(Option<String>),
-    TasksByProject(Option<String>),
+    Tasks {
+        project_id: Option<String>,
+        status: Option<TaskStatus>,
+        task_id: Option<String>,
+        limit: usize,
+        include_pow: bool,
+    },
+    Inbox {
+        status: Option<InboxStatus>,
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +65,8 @@ pub enum CollabOp {
         scope: String,
         project_id: Option<String>,
         bot_id: Option<String>,
+        status: Option<InboxStatus>,
+        limit: Option<usize>,
     },
     InboxResolve {
         item_id: String,
@@ -98,6 +112,10 @@ pub enum CollabOp {
     },
     TaskList {
         project_id: Option<String>,
+        status: Option<TaskStatus>,
+        task_id: Option<String>,
+        limit: Option<usize>,
+        include_pow: bool,
     },
     TaskSubmitPow {
         task_id: String,
@@ -185,13 +203,18 @@ impl CollabOp {
                 scope,
                 project_id,
                 bot_id,
+                status,
+                limit,
             } => Ok((
                 IpcRequest::InboxList {
                     scope,
                     project_id: project_id.or_else(|| ctx.project_id.clone()),
                     bot_id,
                 },
-                PostFilter::None,
+                PostFilter::Inbox {
+                    status,
+                    limit: limit.unwrap_or(DEFAULT_LIST_LIMIT),
+                },
             )),
             Self::InboxResolve {
                 item_id,
@@ -291,9 +314,21 @@ impl CollabOp {
                 }),
                 PostFilter::None,
             )),
-            Self::TaskList { project_id } => Ok((
+            Self::TaskList {
+                project_id,
+                status,
+                task_id,
+                limit,
+                include_pow,
+            } => Ok((
                 IpcRequest::GetSnapshot,
-                PostFilter::TasksByProject(project_id.or_else(|| ctx.project_id.clone())),
+                PostFilter::Tasks {
+                    project_id: project_id.or_else(|| ctx.project_id.clone()),
+                    status,
+                    task_id,
+                    limit: limit.unwrap_or(DEFAULT_LIST_LIMIT),
+                    include_pow,
+                },
             )),
             Self::TaskSubmitPow { task_id, pow } => {
                 Ok((IpcRequest::TaskSubmitPow { task_id, pow }, PostFilter::None))
@@ -324,13 +359,50 @@ pub fn project_response(resp: IpcResponse, filter: PostFilter) -> Value {
                 .collect();
             serde_json::to_value(bots).unwrap_or_else(|_| json!([]))
         }
-        (IpcResponse::Snapshot(snap), PostFilter::TasksByProject(pid)) => {
-            let tasks: Vec<_> = snap
+        (
+            IpcResponse::Snapshot(snap),
+            PostFilter::Tasks {
+                project_id,
+                status,
+                task_id,
+                limit,
+                include_pow,
+            },
+        ) => {
+            let mut tasks: Vec<_> = snap
                 .tasks
                 .into_iter()
-                .filter(|t| pid.as_deref().is_none_or(|p| t.project_id == p))
+                .filter(|t| project_id.as_deref().is_none_or(|p| t.project_id == p))
+                .filter(|t| status.is_none_or(|s| t.status == s))
+                .filter(|t| task_id.as_deref().is_none_or(|id| t.id == id))
                 .collect();
+            tasks.sort_by_key(|t| matches!(t.status, TaskStatus::Done));
+            tasks.truncate(limit);
+            if !include_pow && task_id.is_none() {
+                for t in &mut tasks {
+                    if t.status == TaskStatus::Done {
+                        t.pow_evidence_json = None;
+                    }
+                }
+            }
             serde_json::to_value(tasks).unwrap_or_else(|_| json!([]))
+        }
+        (IpcResponse::InboxItems(mut items), PostFilter::Inbox { status, limit }) => {
+            if let Some(st) = status {
+                items.retain(|it| it.status == st);
+            }
+            items.sort_by(|a, b| {
+                (a.status != InboxStatus::Pending)
+                    .cmp(&(b.status != InboxStatus::Pending))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+            });
+            items.truncate(limit);
+            for it in &mut items {
+                if it.status != InboxStatus::Pending {
+                    it.pow_evidence_json = None;
+                }
+            }
+            serde_json::to_value(items).unwrap_or_else(|_| json!([]))
         }
         (other, _) => other.to_payload_json(),
     }

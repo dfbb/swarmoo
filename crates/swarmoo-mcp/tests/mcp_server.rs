@@ -518,3 +518,161 @@ async fn mcp_rejects_unknown_fields_and_proxies_inbox_list_and_chat_list() {
 
     ipc_task.abort();
 }
+
+#[tokio::test]
+async fn task_and_inbox_lists_bound_order_strip_historical_pow_and_expose_schema_enums() {
+    let (_dir, paths) = test_paths();
+
+    // Build 25 tasks: newest-first (as returned by SwarmooStore::list_tasks), mixing Done and active.
+    let mut tasks = Vec::new();
+    for i in (0..25).rev() {
+        let status = match i {
+            24 => swarmoo_core::TaskStatus::Done,
+            5 => swarmoo_core::TaskStatus::ReadyForReview,
+            3 => swarmoo_core::TaskStatus::Rework,
+            _ => swarmoo_core::TaskStatus::Done,
+        };
+        tasks.push(swarmoo_core::BlackboardTask {
+            id: format!("t-{i:02}"),
+            project_id: "proj-1".into(),
+            swarm_id: None,
+            title: format!("Task {i}"),
+            deps: vec![],
+            assignee_bot_id: Some("b1".into()),
+            reviewer_bot_id: None,
+            branch: None,
+            status,
+            pow_status: Some("verified".into()),
+            pow_evidence_json: Some(format!(r#"{{"task":{i}}}"#)),
+            review_rounds: 0,
+        });
+    }
+
+    // Build 25 inbox items with varied status and timestamps (intentionally unsorted input).
+    let mut inbox_items = Vec::new();
+    for i in 0..25 {
+        let status = match i {
+            2 | 20 => swarmoo_core::InboxStatus::Pending,
+            _ => swarmoo_core::InboxStatus::Approved,
+        };
+        inbox_items.push(swarmoo_core::InboxItem {
+            id: format!("inb-{i:02}"),
+            scope: InboxScope::Bot,
+            target_bot_id: Some("b1".into()),
+            project_id: Some("proj-1".into()),
+            category: InboxCategory::Request,
+            payload_json: "{}".into(),
+            pow_evidence_json: Some(format!(r#"{{"inb":{i}}}"#)),
+            priority: 10,
+            status,
+            created_at: 1000 + i as i64,
+        });
+    }
+
+    let (_recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), move |req| match req {
+        IpcRequest::GetSnapshot => IpcResponse::Snapshot(swarmoo_core::WorkspaceSnapshot {
+            projects: vec![],
+            bots: vec![],
+            tasks: tasks.clone(),
+            user_inbox: vec![],
+            quota: Default::default(),
+            ledger: Default::default(),
+            remote: Default::default(),
+            config: Default::default(),
+        }),
+        IpcRequest::InboxList { .. } => IpcResponse::InboxItems(inbox_items.clone()),
+        _ => IpcResponse::ack("ok"),
+    })
+    .await;
+
+    let ctx = McpContext::new(paths.ipc_socket(), Some("admin-1".into()), Some("proj-1".into()));
+    let responses = run_session(
+        ctx,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_list","arguments":{"status":"done","limit":3,"include_pow":true}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{"task_id":"t-24"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot","status":"pending","limit":1}}}),
+        ],
+    )
+    .await;
+
+    // Schema enums check.
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    let prop_enum = |tool: &str, prop: &str| -> Vec<String> {
+        tools
+            .iter()
+            .find(|t| t["name"] == tool)
+            .unwrap()["inputSchema"]["properties"][prop]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        prop_enum("inbox_send", "category"),
+        ["decision", "approval", "blocker", "deliverable", "request", "error", "wake"]
+    );
+    assert_eq!(
+        prop_enum("inbox_list", "status"),
+        ["pending", "approved", "rejected", "resolved"]
+    );
+    assert_eq!(
+        prop_enum("task_list", "status"),
+        ["pending", "in_progress", "ready_for_review", "rework", "done", "blocked", "escalated"]
+    );
+    assert_eq!(
+        prop_enum("bot_spawn", "engine"),
+        ["claude_code", "codex", "agy", "open_code", "pi", "dsh_tui"]
+    );
+    assert_eq!(
+        prop_enum("bot_spawn", "role"),
+        ["admin", "planner", "worker", "reviewer"]
+    );
+
+    // Default task_list: <= 20, active-first, Done PoW stripped, ReadyForReview PoW preserved.
+    let default_tasks: Vec<Value> =
+        serde_json::from_str(responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(default_tasks.len(), 20);
+    assert_eq!(default_tasks[0]["id"], "t-05");
+    assert_eq!(default_tasks[1]["id"], "t-03");
+    assert!(default_tasks[0]["pow_evidence_json"].is_string());
+    assert!(default_tasks[1]["pow_evidence_json"].is_string());
+    assert!(default_tasks[2]["pow_evidence_json"].is_null());
+    assert_eq!(default_tasks[2]["pow_status"], "verified");
+
+    // Filtered status=done limit=3 include_pow=true.
+    let done_with_pow: Vec<Value> =
+        serde_json::from_str(responses[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(done_with_pow.len(), 3);
+    assert_eq!(done_with_pow[0]["id"], "t-24");
+    assert!(done_with_pow[0]["pow_evidence_json"].is_string());
+
+    // Single task_id lookup keeps pow_evidence_json even on Done task.
+    let single_task: Vec<Value> =
+        serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(single_task.len(), 1);
+    assert_eq!(single_task[0]["id"], "t-24");
+    assert!(single_task[0]["pow_evidence_json"].is_string());
+
+    // Default inbox_list: <= 20, Pending-first newest-first, historical PoW stripped.
+    let default_inbox: Vec<Value> =
+        serde_json::from_str(responses[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(default_inbox.len(), 20);
+    assert_eq!(default_inbox[0]["id"], "inb-20");
+    assert_eq!(default_inbox[1]["id"], "inb-02");
+    assert!(default_inbox[0]["pow_evidence_json"].is_string());
+    assert_eq!(default_inbox[2]["id"], "inb-24");
+    assert!(default_inbox[2]["pow_evidence_json"].is_null());
+
+    // Filtered status=pending limit=1.
+    let pending_one: Vec<Value> =
+        serde_json::from_str(responses[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(pending_one.len(), 1);
+    assert_eq!(pending_one[0]["id"], "inb-20");
+
+    ipc_task.abort();
+}

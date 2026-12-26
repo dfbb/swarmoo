@@ -2658,7 +2658,7 @@ impl DaemonCore {
                 let item = self
                     .send_inbox(InboxNew {
                         scope: InboxScope::User,
-                        target_bot_id: None,
+                        target_bot_id: Some(bot_id.to_string()),
                         project_id: Some(project.id),
                         category: InboxCategory::Approval,
                         payload_json: json!({

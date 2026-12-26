@@ -413,4 +413,38 @@ fn tiered_mode_allows_disabling_git_hooks_and_non_recursive_temp_cleanup() {
         evaluate_command(&ctx, "rm", &s(&["-f", tmp_hook.to_str().unwrap()])),
         CommandVerdict::Allow { .. }
     ));
+
+    // Recursive rm of an ephemeral mktemp-style subdir inside temp_dir() is allowed,
+    // while temp root itself, /tmp, traversal, and symlink-out stay ApprovalRequired.
+    let tmp_root = std::env::temp_dir();
+    let ephemeral = tmp_root.join("tmp.abc12345");
+    assert!(matches!(
+        evaluate_command(&ctx, "rm", &s(&["-rf", ephemeral.to_str().unwrap()])),
+        CommandVerdict::Allow { .. }
+    ));
+    let parent_escape = format!("{}/../outside", tmp_root.display());
+    for blocked in [
+        tmp_root.to_str().unwrap(),
+        "/tmp",
+        "/tmp/something",
+        parent_escape.as_str(),
+    ] {
+        assert!(
+            matches!(
+                evaluate_command(&ctx, "rm", &s(&["-rf", blocked])),
+                CommandVerdict::ApprovalRequired { .. }
+            ),
+            "expected ApprovalRequired for rm -rf {blocked}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let escape_link_dir = tempfile::tempdir_in(&tmp_root).unwrap();
+        let link = escape_link_dir.path().join("escape");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        assert!(matches!(
+            evaluate_command(&ctx, "rm", &s(&["-rf", link.to_str().unwrap()])),
+            CommandVerdict::ApprovalRequired { .. }
+        ));
+    }
 }

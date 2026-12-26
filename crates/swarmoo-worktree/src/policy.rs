@@ -384,8 +384,10 @@ fn evaluate_non_git_tiered(ctx: &CommandContext<'_>, tool: &str, args: &[String]
             if !after_double_dash && arg.starts_with('-') {
                 continue;
             }
-            let allow_temp = !is_recursive && is_path_inside_temp_dir(ctx.cwd, arg);
-            if !is_path_inside_worktree(ctx.worktree_root, ctx.cwd, arg) && !allow_temp {
+            let in_worktree = is_path_inside_worktree(ctx.worktree_root, ctx.cwd, arg);
+            let allow_temp = !is_lexically_inside(ctx.worktree_root, ctx.cwd, arg)
+                && is_safe_ephemeral_temp_target(ctx.cwd, arg, is_recursive);
+            if !in_worktree && !allow_temp {
                 return CommandVerdict::ApprovalRequired {
                     reason: format!(
                         "{tool} target '{arg}' escapes worktree root '{}'",
@@ -435,20 +437,100 @@ fn is_primary_branch(branch: &str, configured: Option<&str>) -> bool {
     configured.is_some_and(|p| p == normalized)
 }
 
-fn is_path_inside_temp_dir(cwd: &Path, raw_target: &str) -> bool {
+fn is_safe_ephemeral_temp_target(cwd: &Path, raw_target: &str, is_recursive: bool) -> bool {
+    if raw_target.is_empty()
+        || raw_target.starts_with('~')
+        || raw_target.contains(['*', '?', '['])
+        || Path::new(raw_target)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
     let tmp = std::env::temp_dir();
-    if is_path_inside_worktree(&tmp, cwd, raw_target) {
+    let canon_tmp = canonical_or_original(&tmp);
+    let is_shared_tmp = canon_tmp == Path::new("/tmp") || canon_tmp == Path::new("/private/tmp");
+    if let Some(rel) = strict_descendant_within(&tmp, cwd, raw_target)
+        && (!is_recursive || !is_shared_tmp || is_ephemeral_tmp_child(&rel))
+    {
         return true;
     }
     #[cfg(unix)]
     {
-        if is_path_inside_worktree(Path::new("/tmp"), cwd, raw_target)
-            || is_path_inside_worktree(Path::new("/private/tmp"), cwd, raw_target)
-        {
-            return true;
+        for root in [Path::new("/tmp"), Path::new("/private/tmp")] {
+            if let Some(rel) = strict_descendant_within(root, cwd, raw_target)
+                && (!is_recursive || is_ephemeral_tmp_child(&rel))
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+fn is_ephemeral_tmp_child(rel: &Path) -> bool {
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if first.starts_with("tmp.")
+        || first.starts_with("tmp-")
+        || first.starts_with("mktemp")
+        || first.starts_with("swarmoo-")
+    {
+        return true;
+    }
+    first.rsplit_once('.').is_some_and(|(prefix, suffix)| {
+        !prefix.is_empty() && suffix.len() >= 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn strict_descendant_within(root: &Path, cwd: &Path, raw_target: &str) -> Option<PathBuf> {
+    let canon_root = canonical_or_original(root);
+    let candidate = Path::new(raw_target);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    let lexical = lexical_normalize(&joined);
+    if !lexical.starts_with(&canon_root) && !lexical.starts_with(lexical_normalize(root)) {
+        return None;
+    }
+    let resolved = resolve_deepest_existing(&lexical)?;
+    if resolved == canon_root || !resolved.starts_with(&canon_root) {
+        return None;
+    }
+    resolved.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
+}
+
+fn resolve_deepest_existing(lexical: &Path) -> Option<PathBuf> {
+    let mut existing = lexical;
+    let mut tail = Vec::new();
+    while !existing.exists() && existing.symlink_metadata().is_err() {
+        let name = existing.file_name()?;
+        tail.push(name.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut resolved = canonical_or_original(existing);
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Some(resolved)
+}
+
+fn is_lexically_inside(root: &Path, cwd: &Path, raw_target: &str) -> bool {
+    if raw_target.starts_with('~') {
+        return false;
+    }
+    let canon_root = canonical_or_original(root);
+    let candidate = Path::new(raw_target);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    let lexical = lexical_normalize(&joined);
+    lexical.starts_with(&canon_root) || lexical.starts_with(lexical_normalize(root))
 }
 
 fn is_path_inside_worktree(worktree_root: &Path, cwd: &Path, raw_target: &str) -> bool {
@@ -470,23 +552,7 @@ fn is_path_inside_worktree(worktree_root: &Path, cwd: &Path, raw_target: &str) -
         }
     }
     // Resolve deepest existing ancestor to defeat symlink escapes (e.g. link-out/secret).
-    let mut existing = lexical.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() && existing.symlink_metadata().is_err() {
-        let Some(name) = existing.file_name() else {
-            return false;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return false;
-        };
-        existing = parent;
-    }
-    let mut resolved = canonical_or_original(existing);
-    for segment in tail.into_iter().rev() {
-        resolved.push(segment);
-    }
-    resolved.starts_with(&root)
+    resolve_deepest_existing(&lexical).is_some_and(|resolved| resolved.starts_with(&root))
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {

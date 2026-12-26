@@ -116,6 +116,10 @@ enum InboxAction {
         project: Option<String>,
         #[arg(long)]
         bot: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     Resolve {
         #[arg(long)]
@@ -249,6 +253,14 @@ enum TaskAction {
     List {
         #[arg(long)]
         project: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        include_pow: bool,
     },
     /// Submit structured Proof-of-Work for a Kanban task
     Pow {
@@ -416,11 +428,18 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 scope,
                 project,
                 bot,
+                status,
+                limit,
             } => {
+                let status_enum = status
+                    .map(|raw| parse_enum::<swarmoo_core::InboxStatus>(&raw, "status"))
+                    .transpose()?;
                 let op = CollabOp::InboxList {
                     scope,
                     project_id: project,
                     bot_id: bot,
+                    status: status_enum,
+                    limit,
                 };
                 run_collab_op(&paths, op, false).await
             }
@@ -639,8 +658,28 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 )
                 .await
             }
-            TaskAction::List { project } => {
-                run_collab_op(&paths, CollabOp::TaskList { project_id: project }, true).await
+            TaskAction::List {
+                project,
+                status,
+                task,
+                limit,
+                include_pow,
+            } => {
+                let status_enum = status
+                    .map(|raw| parse_enum::<TaskStatus>(&raw, "status"))
+                    .transpose()?;
+                run_collab_op(
+                    &paths,
+                    CollabOp::TaskList {
+                        project_id: project,
+                        status: status_enum,
+                        task_id: task,
+                        limit,
+                        include_pow,
+                    },
+                    true,
+                )
+                .await
             }
             TaskAction::Pow {
                 task,

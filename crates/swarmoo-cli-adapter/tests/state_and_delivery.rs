@@ -432,3 +432,48 @@ fn agy_and_claude_gate_waiting_human_on_active_choice_chrome_and_ignore_stale_sp
         PromptTransition::Opened { screen_tail } if screen_tail.contains("/tmp/chained.txt")
     ));
 }
+
+#[test]
+fn claude_active_spinner_overrides_lingering_footer_and_anchor_guards_short_substrings() {
+    use swarmoo_cli_adapter::{PromptTracker, PromptTransition, modal_anchor};
+
+    let claude_det = StateDetector::new(EngineKind::ClaudeCode);
+    let mut claude_teardown = Terminal::new(120, 36, 100);
+    claude_teardown.feed(
+        "\u{2733} Ebbing\u{2026} (4s \u{00b7} \u{2193} 236 tokens)\r\n\
+           \u{23bf} Tip: use /help\r\n\
+           Yes\r\n\
+         tab to amend \u{00b7} esc to cancel\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        claude_det.detect_from_terminal(&claude_teardown, &["\u{280b} Ebbing".into()]),
+        BotState::Thinking
+    );
+    assert_ne!(
+        claude_det.detect_from_terminal(&claude_teardown, &[]),
+        BotState::WaitingHuman
+    );
+
+    // `⎿ Tip:` must be dropped from modal_anchor.
+    assert!(
+        modal_anchor("Do you want to proceed?\n\u{23bf} Tip: use /help")
+            .iter()
+            .all(|l| !l.contains("tip:"))
+    );
+
+    // Short (<6 char) anchor line `ls` must NOT suppress a distinct chained modal `ls -la /etc`.
+    let mut term = Terminal::new(80, 12, 50);
+    term.feed(b"ls\r\n\xe2\x9d\xaf No\r\n  Yes\r\n");
+    let mut pt = PromptTracker::default();
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { .. }
+    ));
+    let _ = pt.begin_resolve(&term, "", true);
+    term.feed(b"\x1b[2J\x1b[Hls -la /etc\r\n\xe2\x9d\xaf No\r\n  Yes\r\n");
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { screen_tail } if screen_tail.contains("ls -la /etc")
+    ));
+}

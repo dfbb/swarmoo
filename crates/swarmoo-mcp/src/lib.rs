@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swarmoo_core::{
-    BotRole, CollabContext, CollabOp, EngineKind, InboxCategory, InboxScope, IpcClient,
-    IpcResponse, ModelSlot, PowCommandResult, PowEvidence, SafetyMode, SwarmooPaths, TaskStatus,
-    project_response,
+    BotRole, CollabContext, CollabOp, EngineKind, InboxCategory, InboxScope, InboxStatus,
+    IpcClient, IpcResponse, ModelSlot, PowCommandResult, PowEvidence, SafetyMode, SwarmooPaths,
+    TaskStatus, project_response,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -136,7 +136,10 @@ pub fn tool_definitions() -> Value {
                     "scope": { "type": "string", "enum": ["user", "bot"] },
                     "target_bot_id": { "type": "string" },
                     "project_id": { "type": "string" },
-                    "category": { "type": "string" },
+                    "category": {
+                        "type": "string",
+                        "enum": ["decision", "approval", "blocker", "deliverable", "request", "error", "wake"]
+                    },
                     "payload_json": { "type": "string" },
                     "pow_evidence_json": { "type": "string" },
                     "priority": { "type": "integer" }
@@ -147,13 +150,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "inbox_list",
-            "description": "List User or Bot Inbox items (scope='bot' supports project-wide listing or filtering by bot_id/nickname).",
+            "description": "List User or Bot Inbox items (pending-first, newest-first, default limit 20). When scope='bot', supports project-wide listing or filtering by bot_id/nickname.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scope": { "type": "string", "enum": ["user", "bot"] },
                     "project_id": { "type": "string" },
-                    "bot_id": { "type": "string" }
+                    "bot_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "approved", "rejected", "resolved"] },
+                    "limit": { "type": "integer", "minimum": 1 }
                 },
                 "additionalProperties": false
             }
@@ -252,8 +257,14 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string" },
-                    "engine": { "type": "string" },
-                    "role": { "type": "string" },
+                    "engine": {
+                        "type": "string",
+                        "enum": ["claude_code", "codex", "agy", "open_code", "pi", "dsh_tui"]
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": ["admin", "planner", "worker", "reviewer"]
+                    },
                     "nickname": { "type": "string" },
                     "model_slot": { "type": "string" },
                     "safety_mode": { "type": "string" },
@@ -280,7 +291,10 @@ pub fn tool_definitions() -> Value {
                     "assignee_bot_id": { "type": "string" },
                     "reviewer_bot_id": { "type": "string" },
                     "branch": { "type": "string" },
-                    "status": { "type": "string" }
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "in_progress", "ready_for_review", "rework", "done", "blocked", "escalated"]
+                    }
                 },
                 "required": ["title"],
                 "additionalProperties": false
@@ -288,11 +302,18 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "task_list",
-            "description": "List Blackboard tasks in the current or specified project.",
+            "description": "List Blackboard tasks (active-first, newest-first, default limit 20; omits pow_evidence_json on done tasks unless include_pow=true or task_id is set).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" }
+                    "project_id": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "in_progress", "ready_for_review", "rework", "done", "blocked", "escalated"]
+                    },
+                    "task_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "include_pow": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -497,6 +518,8 @@ fn parse_collab_op(tool: &str, args: Value) -> Result<CollabOp, String> {
                 scope: a.scope.unwrap_or_else(|| "user".to_string()),
                 project_id: a.project_id,
                 bot_id: a.bot_id,
+                status: a.status,
+                limit: a.limit,
             })
         }
         "inbox_ack" => {
@@ -580,9 +603,13 @@ fn parse_collab_op(tool: &str, args: Value) -> Result<CollabOp, String> {
             })
         }
         "task_list" => {
-            let a: ProjectFilterArgs = parse_args(args)?;
+            let a: TaskListArgs = parse_args(args)?;
             Ok(CollabOp::TaskList {
                 project_id: a.project_id,
+                status: a.status,
+                task_id: a.task_id,
+                limit: a.limit,
+                include_pow: a.include_pow.unwrap_or(false),
             })
         }
         "task_review" => {
@@ -671,6 +698,8 @@ struct InboxListArgs {
     scope: Option<String>,
     project_id: Option<String>,
     bot_id: Option<String>,
+    status: Option<InboxStatus>,
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -725,6 +754,16 @@ struct TaskSubmitPowArgs {
 #[serde(deny_unknown_fields)]
 struct ProjectFilterArgs {
     project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskListArgs {
+    project_id: Option<String>,
+    status: Option<TaskStatus>,
+    task_id: Option<String>,
+    limit: Option<usize>,
+    include_pow: Option<bool>,
 }
 
 #[derive(Deserialize)]
