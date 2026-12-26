@@ -2447,3 +2447,117 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn busy_turn_defers_delivery_human_overtakes_with_grace_and_worker_events_coalesce() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-q", "QueueProj", &repo).await;
+    harness.pty().set_cold_boot(true);
+
+    let bot_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-q",
+            "nickname": "AgyBusy",
+            "engine": "agy",
+            "role": "worker"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Boot to Idle first, then enter Running (`esc to cancel`).
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"? for shortcuts\r\n".to_vec()));
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[2J\x1b[Hrunning command\r\nesc to cancel\r\n".to_vec()));
+
+    // Enqueue 2 PRIORITY_WORKER bot inbox events + 1 PRIORITY_HUMAN chat event while busy.
+    for tag in ["w1", "w2"] {
+        let r = http_req(
+            addr,
+            Method::POST,
+            "/api/v1/inbox",
+            None,
+            Some(json!({
+                "scope": "bot",
+                "target_bot_id": bot_id,
+                "project_id": "proj-q",
+                "category": "request",
+                "payload_json": format!("{{\"msg\":\"{tag}\"}}"),
+                "priority": 10
+            })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let h = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-q",
+            "sender_id": "human",
+            "content": "@AgyBusy human-urgent"
+        })),
+    )
+    .await;
+    assert_eq!(h.status, StatusCode::OK, "{}", h.text());
+
+    // While Running, tick() must deliver 0 bytes and keep all events pending.
+    harness.tick().await;
+    assert!(
+        harness.pty().sent_bytes(&bot_id).is_empty(),
+        "busy PTY must never receive mid-turn injections"
+    );
+
+    // Return to Idle -> first tick delivers ONLY PRIORITY_HUMAN and arms post-delivery grace.
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[2J\x1b[H? for shortcuts\r\n".to_vec()));
+    harness.tick().await;
+    let first = String::from_utf8_lossy(&harness.pty().sent_bytes(&bot_id)).to_string();
+    assert!(first.contains("human-urgent"), "expected PRIORITY_HUMAN first: {first}");
+    assert!(!first.contains("w1") && !first.contains("w2"), "must not mix worker events into human turn: {first}");
+
+    // Immediate second tick within post_delivery_grace (1500ms) must NOT blast worker events yet.
+    let len_after_human = harness.pty().sent_bytes(&bot_id).len();
+    harness.tick().await;
+    assert_eq!(
+        harness.pty().sent_bytes(&bot_id).len(),
+        len_after_human,
+        "post_delivery_grace must hold queued worker events while CLI starts human turn"
+    );
+
+    // Simulate turn completion (Active -> Idle clears delivery_inflight_until): both worker events
+    // coalesce into a single delivery turn.
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[2J\x1b[Hrunning\r\nesc to cancel\r\n".to_vec()));
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[2J\x1b[H? for shortcuts\r\n".to_vec()));
+    harness.tick().await;
+    let second = String::from_utf8_lossy(&harness.pty().sent_bytes(&bot_id)[len_after_human..]).to_string();
+    assert!(
+        second.contains("w1") && second.contains("w2"),
+        "queued same-priority worker events must coalesce into one turn: {second}"
+    );
+
+    harness.shutdown().await;
+}

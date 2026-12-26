@@ -304,4 +304,29 @@ fn real_cli_screens_transition_cleanly_between_waiting_human_running_and_idle() 
         pt.observe(BotState::WaitingHuman, &agy_modal),
         PromptTransition::Opened { screen_tail } if screen_tail.contains("/tmp/other")
     ));
+
+    // 11. plan_injection defers busy/sleeping states and permits Idle.
+    for busy in [
+        BotState::Thinking,
+        BotState::Coding,
+        BotState::Running,
+        BotState::Reviewing,
+        BotState::Communicating,
+        BotState::Sleeping,
+    ] {
+        assert_eq!(plan_injection(busy, "ping"), DeliveryPlan::DeferredBusy, "state={busy:?}");
+    }
+    assert!(matches!(plan_injection(BotState::Idle, "ping"), DeliveryPlan::Ready { .. }));
+
+    // 12. Stale hook clears automatically when an explicit manifest idle_prompt renders.
+    let mut stale_det = StateDetector::new(EngineKind::Agy);
+    stale_det.observe_hook(BotState::Coding);
+    let mut non_idle = Terminal::new(80, 12, 50);
+    non_idle.feed(b"plain output");
+    assert!(!stale_det.clear_hook_if_idle_manifest(&non_idle, &[]));
+    assert_eq!(stale_det.detect_from_terminal(&non_idle, &[]), BotState::Coding);
+    let mut idle_term = Terminal::new(80, 12, 50);
+    idle_term.feed(b"? for shortcuts\r\n");
+    assert!(stale_det.clear_hook_if_idle_manifest(&idle_term, &[]));
+    assert_eq!(stale_det.detect_from_terminal(&idle_term, &[]), BotState::Idle);
 }

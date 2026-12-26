@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use swarmoo_cli_adapter::{
-    CliCapabilities, DeliveryPlan, PromptTracker, StateDetector, plan_injection,
+    CliCapabilities, DeliveryPlan, PromptTracker, StateDetector, is_state_deliverable,
+    plan_injection,
 };
 use swarmoo_core::{Bot, BotRole, BotState, CustomLlmApiConfig, EngineKind, IpcEvent};
 use swarmoo_memory::compile_hot_context_from_store;
@@ -46,6 +47,7 @@ pub(crate) struct BotRuntime {
     pub(crate) needs_context_prefix: bool,
     pub(crate) boot_ready: bool,
     pub(crate) spawned_at: Instant,
+    pub(crate) delivery_inflight_until: Option<Instant>,
     pub(crate) prompt_tracker: PromptTracker,
 }
 
@@ -88,12 +90,22 @@ impl BotRuntime {
             needs_context_prefix: !capabilities.native_hot_memory,
             boot_ready: !cold_boot_wait,
             spawned_at: Instant::now(),
+            delivery_inflight_until: None,
             prompt_tracker: PromptTracker::default(),
         }
     }
 
     pub(crate) fn is_boot_ready(&self, timeout: Duration) -> bool {
         self.boot_ready || self.spawned_at.elapsed() >= timeout
+    }
+
+    pub(crate) fn is_ready_for_delivery(&self, boot_timeout: Duration) -> bool {
+        self.session_id != 0
+            && self.is_boot_ready(boot_timeout)
+            && is_state_deliverable(self.last_state)
+            && self
+                .delivery_inflight_until
+                .is_none_or(|until| Instant::now() >= until)
     }
 
     pub(crate) fn account_terminal_progress(&mut self, prev_state: BotState, next_state: BotState) {
@@ -112,6 +124,7 @@ impl BotRuntime {
                 | BotState::Communicating
         );
         if was_active && next_state == BotState::Idle {
+            self.delivery_inflight_until = None;
             self.account_active_screen_delta();
         }
     }
@@ -135,6 +148,7 @@ impl BotRuntime {
 pub(crate) enum DeliverOutcome {
     Delivered,
     DeferredWaitingHuman,
+    DeferredBusy,
     NoSession,
 }
 
@@ -339,6 +353,7 @@ pub(crate) async fn deliver_to_session(
     text: &str,
     submit_delay: Duration,
     count_turn: bool,
+    post_delivery_grace: Duration,
 ) -> DeliverOutcome {
     let state = {
         let g = sessions.lock();
@@ -350,6 +365,7 @@ pub(crate) async fn deliver_to_session(
 
     match plan_injection(state, text) {
         DeliveryPlan::DeferredWaitingHuman => DeliverOutcome::DeferredWaitingHuman,
+        DeliveryPlan::DeferredBusy => DeliverOutcome::DeferredBusy,
         DeliveryPlan::Ready {
             paste_bytes,
             submit_bytes,
@@ -379,6 +395,9 @@ pub(crate) async fn deliver_to_session(
                 let _ = rt.session.write_all(&submit_bytes);
                 if count_turn {
                     rt.turns += 1;
+                    if !post_delivery_grace.is_zero() {
+                        rt.delivery_inflight_until = Some(Instant::now() + post_delivery_grace);
+                    }
                 }
                 rt.estimated_tokens = rt
                     .estimated_tokens
@@ -420,6 +439,7 @@ pub(crate) fn reset_runtime_after_rotation(
     rt.needs_context_prefix = !capabilities.native_hot_memory;
     rt.boot_ready = !cold_boot_wait;
     rt.spawned_at = Instant::now();
+    rt.delivery_inflight_until = None;
     rt.prompt_tracker.reset();
     if !rt.inhibiting {
         rt.inhibiting = true;

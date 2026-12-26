@@ -3,7 +3,9 @@ pub mod detect;
 pub mod profile;
 pub mod prompt;
 
-pub use delivery::{CTRL_C_BYTE, DeliveryPlan, SUBMIT_DELAY, plan_injection};
+pub use delivery::{
+    CTRL_C_BYTE, DeliveryPlan, SUBMIT_DELAY, is_state_deliverable, plan_injection,
+};
 pub use detect::{
     EngineManifest, ManifestRule, RuleSource, StateDetector, load_embedded_manifest,
 };

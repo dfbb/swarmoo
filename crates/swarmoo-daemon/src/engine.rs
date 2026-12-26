@@ -94,6 +94,7 @@ pub struct DaemonOptions {
     pub breaker_stall_secs: i64,
     pub context_budget_tokens: usize,
     pub boot_ready_timeout: Duration,
+    pub post_delivery_grace: Duration,
     pub enable_os_inhibit: bool,
     pub debug_api: DebugApiConfig,
 }
@@ -107,6 +108,7 @@ impl Default for DaemonOptions {
             breaker_stall_secs: 300,
             context_budget_tokens: 100_000,
             boot_ready_timeout: Duration::from_secs(5),
+            post_delivery_grace: Duration::from_millis(1500),
             enable_os_inhibit: true,
             debug_api: DebugApiConfig::from_env(),
         }
@@ -1317,6 +1319,8 @@ impl DaemonCore {
                             _ => None,
                         })
                         .collect();
+                    rt.detector
+                        .clear_hook_if_idle_manifest(&rt.terminal, &titles);
                     let matched = rt
                         .detector
                         .detect_matched_from_terminal(&rt.terminal, &titles);
@@ -1646,6 +1650,7 @@ impl DaemonCore {
             rt.last_state = state_hint;
             if state_hint == BotState::Idle {
                 rt.boot_ready = true;
+                rt.delivery_inflight_until = None;
             }
         }
         if self.store.get_bot(bot_id).map_err(err_store)?.is_some() {
@@ -1984,6 +1989,14 @@ impl DaemonCore {
                     breaker_due.push((bot_id.clone(), "session_stalled".into()));
                     continue;
                 }
+                if is_actively_working
+                    && !rt.detector.has_idle_rule()
+                    && now - rt.last_progress_ts >= 15
+                {
+                    // Tier-2 manifests lack idle_prompt rules; recover after 15s PTY silence.
+                    rt.last_state = BotState::Idle;
+                    rt.delivery_inflight_until = None;
+                }
                 if let Some(reason) = rt.pending_handoff_reason.take() {
                     handoff_due.push((bot_id.clone(), reason));
                     continue;
@@ -2049,11 +2062,11 @@ impl DaemonCore {
             return Ok(None);
         }
 
-        for ev in candidates {
+        for ev in &candidates {
             let Some(target) = ev.target_bot_id.clone() else {
                 if self.store.claim_event(&ev.id).await.map_err(err_store)? {
                     self.store.complete_event(&ev.id).await.map_err(err_store)?;
-                    return Ok(Some(ev.dedup_key));
+                    return Ok(Some(ev.dedup_key.clone()));
                 }
                 continue;
             };
@@ -2063,14 +2076,11 @@ impl DaemonCore {
                 continue;
             }
 
-            let ready = {
-                let g = self.sessions.lock();
-                g.get(&target).is_some_and(|rt| {
-                    rt.session_id != 0
-                        && rt.is_boot_ready(self.options.boot_ready_timeout)
-                        && !matches!(rt.last_state, BotState::WaitingHuman | BotState::Sleeping)
-                })
-            };
+            let ready = self
+                .sessions
+                .lock()
+                .get(&target)
+                .is_some_and(|rt| rt.is_ready_for_delivery(self.options.boot_ready_timeout));
             if !ready {
                 continue;
             }
@@ -2081,10 +2091,41 @@ impl DaemonCore {
 
             let payload: Value =
                 serde_json::from_str(&ev.payload_json).unwrap_or_else(|_| json!({}));
-            let raw_text = payload
+            let first_text = payload
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or(&ev.payload_json);
+            let mut claimed_ids = vec![ev.id.clone()];
+            let mut combined = vec![first_text.to_string()];
+            let mut total_chars = first_text.chars().count();
+            // Coalesce up to 3 additional queued events for the same target & exact priority
+            // so bursty peer chat arrives in one coherent turn without breaking preemption.
+            for extra in candidates.iter().filter(|e| {
+                e.id != ev.id
+                    && e.target_bot_id.as_deref() == Some(target.as_str())
+                    && e.priority == ev.priority
+            }) {
+                if claimed_ids.len() >= 4 {
+                    break;
+                }
+                let ep: Value =
+                    serde_json::from_str(&extra.payload_json).unwrap_or_else(|_| json!({}));
+                let et = ep
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&extra.payload_json);
+                let elen = et.chars().count();
+                if total_chars + elen > 3000 {
+                    break;
+                }
+                if !self.store.claim_event(&extra.id).await.map_err(err_store)? {
+                    continue;
+                }
+                claimed_ids.push(extra.id.clone());
+                combined.push(et.to_string());
+                total_chars += elen;
+            }
+            let raw_text = combined.join("\n\n");
             let needs_prefix = self
                 .sessions
                 .lock()
@@ -2107,20 +2148,30 @@ impl DaemonCore {
                     hot_path.display()
                 )
             } else {
-                raw_text.to_string()
+                raw_text
             };
 
+            let grace = if self.pty_backend.requires_boot_readiness() {
+                self.options.post_delivery_grace
+            } else {
+                Duration::ZERO
+            };
             match deliver_to_session(
                 &self.sessions,
                 &target,
                 &delivered_text,
                 self.options.submit_delay,
                 true,
+                grace,
             )
             .await
             {
-                DeliverOutcome::DeferredWaitingHuman | DeliverOutcome::NoSession => {
-                    let _ = self.store.requeue_event(&ev.id).await;
+                DeliverOutcome::DeferredWaitingHuman
+                | DeliverOutcome::DeferredBusy
+                | DeliverOutcome::NoSession => {
+                    for cid in claimed_ids {
+                        let _ = self.store.requeue_event(&cid).await;
+                    }
                     continue;
                 }
                 DeliverOutcome::Delivered => {
@@ -2130,8 +2181,10 @@ impl DaemonCore {
                     if ev.priority >= PRIORITY_HUMAN {
                         self.preempted_bots.lock().remove(&target);
                     }
-                    self.store.complete_event(&ev.id).await.map_err(err_store)?;
-                    return Ok(Some(ev.dedup_key));
+                    for cid in claimed_ids {
+                        self.store.complete_event(&cid).await.map_err(err_store)?;
+                    }
+                    return Ok(Some(ev.dedup_key.clone()));
                 }
             }
         }
@@ -2741,6 +2794,7 @@ impl DaemonCore {
                 &handoff_text,
                 self.options.submit_delay,
                 false,
+                Duration::ZERO,
             )
             .await;
         } else {
@@ -2988,6 +3042,7 @@ impl DaemonCore {
                 &rotation_text,
                 self.options.submit_delay,
                 false,
+                Duration::ZERO,
             )
             .await;
         } else {

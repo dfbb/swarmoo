@@ -168,6 +168,25 @@ impl StateDetector {
         self.hook_hint = None;
     }
 
+    /// Clears a stale hook hint once an explicit manifest `Idle` rule matches the screen.
+    pub fn clear_hook_if_idle_manifest(&mut self, term: &Terminal, osc_titles: &[String]) -> bool {
+        if self.hook_hint.is_none() {
+            return false;
+        }
+        let mut titles = osc_titles.to_vec();
+        if !term.title().is_empty() && !titles.iter().any(|t| t == term.title()) {
+            titles.push(term.title().to_string());
+        }
+        if load_embedded_manifest(self.engine)
+            .match_text(&term.format_plain_active_screen(), &titles)
+            == Some(BotState::Idle)
+        {
+            self.hook_hint = None;
+            return true;
+        }
+        false
+    }
+
     pub fn has_idle_rule(&self) -> bool {
         load_embedded_manifest(self.engine).has_idle_rule()
     }
