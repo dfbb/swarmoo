@@ -1,0 +1,87 @@
+id = "claude"
+program = "claude"
+
+[[rules]]
+id = "osc_action_required"
+state = "waiting_human"
+priority = 1100
+source = "osc_title"
+contains = ["Action Required"]
+
+[[rules]]
+id = "permission_prompt"
+state = "waiting_human"
+priority = 1000
+source = "screen"
+contains = ["esc to cancel"]
+regex = ['(?i)(do you want to proceed\?|enter to confirm|enter to select|\[y/n\])']
+
+[[rules]]
+id = "yn_blocker"
+state = "waiting_human"
+priority = 950
+source = "bottom"
+regex = ['(?i)(\[y/n\]|waiting for permission|allow this connection\?)']
+
+[[rules]]
+id = "error_state"
+state = "error"
+priority = 900
+source = "bottom"
+regex = ['(?i)(rate limit|error:|fatal:|api error|panic)']
+
+[[rules]]
+id = "sleeping_state"
+state = "sleeping"
+priority = 800
+source = "bottom"
+regex = ['(?i)(sleeping until reset|quota exhausted|paused until)']
+
+[[rules]]
+id = "done_state"
+state = "done"
+priority = 750
+source = "bottom"
+regex = ['(?i)(\[done\]|task complete|all tests passed)']
+
+[[rules]]
+id = "reviewing_state"
+state = "reviewing"
+priority = 700
+source = "screen"
+regex = ['(?i)(reviewing diff|file:line|code review)']
+
+[[rules]]
+id = "communicating_state"
+state = "communicating"
+priority = 650
+source = "screen"
+regex = ['(?i)(\[communicating\]|posted to inbox|swarmoo (inbox|chat|msg))']
+
+[[rules]]
+id = "coding_state"
+state = "coding"
+priority = 600
+source = "bottom"
+regex = ['(?i)(editing |writing |apply_patch|updating src/)']
+
+[[rules]]
+id = "running_state"
+state = "running"
+priority = 550
+source = "bottom"
+regex = ['(?i)(esc to interrupt|running cargo|running npm|running pytest)']
+
+[[rules]]
+id = "osc_spinner_thinking"
+state = "thinking"
+priority = 500
+source = "osc_title"
+regex = ['^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}] ']
+
+[[rules]]
+id = "thinking_state"
+state = "thinking"
+priority = 450
+source = "bottom"
+regex = ['(?i)(thinking|planning|analyzing)']

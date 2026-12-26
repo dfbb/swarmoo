@@ -1,0 +1,65 @@
+id = "opencode"
+program = "opencode"
+
+[[rules]]
+id = "permission_required"
+state = "waiting_human"
+priority = 1000
+source = "screen"
+regex = ['(?i)(permission required|enter confirm|\[y/n\])']
+
+[[rules]]
+id = "error_state"
+state = "error"
+priority = 900
+source = "bottom"
+regex = ['(?i)(error:|rate limit|too many requests|429|fatal:)']
+
+[[rules]]
+id = "sleeping_state"
+state = "sleeping"
+priority = 800
+source = "bottom"
+regex = ['(?i)(sleeping until reset|paused until)']
+
+[[rules]]
+id = "done_state"
+state = "done"
+priority = 750
+source = "bottom"
+regex = ['(?i)(\[done\]|task complete)']
+
+[[rules]]
+id = "reviewing_state"
+state = "reviewing"
+priority = 700
+source = "screen"
+regex = ['(?i)(reviewing diff|file:line)']
+
+[[rules]]
+id = "communicating_state"
+state = "communicating"
+priority = 650
+source = "screen"
+regex = ['(?i)(\[communicating\]|posted to inbox|swarmoo (inbox|chat|msg))']
+
+[[rules]]
+id = "coding_state"
+state = "coding"
+priority = 600
+source = "bottom"
+regex = ['(?i)(editing |writing )']
+
+[[rules]]
+id = "running_state"
+state = "running"
+priority = 550
+source = "screen"
+regex = ['(?i)(esc to interrupt|ctrl\+c to interrupt|running cargo|running )']
+
+[[rules]]
+id = "thinking_state"
+state = "thinking"
+priority = 450
+source = "bottom"
+regex = ['(?i)(thinking|planning)']

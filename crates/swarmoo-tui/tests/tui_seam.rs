@@ -1,0 +1,441 @@
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::Terminal as RatatuiTerminal;
+use ratatui::backend::{Backend, TestBackend};
+use ratatui::style::Color;
+use swarmoo_core::{
+    Bot, BotRole, BotState, Config, EngineKind, IpcEvent, IpcRequest, LedgerSummary, Locale,
+    ModelSlot, QuotaSnapshot, RemoteStatus, WorkspaceSnapshot,
+};
+use swarmoo_tui::TuiApp;
+use unicode_width::UnicodeWidthStr;
+
+fn make_bot(id: &str, nickname: &str, state: BotState) -> Bot {
+    Bot {
+        id: id.into(),
+        project_id: "proj-1".into(),
+        nickname: nickname.into(),
+        avatar_id: "avatar-1".into(),
+        engine: EngineKind::ClaudeCode,
+        role: BotRole::Worker,
+        model_slot: ModelSlot::Coder,
+        safety_mode: None,
+        account_profile: None,
+        mcp_enabled: true,
+        state,
+        worktree_path: None,
+        bare_profile: false,
+    }
+}
+
+fn make_snapshot(bots: Vec<Bot>) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        projects: vec![],
+        bots,
+        tasks: vec![],
+        user_inbox: vec![],
+        quota: QuotaSnapshot::default(),
+        ledger: LedgerSummary::default(),
+        remote: RemoteStatus::default(),
+        config: Config::default(),
+    }
+}
+
+fn row_text(backend: &TestBackend, y: u16) -> String {
+    let buf = backend.buffer();
+    let mut out = String::new();
+    let mut skip = 0usize;
+    for x in 0..buf.area.width {
+        let sym = buf.cell((x, y)).expect("cell in bounds").symbol();
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        out.push_str(sym);
+        skip = UnicodeWidthStr::width(sym).saturating_sub(1);
+    }
+    out
+}
+
+#[test]
+fn renders_vt_snapshot_output_colors_cursor_and_ten_state_badges() {
+    let all_states = [
+        (BotState::Idle, "Idle"),
+        (BotState::Thinking, "Thinking"),
+        (BotState::Coding, "Coding"),
+        (BotState::Running, "Running"),
+        (BotState::Communicating, "Communicating"),
+        (BotState::Reviewing, "Reviewing"),
+        (BotState::WaitingHuman, "Waiting Human"),
+        (BotState::Done, "Done"),
+        (BotState::Error, "Error"),
+        (BotState::Sleeping, "Sleeping"),
+    ];
+
+    // Wide terminal so all 10 bot badges fit in the tab bar simultaneously.
+    let width = 220u16;
+    let height = 10u16;
+    let bots: Vec<Bot> = all_states
+        .iter()
+        .enumerate()
+        .map(|(i, (state, _))| make_bot(&format!("b{i}"), &format!("B{i}"), *state))
+        .collect();
+
+    let mut app = TuiApp::new(width, height, Locale::En);
+    let _reqs = app.apply_snapshot(&make_snapshot(bots));
+
+    // Feed snapshot with 24-bit red foreground & blue background text, then output delta.
+    app.apply_event(IpcEvent::PtySnapshot {
+        bot_id: "b0".into(),
+        cols: width,
+        rows: height - 2,
+        vt_replay: b"\x1b[38;2;255;10;20;48;2;10;20;200mHi\x1b[0m".to_vec(),
+    });
+    app.apply_event(IpcEvent::PtyOutput {
+        bot_id: "b0".into(),
+        seq: 1,
+        data: b"!".to_vec(),
+    });
+    // Live state transition updates the badge on the tab bar.
+    app.apply_event(IpcEvent::BotStateChanged {
+        bot_id: "b0".into(),
+        state: BotState::Coding,
+    });
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = RatatuiTerminal::new(backend).expect("test terminal");
+    terminal.draw(|f| app.render(f)).expect("draw");
+
+    let top = row_text(terminal.backend(), 0);
+    assert!(top.contains("Bots"), "expected Bots prefix in top bar: {top}");
+    for (i, (_, label)) in all_states.iter().enumerate() {
+        let expected_label = if i == 0 { "Coding" } else { label };
+        assert!(
+            top.contains(expected_label),
+            "expected state badge {expected_label:?} in top bar: {top}"
+        );
+    }
+
+    let pty_row = row_text(terminal.backend(), 1);
+    assert!(pty_row.starts_with("Hi!"), "expected VT cell text 'Hi!': {pty_row:?}");
+
+    let cell_h = terminal.backend().buffer().cell((0, 1)).expect("H cell");
+    assert_eq!(cell_h.fg, Color::Rgb(255, 10, 20));
+    assert_eq!(cell_h.bg, Color::Rgb(10, 20, 200));
+
+    let cell_bang = terminal.backend().buffer().cell((2, 1)).expect("! cell");
+    assert_eq!(cell_bang.symbol(), "!");
+
+    let cursor = terminal.backend_mut().get_cursor_position().expect("cursor");
+    assert_eq!((cursor.x, cursor.y), (3, 1));
+}
+
+#[test]
+fn keyboard_and_mouse_switch_active_bot_and_emit_pty_attach() {
+    let width = 80u16;
+    let height = 10u16;
+    let mut app = TuiApp::new(width, height, Locale::En);
+    let attach = app.apply_snapshot(&make_snapshot(vec![
+        make_bot("b1", "Alpha", BotState::Idle),
+        make_bot("b2", "Beta", BotState::Coding),
+        make_bot("b3", "Gamma", BotState::Reviewing),
+    ]));
+    assert_eq!(
+        attach,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b1".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+
+    // Alt+Right switches b1 -> b2
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b2".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+    assert_eq!(app.active_bot_id(), Some("b2"));
+
+    // Alt+Left wraps b2 -> b1, then wraps b1 -> b3
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Left,
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(app.active_bot_id(), Some("b1"));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b1".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Left,
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(app.active_bot_id(), Some("b3"));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b3".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+
+    // Alt+2 jumps directly to Beta (b2)
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(app.active_bot_id(), Some("b2"));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b2".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+
+    // Render and click directly on Gamma's rendered tab label in row 0.
+    let backend = TestBackend::new(width, height);
+    let mut terminal = RatatuiTerminal::new(backend).expect("test terminal");
+    terminal.draw(|f| app.render(f)).expect("draw");
+    let top = row_text(terminal.backend(), 0);
+    let gamma_col = top.find("Gamma").expect("Gamma tab visible") as u16;
+    let reqs = app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: gamma_col,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.active_bot_id(), Some("b3"));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b3".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+
+    // Verify rendered active tab reflects Gamma's own PTY content rather than b1/b2.
+    app.apply_event(IpcEvent::PtySnapshot {
+        bot_id: "b3".into(),
+        cols: width,
+        rows: height - 2,
+        vt_replay: b"gamma-screen".to_vec(),
+    });
+    terminal.draw(|f| app.render(f)).expect("redraw");
+    assert!(row_text(terminal.backend(), 1).starts_with("gamma-screen"));
+
+    // Ctrl+Q quits cleanly.
+    assert!(!app.should_quit());
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('q'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(reqs.is_empty());
+    assert!(app.should_quit());
+}
+
+#[test]
+fn pty_input_ctrl_c_resize_paste_and_wheel_scrollback_work() {
+    let width = 60u16;
+    let height = 6u16; // top=1, pty=4, footer=1
+    let mut app = TuiApp::new(width, height, Locale::En);
+    let _ = app.apply_snapshot(&make_snapshot(vec![make_bot("b1", "Alpha", BotState::Running)]));
+
+    // Enable application cursor keys (DECCKM) and bracketed paste, emit 12 lines so scrollback holds earlier lines.
+    let mut replay = b"\x1b[?1h\x1b[?2004h".to_vec();
+    for i in 1..=12 {
+        replay.extend_from_slice(format!("line-{i:02}\r\n").as_bytes());
+    }
+    app.apply_event(IpcEvent::PtySnapshot {
+        bot_id: "b1".into(),
+        cols: width,
+        rows: height - 2,
+        vt_replay: replay,
+    });
+
+    // Regular typing emits raw UTF-8 PtyInput.
+    assert_eq!(
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        ))),
+        vec![IpcRequest::PtyInput {
+            bot_id: "b1".into(),
+            bytes: b"a".to_vec(),
+        }]
+    );
+
+    // Ctrl+C emits raw 0x03 hard interrupt and NEVER quits the TUI.
+    assert_eq!(
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ))),
+        vec![IpcRequest::PtyInput {
+            bot_id: "b1".into(),
+            bytes: vec![0x03],
+        }]
+    );
+    assert!(!app.should_quit());
+
+    // Application cursor Up key syncs from local Terminal state (\x1bOA).
+    assert_eq!(
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Up,
+            KeyModifiers::NONE,
+        ))),
+        vec![IpcRequest::PtyInput {
+            bot_id: "b1".into(),
+            bytes: b"\x1bOA".to_vec(),
+        }]
+    );
+
+    // Bracketed paste wraps pasted text using local Terminal mode.
+    assert_eq!(
+        app.handle_event(Event::Paste("ls -la".into())),
+        vec![IpcRequest::PtyInput {
+            bot_id: "b1".into(),
+            bytes: b"\x1b[200~ls -la\x1b[201~".to_vec(),
+        }]
+    );
+
+    // Render first so pty_area matches the TestBackend viewport, then scroll up with mouse wheel.
+    let backend = TestBackend::new(width, height);
+    let mut terminal = RatatuiTerminal::new(backend).expect("test terminal");
+    terminal.draw(|f| app.render(f)).expect("draw bottom");
+    assert!(row_text(terminal.backend(), 1).starts_with("line-10"));
+
+    // Scroll up inside PTY pane (row 2).
+    let reqs = app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 5,
+        row: 2,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(reqs.is_empty());
+    terminal.draw(|f| app.render(f)).expect("draw scrolled up");
+    assert!(
+        row_text(terminal.backend(), 1).starts_with("line-07"),
+        "expected scrolled viewport to show line-07: {:?}",
+        row_text(terminal.backend(), 1)
+    );
+    assert!(
+        row_text(terminal.backend(), height - 1).contains("+3"),
+        "expected scroll indicator in footer: {:?}",
+        row_text(terminal.backend(), height - 1)
+    );
+
+    // Scrolling down returns cleanly to the bottom (clamped at 0).
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 5,
+        row: 2,
+        modifiers: KeyModifiers::NONE,
+    }));
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 5,
+        row: 2,
+        modifiers: KeyModifiers::NONE,
+    }));
+    terminal.draw(|f| app.render(f)).expect("draw back at bottom");
+    assert!(row_text(terminal.backend(), 1).starts_with("line-10"));
+
+    // Resize emits PtyResize with inner PTY dimensions (cols, rows - 2).
+    let reqs = app.handle_event(Event::Resize(100, 30));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::PtyResize {
+            bot_id: "b1".into(),
+            cols: 100,
+            rows: 28,
+        }]
+    );
+}
+
+#[test]
+fn bilingual_toggle_switches_labels_and_bot_state_badges_between_en_and_zh() {
+    let width = 100u16;
+    let height = 8u16;
+    let mut app = TuiApp::new(width, height, Locale::En);
+    let _ = app.apply_snapshot(&make_snapshot(vec![
+        make_bot("b1", "Alpha", BotState::Coding),
+        make_bot("b2", "Beta", BotState::WaitingHuman),
+    ]));
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = RatatuiTerminal::new(backend).expect("test terminal");
+    terminal.draw(|f| app.render(f)).expect("draw en");
+
+    let top_en = row_text(terminal.backend(), 0);
+    assert!(top_en.contains("Bots"), "expected EN Bots: {top_en}");
+    assert!(top_en.contains("Coding"), "expected EN Coding: {top_en}");
+    assert!(top_en.contains("Waiting Human"), "expected EN Waiting Human: {top_en}");
+    assert!(top_en.contains("[EN]"), "expected EN badge: {top_en}");
+
+    // Toggle EN -> ZH via Alt+L
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('l'),
+        KeyModifiers::ALT,
+    )));
+    assert!(reqs.is_empty());
+    terminal.draw(|f| app.render(f)).expect("draw zh");
+
+    let top_zh = row_text(terminal.backend(), 0);
+    let footer_zh = row_text(terminal.backend(), height - 1);
+    assert!(top_zh.contains("机器人"), "expected ZH 机器人: {top_zh}");
+    assert!(top_zh.contains("编码中"), "expected ZH 编码中: {top_zh}");
+    assert!(top_zh.contains("等待人类"), "expected ZH 等待人类: {top_zh}");
+    assert!(top_zh.contains("[中文]"), "expected ZH badge: {top_zh}");
+    assert!(footer_zh.contains("退出"), "expected ZH footer: {footer_zh}");
+
+    // Toggle ZH -> EN via mouse click on rendered [中文] badge.
+    let badge_col = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .take(width as usize)
+        .rposition(|c| c.symbol() == "中")
+        .expect("中文 badge cell") as u16;
+    let reqs = app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: badge_col,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(reqs.is_empty());
+    terminal.draw(|f| app.render(f)).expect("draw en again");
+
+    let top_en2 = row_text(terminal.backend(), 0);
+    assert!(top_en2.contains("Bots"), "expected EN Bots again: {top_en2}");
+    assert!(top_en2.contains("Waiting Human"), "expected EN Waiting Human again: {top_en2}");
+    assert!(top_en2.contains("[EN]"), "expected EN badge again: {top_en2}");
+}
+
+#[test]
+fn exposes_canonical_run_tui_entrypoint_signature() {
+    fn assert_sig<F, Fut>(_f: F)
+    where
+        F: Fn(swarmoo_core::SwarmooPaths) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+    }
+    assert_sig(swarmoo_tui::run_tui);
+}

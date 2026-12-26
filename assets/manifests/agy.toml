@@ -1,0 +1,72 @@
+id = "agy"
+program = "agy"
+
+[[rules]]
+id = "osc_action_required"
+state = "waiting_human"
+priority = 1100
+source = "osc_title"
+contains = ["Action Required"]
+
+[[rules]]
+id = "permission_or_question"
+state = "waiting_human"
+priority = 1000
+source = "bottom"
+regex = ['(?i)(tab amend|esc skip|enter confirm|do you trust the contents of this project\?|\[y/n\])']
+
+[[rules]]
+id = "error_state"
+state = "error"
+priority = 900
+source = "bottom"
+regex = ['(?i)(error:|rate limit|quota exceeded|fatal:)']
+
+[[rules]]
+id = "sleeping_state"
+state = "sleeping"
+priority = 800
+source = "bottom"
+regex = ['(?i)(sleeping until reset|session sleeping)']
+
+[[rules]]
+id = "done_state"
+state = "done"
+priority = 750
+source = "bottom"
+regex = ['(?i)(\[done\]|task complete)']
+
+[[rules]]
+id = "reviewing_state"
+state = "reviewing"
+priority = 700
+source = "screen"
+regex = ['(?i)(reviewing diff|file:line)']
+
+[[rules]]
+id = "communicating_state"
+state = "communicating"
+priority = 650
+source = "screen"
+regex = ['(?i)(\[communicating\]|posted to inbox|swarmoo (inbox|chat|msg))']
+
+[[rules]]
+id = "coding_state"
+state = "coding"
+priority = 600
+source = "bottom"
+regex = ['(?i)(editing |writing patch|updating )']
+
+[[rules]]
+id = "running_state"
+state = "running"
+priority = 550
+source = "bottom"
+regex = ['(?i)(esc to cancel|running cargo|running tests)']
+
+[[rules]]
+id = "thinking_spinner"
+state = "thinking"
+priority = 500
+source = "bottom"
+regex = ['(?m)^\s*[\x{2801}-\x{28FF}]+\s+\S|(?i)thinking']

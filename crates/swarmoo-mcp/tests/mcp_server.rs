@@ -1,0 +1,323 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use swarmoo_core::{
+    InboxCategory, InboxNew, InboxScope, IpcListener, IpcRequest, IpcResponse, PRIORITY_WORKER,
+    PowCommandResult, PowEvidence, SwarmooPaths, read_frame, write_frame,
+};
+use swarmoo_mcp::{McpContext, TOOL_NAMES, run_mcp_io, run_stdio_mcp};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+fn test_paths() -> (TempDir, SwarmooPaths) {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = SwarmooPaths::from_home(dir.path());
+    paths.ensure_dirs().expect("ensure dirs");
+    (dir, paths)
+}
+
+async fn run_session(ctx: McpContext, requests: Vec<Value>) -> Vec<Value> {
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+
+    let server = tokio::spawn(async move {
+        run_mcp_io(BufReader::new(server_in), server_out, ctx)
+            .await
+            .expect("mcp io loop");
+    });
+
+    let mut writer = client_in;
+    for req in requests {
+        let mut line = serde_json::to_string(&req).expect("serialize request");
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.expect("write line");
+    }
+    writer.shutdown().await.expect("shutdown stdin");
+
+    let mut lines = BufReader::new(client_out).lines();
+    let mut responses = Vec::new();
+    while let Some(line) = lines.next_line().await.expect("read response line") {
+        if !line.trim().is_empty() {
+            responses.push(serde_json::from_str(&line).expect("parse response json"));
+        }
+    }
+
+    server.await.expect("server task");
+    responses
+}
+
+async fn spawn_mock_ipc(
+    socket: PathBuf,
+    handler: impl Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
+) -> (Arc<Mutex<Vec<IpcRequest>>>, tokio::task::JoinHandle<()>) {
+    let listener = IpcListener::bind(&socket).await.expect("bind test ipc");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok(mut stream) = listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded_clone);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
+                    recorded.lock().unwrap().push(req.clone());
+                    let resp = handler(req);
+                    if write_frame(&mut stream, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    (recorded, task)
+}
+
+#[tokio::test]
+async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
+    // Keep a compile-time signature check for the single-binary entrypoint.
+    let _entrypoint: fn(SwarmooPaths) -> _ = run_stdio_mcp;
+
+    let (_dir, paths) = test_paths();
+    let ctx = McpContext::new(paths.ipc_socket(), Some("bot-1".into()), Some("proj-1".into()));
+
+    let responses = run_session(
+        ctx,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        ],
+    )
+    .await;
+
+    // Notification must not produce a response.
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
+    assert!(responses[0]["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"], json!({}));
+
+    let tools = responses[2]["result"]["tools"].as_array().expect("tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    let expected = [
+        "bb_get",
+        "bb_cas_set",
+        "bb_search",
+        "inbox_send",
+        "inbox_ack",
+        "chat_post",
+        "task_submit_pow",
+    ];
+    assert_eq!(names, expected);
+    assert_eq!(TOOL_NAMES, expected);
+    for tool in tools {
+        assert!(tool["description"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+}
+
+#[tokio::test]
+async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_defaults() {
+    let (_dir, paths) = test_paths();
+    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
+        IpcRequest::BbGet { namespace, key } => {
+            IpcResponse::Ok(json!({ "namespace": namespace, "key": key, "version": 3 }))
+        }
+        IpcRequest::BbCasSet { expected_version, .. } => {
+            IpcResponse::Ok(json!({ "version": expected_version + 1 }))
+        }
+        IpcRequest::BbSearch { query, .. } => {
+            IpcResponse::Ok(json!([{ "id": "hit-1", "query": query }]))
+        }
+        IpcRequest::InboxSend(_) => IpcResponse::Ok(json!({ "item_id": "inbox-1" })),
+        IpcRequest::InboxResolve { item_id, approved, .. } => {
+            IpcResponse::Ok(json!({ "item_id": item_id, "approved": approved }))
+        }
+        IpcRequest::ChatPost { channel_id, .. } => {
+            IpcResponse::Ok(json!({ "msg_id": "msg-1", "channel_id": channel_id }))
+        }
+        IpcRequest::TaskSubmitPow { task_id, .. } => {
+            IpcResponse::Ok(json!({ "task_id": task_id, "status": "ready_for_review" }))
+        }
+        other => IpcResponse::Error {
+            code: "unexpected".into(),
+            message: format!("{other:?}"),
+        },
+    })
+    .await;
+
+    let ctx = McpContext::from_env_values(
+        Some(paths.home().to_path_buf()),
+        None,
+        Some("bot-42".into()),
+        Some("proj-9".into()),
+    )
+    .expect("context from env values");
+    assert_eq!(ctx.socket_path, paths.ipc_socket());
+    assert_eq!(ctx.bot_id.as_deref(), Some("bot-42"));
+    assert_eq!(ctx.project_id.as_deref(), Some("proj-9"));
+
+    let pow = PowEvidence {
+        commands: vec![PowCommandResult {
+            command: "cargo test".into(),
+            exit_code: 0,
+            summary: "ok".into(),
+        }],
+        diff_stat: "1 file changed".into(),
+        notes: Some("verified".into()),
+    };
+
+    let responses = run_session(
+        ctx,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bb_get","arguments":{"namespace":"project:proj-9","key":"spec"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bb_cas_set","arguments":{"namespace":"project:proj-9","key":"spec","expected_version":3,"value_json":"{\"ok\":true}"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bb_search","arguments":{"query":"cas"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inbox_send","arguments":{"scope":"user","category":"approval","payload_json":"{\"cmd\":\"git push\"}"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inbox_ack","arguments":{"item_id":"inbox-1","approved":true,"note":"lgtm"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"chat_post","arguments":{"content":"slice complete"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"task_submit_pow","arguments":{"task_id":"task-7","pow":pow}}}),
+        ],
+    )
+    .await;
+
+    assert_eq!(responses.len(), 7);
+    for (idx, resp) in responses.iter().enumerate() {
+        assert_eq!(resp["id"], idx + 1);
+        assert_eq!(resp["result"]["isError"], false, "response {idx}: {resp}");
+    }
+
+    let seen = recorded.lock().unwrap().clone();
+    assert_eq!(seen.len(), 7);
+    assert_eq!(
+        seen[0],
+        IpcRequest::BbGet {
+            namespace: "project:proj-9".into(),
+            key: "spec".into(),
+        }
+    );
+    assert_eq!(
+        seen[1],
+        IpcRequest::BbCasSet {
+            namespace: "project:proj-9".into(),
+            key: "spec".into(),
+            expected_version: 3,
+            value_json: "{\"ok\":true}".into(),
+            updated_by: "bot-42".into(),
+        }
+    );
+    assert_eq!(
+        seen[2],
+        IpcRequest::BbSearch {
+            project_id: "proj-9".into(),
+            query: "cas".into(),
+            tier: None,
+            limit: 10,
+        }
+    );
+    assert_eq!(
+        seen[3],
+        IpcRequest::InboxSend(InboxNew {
+            scope: InboxScope::User,
+            target_bot_id: None,
+            project_id: Some("proj-9".into()),
+            category: InboxCategory::Approval,
+            payload_json: "{\"cmd\":\"git push\"}".into(),
+            pow_evidence_json: None,
+            priority: PRIORITY_WORKER,
+        })
+    );
+    assert_eq!(
+        seen[4],
+        IpcRequest::InboxResolve {
+            item_id: "inbox-1".into(),
+            approved: true,
+            note: Some("lgtm".into()),
+        }
+    );
+    assert_eq!(
+        seen[5],
+        IpcRequest::ChatPost {
+            project_id: "proj-9".into(),
+            channel_id: "main".into(),
+            sender_id: "bot-42".into(),
+            content: "slice complete".into(),
+        }
+    );
+    assert_eq!(
+        seen[6],
+        IpcRequest::TaskSubmitPow {
+            task_id: "task-7".into(),
+            pow: PowEvidence {
+                commands: vec![PowCommandResult {
+                    command: "cargo test".into(),
+                    exit_code: 0,
+                    summary: "ok".into(),
+                }],
+                diff_stat: "1 file changed".into(),
+                notes: Some("verified".into()),
+            },
+        }
+    );
+
+    ipc_task.abort();
+}
+
+#[tokio::test]
+async fn tools_call_surfaces_cas_conflict_ipc_error_and_jsonrpc_errors_faithfully() {
+    let (_dir, paths) = test_paths();
+    let (_recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
+        IpcRequest::BbCasSet { .. } => IpcResponse::CasConflict {
+            current_version: 7,
+            current_value_json: "{\"v\":7}".into(),
+        },
+        IpcRequest::TaskSubmitPow { .. } => IpcResponse::Error {
+            code: "pow_missing".into(),
+            message: "commands required".into(),
+        },
+        _ => IpcResponse::Ok(json!({})),
+    })
+    .await;
+
+    let ctx = McpContext::new(paths.ipc_socket(), Some("bot-1".into()), Some("proj-1".into()));
+    let responses = run_session(
+        ctx,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bb_cas_set","arguments":{"namespace":"n","key":"k","expected_version":1,"value_json":"{}"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_submit_pow","arguments":{"task_id":"t1","pow":{"commands":[],"diff_stat":""}}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"unknown/method"}),
+        ],
+    )
+    .await;
+
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0]["result"]["isError"], true);
+    let conflict_text = responses[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let conflict: Value = serde_json::from_str(conflict_text).unwrap();
+    assert_eq!(conflict["status"], "cas_conflict");
+    assert_eq!(conflict["current_version"], 7);
+    assert_eq!(conflict["current_value_json"], "{\"v\":7}");
+
+    assert_eq!(responses[1]["result"]["isError"], true);
+    let err_text = responses[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let err_payload: Value = serde_json::from_str(err_text).unwrap();
+    assert_eq!(err_payload["code"], "pow_missing");
+    assert_eq!(err_payload["message"], "commands required");
+
+    assert_eq!(responses[2]["error"]["code"], -32602);
+    assert_eq!(responses[3]["error"]["code"], -32601);
+
+    ipc_task.abort();
+}

@@ -1,0 +1,842 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use swarmoo_core::{
+    BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, ConfigPatch,
+    CustomLlmApiConfig, EngineKind, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent,
+    IpcFrame, IpcListener, IpcRequest, IpcResponse, JrpgTheme, Locale, ModelSlot, PaseoMode,
+    PowCommandResult, PowEvidence, Project, ProjectSpec, ResetCardHookConfig, SafetyMode,
+    SleepytokenConfig, SleepytokenSourcesConfig, TaskSpec, TaskStatus, WorkspaceSnapshot,
+    read_frame, write_frame,
+};
+use swarmoo_gui::assets::{
+    BOT_SPRITE_H, BOT_SPRITE_W, BUBBLE_H, BUBBLE_W, BubbleKind, HUMAN_SPRITE_H, HUMAN_SPRITE_W,
+    JETBRAINS_MONO_BOLD, JETBRAINS_MONO_REGULAR, SpriteAtlas, THEME_BG_H, THEME_BG_W,
+};
+use swarmoo_gui::controller::{CloseAction, GuiController, NavTab};
+use swarmoo_gui::ipc_bridge::{BridgeMessage, IpcBridge};
+use swarmoo_gui::jrpg::{BubbleMessage, MapHit, MapRect, build_map_layout, hit_test_map};
+use swarmoo_gui::terminal::{DEFAULT_MAX_SCROLLBACK, TerminalCanvasState};
+use swarmoo_vt::{KeyAction, KeyCode, KeyInput, Mods};
+
+const ALL_THEMES: [JrpgTheme; 3] = [
+    JrpgTheme::HeroesDemonLord,
+    JrpgTheme::Office,
+    JrpgTheme::Classroom,
+];
+
+const ALL_STATES: [BotState; 10] = [
+    BotState::Idle,
+    BotState::Thinking,
+    BotState::Coding,
+    BotState::Running,
+    BotState::Communicating,
+    BotState::Reviewing,
+    BotState::WaitingHuman,
+    BotState::Done,
+    BotState::Error,
+    BotState::Sleeping,
+];
+
+const ALL_BUBBLES: [BubbleKind; 4] = [
+    BubbleKind::Chat,
+    BubbleKind::Approval,
+    BubbleKind::Blocker,
+    BubbleKind::Deliverable,
+];
+
+#[test]
+fn embedded_fonts_and_zlib_bgra8_atlas_decode_deterministically() {
+    // TrueType magic bytes (0x00010000) confirm real embedded font payloads.
+    assert!(JETBRAINS_MONO_REGULAR.len() > 100_000);
+    assert!(JETBRAINS_MONO_BOLD.len() > 100_000);
+    assert_eq!(&JETBRAINS_MONO_REGULAR[..4], &[0x00, 0x01, 0x00, 0x00]);
+    assert_eq!(&JETBRAINS_MONO_BOLD[..4], &[0x00, 0x01, 0x00, 0x00]);
+
+    // Atlas must decompress purely from embedded bytes even when CWD is '/'.
+    let prev_cwd = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir("/").expect("chdir /");
+    let atlas = SpriteAtlas::load_embedded().expect("decode embedded atlas");
+    std::env::set_current_dir(prev_cwd).expect("restore cwd");
+
+    assert_eq!(atlas.bgra8().len() % 4, 0);
+    assert!(atlas.raw_compressed_len() > 0);
+    assert!(atlas.raw_compressed_len() < atlas.bgra8().len());
+
+    // Every theme backdrop has distinct pixels and exact BGRA8 byte length.
+    let mut bg_slices = Vec::new();
+    for theme in ALL_THEMES {
+        let region = atlas.theme_backdrop(theme);
+        assert_eq!((region.width, region.height), (THEME_BG_W, THEME_BG_H));
+        let bytes = atlas.region_bgra(region);
+        assert_eq!(bytes.len(), (THEME_BG_W * THEME_BG_H * 4) as usize);
+        assert!(!bg_slices.contains(&bytes));
+        bg_slices.push(bytes);
+    }
+
+    // Human Super-Bot has 2 distinct animation frames.
+    let h0 = atlas.region_bgra(atlas.human_sprite(0));
+    let h1 = atlas.region_bgra(atlas.human_sprite(1));
+    assert_eq!(h0.len(), (HUMAN_SPRITE_W * HUMAN_SPRITE_H * 4) as usize);
+    assert_ne!(h0, h1);
+
+    // Every (theme, BotState) maps to a distinct sprite with 2 distinct animation frames.
+    let mut seen_state_sprites: Vec<&[u8]> = Vec::new();
+    for theme in ALL_THEMES {
+        for state in ALL_STATES {
+            let f0 = atlas.region_bgra(atlas.bot_sprite(theme, state, 0));
+            let f1 = atlas.region_bgra(atlas.bot_sprite(theme, state, 1));
+            assert_eq!(f0.len(), (BOT_SPRITE_W * BOT_SPRITE_H * 4) as usize);
+            assert_ne!(f0, f1, "frames must differ for {theme:?}/{state:?}");
+            assert!(
+                !seen_state_sprites.contains(&f0),
+                "duplicate sprite for {theme:?}/{state:?}"
+            );
+            seen_state_sprites.push(f0);
+        }
+    }
+
+    // Every flying message bubble kind is distinct and non-empty.
+    let mut seen_bubbles = Vec::new();
+    for kind in ALL_BUBBLES {
+        let b = atlas.region_bgra(atlas.bubble_sprite(kind));
+        assert_eq!(b.len(), (BUBBLE_W * BUBBLE_H * 4) as usize);
+        assert!(b.iter().any(|&v| v != 0));
+        assert!(!seen_bubbles.contains(&b));
+        seen_bubbles.push(b);
+    }
+}
+
+fn sample_bot(id: &str, state: BotState, role: BotRole) -> Bot {
+    Bot {
+        id: id.into(),
+        project_id: "proj-1".into(),
+        nickname: id.into(),
+        avatar_id: id.into(),
+        engine: EngineKind::Codex,
+        role,
+        model_slot: ModelSlot::Coder,
+        safety_mode: None,
+        account_profile: None,
+        mcp_enabled: false,
+        state,
+        worktree_path: None,
+        bare_profile: true,
+    }
+}
+
+#[test]
+fn jrpg_map_binds_all_states_and_themes_and_hit_tests_bots_and_bubbles() {
+    let atlas = SpriteAtlas::load_embedded().expect("atlas");
+    let viewport = MapRect {
+        x: 0.0,
+        y: 0.0,
+        w: 640.0,
+        h: 384.0,
+    };
+
+    for theme in ALL_THEMES {
+        let bots: Vec<Bot> = ALL_STATES
+            .iter()
+            .enumerate()
+            .map(|(i, &st)| sample_bot(&format!("bot-{i}"), st, BotRole::Worker))
+            .collect();
+        let bubbles = vec![
+            BubbleMessage {
+                id: "inbox-42".into(),
+                kind: BubbleKind::Approval,
+                from_bot_id: Some("bot-6".into()),
+                to_bot_id: None,
+                label: "git push".into(),
+            },
+            BubbleMessage {
+                id: "chat-99".into(),
+                kind: BubbleKind::Chat,
+                from_bot_id: Some("bot-4".into()),
+                to_bot_id: Some("bot-0".into()),
+                label: "@bot-0 hi".into(),
+            },
+        ];
+
+        let layout_f0 = build_map_layout(theme, viewport, &bots, &bubbles, Some("bot-2"), 0);
+        let layout_f1 = build_map_layout(theme, viewport, &bots, &bubbles, Some("bot-2"), 1);
+
+        assert_eq!(layout_f0.bots.len(), 10);
+        let mut regions = Vec::new();
+        for (i, placed) in layout_f0.bots.iter().enumerate() {
+            assert_eq!(placed.sprite, atlas.bot_sprite(theme, ALL_STATES[i], 0));
+            assert_eq!(
+                layout_f1.bots[i].sprite,
+                atlas.bot_sprite(theme, ALL_STATES[i], 1)
+            );
+            assert!(!regions.contains(&placed.sprite));
+            regions.push(placed.sprite);
+            assert_eq!(placed.is_focused, placed.bot_id == "bot-2");
+
+            // Clicking the center of every Bot focuses that Bot's PTY/details panel.
+            let cx = placed.rect.x + placed.rect.w * 0.5;
+            let cy = placed.rect.y + placed.rect.h * 0.5;
+            assert_eq!(
+                hit_test_map(&layout_f0, cx, cy),
+                Some(MapHit::FocusBot(placed.bot_id.clone()))
+            );
+        }
+
+        // Clicking a flying message bubble opens that exact Chat/Inbox item.
+        for b in &layout_f0.bubbles {
+            let bx = b.rect.x + b.rect.w * 0.5;
+            let by = b.rect.y + b.rect.h * 0.5;
+            assert_eq!(
+                hit_test_map(&layout_f0, bx, by),
+                Some(MapHit::OpenMessage {
+                    chat_or_inbox_id: b.id.clone()
+                })
+            );
+        }
+
+        // Clicking empty top-left corner returns None.
+        assert_eq!(hit_test_map(&layout_f0, 1.0, 1.0), None);
+    }
+}
+
+fn frame_row_text(frame: &swarmoo_vt::RenderFrame, row_idx: usize) -> String {
+    frame.rows_data[row_idx]
+        .cells
+        .iter()
+        .filter(|c| c.cell_span > 0)
+        .map(|c| {
+            if c.grapheme.is_empty() {
+                ' '.to_string()
+            } else {
+                c.grapheme.iter().collect::<String>()
+            }
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn terminal_canvas_handles_ipc_stream_selection_ime_ctrl_c_and_10k_scrollback_under_50ms() {
+    let mut canvas = TerminalCanvasState::new(80, 24, DEFAULT_MAX_SCROLLBACK);
+    assert!(DEFAULT_MAX_SCROLLBACK >= 10_000);
+
+    // Snapshot seeds terminal replay, output appends live bytes.
+    canvas.apply_event(&IpcEvent::PtySnapshot {
+        bot_id: "bot-1".into(),
+        cols: 80,
+        rows: 24,
+        vt_replay: b"Hello \x1b[1;32mSwarmoo\x1b[0m\r\n".to_vec(),
+    });
+    canvas.apply_event(&IpcEvent::PtyOutput {
+        bot_id: "bot-1".into(),
+        seq: 1,
+        data: b"second line".to_vec(),
+    });
+
+    let frame = canvas.render_frame();
+    assert_eq!(frame.cols, 80);
+    assert_eq!(frame.rows, 24);
+    assert_eq!(frame_row_text(&frame, 0), "Hello Swarmoo");
+    assert_eq!(frame_row_text(&frame, 1), "second line");
+
+    // Selection extracts selected text from the local Terminal replica.
+    canvas.begin_selection(6, 0);
+    canvas.update_selection(12, 0);
+    assert_eq!(canvas.selected_text().as_deref(), Some("Swarmoo"));
+    canvas.clear_selection();
+    assert_eq!(canvas.selected_text(), None);
+
+    // IME preedit preview updates inline state and commit emits UTF-8 bytes.
+    canvas.set_ime_preedit("nihao");
+    assert_eq!(canvas.ime_preedit(), Some("nihao"));
+    assert_eq!(canvas.commit_ime("你好"), "你好".as_bytes());
+    assert_eq!(canvas.ime_preedit(), None);
+
+    // Direct Ctrl+C encodes 0x03 immediately for hard interrupt.
+    assert_eq!(canvas.encode_ctrl_c(), vec![0x03]);
+    let encoded_ctrl_c = canvas.encode_key(&KeyInput {
+        action: KeyAction::Press,
+        key: KeyCode::Char('c'),
+        mods: Mods(Mods::CTRL),
+        utf8: String::new(),
+    });
+    assert_eq!(encoded_ctrl_c, vec![0x03]);
+
+    // Bracketed paste wraps pasted text when requested by terminal mode.
+    canvas.apply_event(&IpcEvent::PtyOutput {
+        bot_id: "bot-1".into(),
+        seq: 2,
+        data: b"\x1b[?2004h".to_vec(),
+    });
+    assert_eq!(
+        canvas.encode_paste("ls -la"),
+        b"\x1b[200~ls -la\x1b[201~".to_vec()
+    );
+
+    // 10,500-line virtualized scrollback renders top/mid/bottom viewports in <50ms.
+    let mut bulk = Vec::with_capacity(10_500 * 24);
+    for i in 0..10_500 {
+        bulk.extend_from_slice(format!("scrollback-line-{i:05}\r\n").as_bytes());
+    }
+    canvas.apply_event(&IpcEvent::PtySnapshot {
+        bot_id: "bot-1".into(),
+        cols: 80,
+        rows: 24,
+        vt_replay: bulk,
+    });
+    assert!(canvas.scrollback_len() >= 10_000);
+
+    let max_offset = canvas.scrollback_len();
+    for offset in [0, max_offset / 2, max_offset] {
+        canvas.set_scroll_offset(offset);
+        let t0 = Instant::now();
+        let sliced = canvas.render_frame();
+        let elapsed = t0.elapsed();
+        assert_eq!(sliced.rows_data.len(), 24);
+        assert!(
+            elapsed.as_millis() < 50,
+            "viewport render at offset {offset} took {elapsed:?}"
+        );
+    }
+
+    canvas.set_scroll_offset(0);
+    let bottom = canvas.render_frame();
+    assert_eq!(frame_row_text(&bottom, 22), "scrollback-line-10499");
+}
+
+#[test]
+fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close_policy() {
+    let mut ctrl = GuiController::new();
+    assert!(ctrl.keep_daemon_resident_on_close);
+    assert_eq!(ctrl.locale, Locale::En);
+
+    // Seed workspace snapshot with mixed Inbox categories and Kanban tasks.
+    let mut snap = WorkspaceSnapshot::default();
+    snap.projects.push(Project {
+        id: "proj-1".into(),
+        name: "Swarmoo".into(),
+        primary_repo_path: PathBuf::from("/repo"),
+        readonly_repos: vec![],
+        safety_mode: SafetyMode::Tiered,
+        jrpg_theme: JrpgTheme::HeroesDemonLord,
+        template_source: None,
+        config_json: serde_json::json!({}),
+    });
+    snap.bots.push(sample_bot("bot-admin", BotState::Idle, BotRole::Admin));
+    snap.user_inbox = [
+        ("i-dec", InboxCategory::Decision),
+        ("i-app", InboxCategory::Approval),
+        ("i-blk", InboxCategory::Blocker),
+        ("i-del", InboxCategory::Deliverable),
+        ("i-req", InboxCategory::Request),
+        ("i-err", InboxCategory::Error),
+        ("i-wak", InboxCategory::Wake),
+    ]
+    .into_iter()
+    .map(|(id, category)| InboxItem {
+        id: id.into(),
+        scope: InboxScope::User,
+        target_bot_id: None,
+        project_id: Some("proj-1".into()),
+        category,
+        status: InboxStatus::Pending,
+        payload_json: "{}".into(),
+        pow_evidence_json: None,
+        priority: 100,
+        created_at: 1,
+    })
+    .collect();
+    snap.tasks = vec![
+        BlackboardTask {
+            id: "t-1".into(),
+            project_id: "proj-1".into(),
+            swarm_id: Some("sw-1".into()),
+            title: "Build canvas".into(),
+            deps: vec![],
+            assignee_bot_id: Some("bot-admin".into()),
+            reviewer_bot_id: None,
+            branch: Some("feat/canvas".into()),
+            status: TaskStatus::InProgress,
+            pow_status: None,
+            pow_evidence_json: None,
+            review_rounds: 0,
+        },
+        BlackboardTask {
+            id: "t-2".into(),
+            project_id: "proj-1".into(),
+            swarm_id: None,
+            title: "Review PR".into(),
+            deps: vec!["t-1".into()],
+            assignee_bot_id: None,
+            reviewer_bot_id: None,
+            branch: None,
+            status: TaskStatus::ReadyForReview,
+            pow_status: Some("verified".into()),
+            pow_evidence_json: Some("{}".into()),
+            review_rounds: 1,
+        },
+    ];
+    ctrl.apply_snapshot(snap);
+
+    // Attention-First Global User Inbox surfaces ONLY the 4 high-signal categories.
+    let visible_ids: Vec<&str> = ctrl
+        .visible_user_inbox()
+        .iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(visible_ids, vec!["i-dec", "i-app", "i-blk", "i-del"]);
+    assert_eq!(ctrl.folded_inbox_count(), 3);
+
+    // Kanban columns group Blackboard tasks by TaskStatus.
+    let columns = ctrl.kanban_columns();
+    assert_eq!(columns.in_progress.len(), 1);
+    assert_eq!(columns.in_progress[0].id, "t-1");
+    assert_eq!(columns.ready_for_review.len(), 1);
+    assert_eq!(columns.ready_for_review[0].id, "t-2");
+
+    // Project / Paseo / Template actions emit exact locked variants.
+    let proj_spec = ProjectSpec {
+        id: Some("proj-2".into()),
+        name: "Demo".into(),
+        primary_repo_path: PathBuf::from("/tmp/demo"),
+        readonly_repos: vec![],
+        safety_mode: SafetyMode::Tiered,
+        jrpg_theme: JrpgTheme::Office,
+        template_source: None,
+        config_json: None,
+    };
+    ctrl.upsert_project(proj_spec.clone());
+    ctrl.start_paseo("proj-1", PaseoMode::PlanAndDelegate, "ship v1");
+    ctrl.export_template("proj-1", PathBuf::from("/tmp/tpl.zip"));
+    ctrl.import_template(PathBuf::from("/tmp/tpl.zip"), PathBuf::from("/tmp/repo2"));
+
+    // Bot spawn (default localized nickname) and teardown.
+    let bot_spec = BotSpawnSpec {
+        id: None,
+        project_id: "proj-1".into(),
+        nickname: None,
+        avatar_id: None,
+        engine: EngineKind::Codex,
+        role: BotRole::Worker,
+        model_slot: ModelSlot::Coder,
+        safety_mode: None,
+        account_profile: None,
+        mcp_enabled: false,
+        bare_profile: true,
+        worktree_slug: Some("task-1".into()),
+        branch: Some("feat/task-1".into()),
+    };
+    ctrl.spawn_bot(bot_spec);
+    ctrl.teardown_bot("bot-admin");
+
+    // Chat channel switch (main vs swarm:<task_id>) and @Bot post.
+    ctrl.select_chat_channel("swarm:t-1");
+    ctrl.post_chat("proj-1", "@bot-admin please verify");
+
+    // Inbox Approve / Reject / Resolve actions.
+    ctrl.resolve_inbox("i-app", true, Some("looks safe".into()));
+    ctrl.resolve_inbox("i-blk", false, None);
+
+    // Blackboard task upsert, PoW submit, CAS update, and warm search.
+    let task_spec = TaskSpec {
+        id: None,
+        project_id: "proj-1".into(),
+        swarm_id: Some("sw-1".into()),
+        title: "Add tests".into(),
+        deps: vec![],
+        assignee_bot_id: None,
+        reviewer_bot_id: None,
+        branch: None,
+        status: Some(TaskStatus::Pending),
+    };
+    ctrl.upsert_task(task_spec.clone());
+    let pow = PowEvidence {
+        commands: vec![PowCommandResult {
+            command: "cargo test".into(),
+            exit_code: 0,
+            summary: "ok".into(),
+        }],
+        diff_stat: "1 file changed".into(),
+        notes: None,
+    };
+    ctrl.submit_task_pow("t-1", pow.clone());
+    ctrl.bb_get("project:proj-1", "spec");
+    ctrl.bb_cas_set("project:proj-1", "spec", 2, r#"{"v":3}"#, "human");
+    ctrl.bb_search("proj-1", "scrollback", Some("warm"), 10);
+
+    // Prompt manager CRUD + ZIP export/import/rollback.
+    ctrl.list_prompts();
+    ctrl.save_prompt("worker", "---\nrole: worker\n---\n# Goal");
+    ctrl.reset_prompt("worker");
+    ctrl.export_prompts_zip(PathBuf::from("/tmp/prompts.zip"));
+    ctrl.import_prompts_zip(PathBuf::from("/tmp/prompts.zip"));
+    ctrl.rollback_prompts("prompts-20261226.zip");
+
+    // Quota / Sleepytoken / ConfigUpdate (4-slot, reset hook, optional API).
+    ctrl.probe_quota_now();
+    ctrl.tick_sleepytoken("proj-1");
+    let patch = ConfigPatch {
+        sleepytoken: Some(SleepytokenConfig {
+            enabled: true,
+            max_reset_window_secs: 3600,
+            min_remaining_pct: 25.0,
+            tier1_only: true,
+            sources: SleepytokenSourcesConfig {
+                swarmoo_sessions: true,
+                markdown_dirs: vec![],
+                repo_docs: true,
+                gh_issues: false,
+            },
+        }),
+        custom_llm_api: Some(Some(CustomLlmApiConfig {
+            base_url: "https://example.invalid/v1".into(),
+            model: "mini".into(),
+            api_key_env: Some("MY_KEY".into()),
+        })),
+        reset_card_hooks: Some(vec![ResetCardHookConfig {
+            engine: EngineKind::Codex,
+            account_profile: None,
+            command: "echo".into(),
+            args: vec!["reset".into()],
+            trigger_remaining_pct: 10.0,
+            trigger_window: "5h".into(),
+            cooldown_secs: 300,
+        }]),
+        ..ConfigPatch::default()
+    };
+    ctrl.update_config(patch.clone());
+
+    // Remote Access toggle and EN/ZH i18n toggle.
+    ctrl.toggle_remote(true, Some("secret-pw".into()));
+    ctrl.toggle_locale();
+    assert_eq!(ctrl.locale, Locale::Zh);
+
+    // Map click routing: Bot focuses PTY/Bots tab; Inbox bubble opens Inbox; Chat bubble opens Chat.
+    ctrl.apply_map_hit(MapHit::FocusBot("bot-admin".into()));
+    assert_eq!(ctrl.selected_bot_id.as_deref(), Some("bot-admin"));
+    ctrl.apply_map_hit(MapHit::OpenMessage {
+        chat_or_inbox_id: "i-app".into(),
+    });
+    assert_eq!(ctrl.active_tab, NavTab::Inbox);
+    ctrl.push_chat_message(ChatMessage {
+        id: "chat-7".into(),
+        project_id: "proj-1".into(),
+        channel_id: "main".into(),
+        sender_bot_id: "bot-admin".into(),
+        priority: 50,
+        content: "hi".into(),
+        created_at: 2,
+    });
+    ctrl.apply_map_hit(MapHit::OpenMessage {
+        chat_or_inbox_id: "chat-7".into(),
+    });
+    assert_eq!(ctrl.active_tab, NavTab::Chat);
+
+    // Verify default close leaves Daemon resident without sending DaemonStop.
+    let close_action = ctrl.handle_close_request();
+    assert_eq!(close_action, CloseAction::CloseKeepDaemon);
+
+    let sent = ctrl.drain_requests();
+    assert!(!sent.iter().any(|r| matches!(r, IpcRequest::DaemonStop)));
+    assert!(sent.contains(&IpcRequest::ProjectUpsert(proj_spec)));
+    assert!(sent.contains(&IpcRequest::PaseoStart {
+        project_id: "proj-1".into(),
+        mode: PaseoMode::PlanAndDelegate,
+        goal: "ship v1".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::TemplateExport {
+        project_id: "proj-1".into(),
+        dest: PathBuf::from("/tmp/tpl.zip"),
+    }));
+    assert!(sent.contains(&IpcRequest::TemplateImport {
+        src: PathBuf::from("/tmp/tpl.zip"),
+        repo_path: PathBuf::from("/tmp/repo2"),
+    }));
+    assert!(sent.iter().any(|r| matches!(
+        r,
+        IpcRequest::BotSpawn(spec) if spec.nickname.as_deref() == Some("Alice")
+    )));
+    assert_eq!(ctrl.default_nickname(), "小美");
+    assert!(sent.contains(&IpcRequest::BotTeardown {
+        bot_id: "bot-admin".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::ChatPost {
+        project_id: "proj-1".into(),
+        channel_id: "swarm:t-1".into(),
+        sender_id: "human".into(),
+        content: "@bot-admin please verify".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::InboxResolve {
+        item_id: "i-app".into(),
+        approved: true,
+        note: Some("looks safe".into()),
+    }));
+    assert!(sent.contains(&IpcRequest::InboxResolve {
+        item_id: "i-blk".into(),
+        approved: false,
+        note: None,
+    }));
+    assert!(sent.contains(&IpcRequest::TaskUpsert(task_spec)));
+    assert!(sent.contains(&IpcRequest::TaskSubmitPow {
+        task_id: "t-1".into(),
+        pow,
+    }));
+    assert!(sent.contains(&IpcRequest::BbGet {
+        namespace: "project:proj-1".into(),
+        key: "spec".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::BbCasSet {
+        namespace: "project:proj-1".into(),
+        key: "spec".into(),
+        expected_version: 2,
+        value_json: r#"{"v":3}"#.into(),
+        updated_by: "human".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::BbSearch {
+        project_id: "proj-1".into(),
+        query: "scrollback".into(),
+        tier: Some("warm".into()),
+        limit: 10,
+    }));
+    assert!(sent.contains(&IpcRequest::PromptList));
+    assert!(sent.contains(&IpcRequest::PromptSave {
+        role: "worker".into(),
+        content: "---\nrole: worker\n---\n# Goal".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::PromptReset {
+        role: "worker".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::PromptExportZip {
+        dest: PathBuf::from("/tmp/prompts.zip"),
+    }));
+    assert!(sent.contains(&IpcRequest::PromptImportZip {
+        src: PathBuf::from("/tmp/prompts.zip"),
+    }));
+    assert!(sent.contains(&IpcRequest::PromptRollback {
+        backup_name: "prompts-20261226.zip".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::QuotaProbeNow));
+    assert!(sent.contains(&IpcRequest::SleepytokenTick {
+        project_id: "proj-1".into(),
+    }));
+    assert!(sent.contains(&IpcRequest::ConfigUpdate(patch)));
+    assert!(sent.contains(&IpcRequest::RemoteToggle {
+        enabled: true,
+        password: Some("secret-pw".into()),
+    }));
+    assert!(sent.contains(&IpcRequest::ConfigUpdate(ConfigPatch {
+        locale: Some(Locale::Zh),
+        ..ConfigPatch::default()
+    })));
+
+    // Explicit Stop Daemon action sends DaemonStop.
+    assert_eq!(ctrl.stop_daemon_and_quit(), CloseAction::StopDaemonAndExit);
+    assert_eq!(ctrl.drain_requests(), vec![IpcRequest::DaemonStop]);
+}
+
+#[test]
+fn terminal_selection_works_with_nonempty_scrollback_and_scrolled_offset() {
+    let mut canvas = TerminalCanvasState::new(80, 10, DEFAULT_MAX_SCROLLBACK);
+    let mut replay = Vec::new();
+    for i in 0..40 {
+        replay.extend_from_slice(format!("line-{i:02}-ALPHA\r\n").as_bytes());
+    }
+    canvas.apply_event(&IpcEvent::PtySnapshot {
+        bot_id: "bot-1".into(),
+        cols: 80,
+        rows: 10,
+        vt_replay: replay,
+    });
+    assert!(canvas.scrollback_len() > 0);
+
+    // At bottom viewport (scroll_offset = 0), viewport row 0 contains line-31-ALPHA.
+    let frame = canvas.render_frame();
+    let row0 = frame_row_text(&frame, 0);
+    assert!(row0.ends_with("ALPHA"), "unexpected row0: {row0}");
+    let alpha_start = row0.find("ALPHA").expect("ALPHA start") as u16;
+    canvas.begin_selection(alpha_start, 0);
+    canvas.update_selection(alpha_start + 4, 0);
+    assert_eq!(canvas.selected_text().as_deref(), Some("ALPHA"));
+
+    // Scrolled back into history (scroll_offset = 10), selection still maps viewport row once.
+    canvas.set_scroll_offset(10);
+    let scrolled_frame = canvas.render_frame();
+    let srow2 = frame_row_text(&scrolled_frame, 2);
+    assert!(srow2.starts_with("line-"), "unexpected srow2: {srow2}");
+    canvas.begin_selection(0, 2);
+    canvas.update_selection(6, 2);
+    assert_eq!(canvas.selected_text().as_deref(), Some(&srow2[..7]));
+}
+
+#[test]
+fn controller_enqueues_pty_attach_on_initial_selection_and_map_focus() {
+    let mut ctrl = GuiController::new();
+    let mut snap = WorkspaceSnapshot::default();
+    snap.bots.push(sample_bot("bot-a", BotState::Idle, BotRole::Admin));
+    snap.bots.push(sample_bot("bot-b", BotState::Coding, BotRole::Worker));
+    ctrl.apply_snapshot(snap);
+
+    let initial = ctrl.drain_requests();
+    assert!(
+        initial.iter().any(|r| matches!(
+            r,
+            IpcRequest::PtyAttach { bot_id, .. } if bot_id == "bot-a"
+        )),
+        "expected PtyAttach for initial bot-a, got {initial:?}"
+    );
+
+    ctrl.apply_map_hit(MapHit::FocusBot("bot-b".into()));
+    let focused = ctrl.drain_requests();
+    assert!(
+        focused.iter().any(|r| matches!(
+            r,
+            IpcRequest::PtyAttach { bot_id, .. } if bot_id == "bot-b"
+        )),
+        "expected PtyAttach for focused bot-b, got {focused:?}"
+    );
+}
+
+#[test]
+fn ipc_bridge_splits_control_rpc_and_pty_attach_event_stream() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("daemon.sock");
+    let sock_srv = sock.clone();
+
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let listener = IpcListener::bind(&sock_srv).await.expect("bind");
+            let mut tasks = Vec::new();
+            for _ in 0..3 {
+                let Ok(Ok(mut stream)) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+                else {
+                    break;
+                };
+                let stop_tx = stop_tx.clone();
+                tasks.push(tokio::spawn(async move {
+                    while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
+                        match req {
+                            IpcRequest::PtyAttach { bot_id, cols, rows } => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcFrame::Response(IpcResponse::Ok(
+                                        serde_json::json!({ "attached": bot_id }),
+                                    )),
+                                )
+                                .await;
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcFrame::Event(IpcEvent::PtySnapshot {
+                                        bot_id: bot_id.clone(),
+                                        cols,
+                                        rows,
+                                        vt_replay: b"snap-ok".to_vec(),
+                                    }),
+                                )
+                                .await;
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcFrame::Event(IpcEvent::PtyOutput {
+                                        bot_id,
+                                        seq: 1,
+                                        data: b"-live".to_vec(),
+                                    }),
+                                )
+                                .await;
+                                break;
+                            }
+                            IpcRequest::Ping => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcResponse::Ok(serde_json::json!({ "pong": true })),
+                                )
+                                .await;
+                            }
+                            IpcRequest::DaemonStop => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcResponse::Ok(serde_json::json!({ "stopping": true })),
+                                )
+                                .await;
+                                let _ = stop_tx.send(());
+                                break;
+                            }
+                            _ => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &IpcResponse::Ok(serde_json::json!({})),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }));
+            }
+            for t in tasks {
+                let _ = t.await;
+            }
+        });
+    });
+
+    // Wait briefly for socket bind.
+    let bind_deadline = Instant::now() + Duration::from_secs(2);
+    while !sock.exists() && Instant::now() < bind_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let bridge = IpcBridge::connect_socket(sock);
+    bridge.send(IpcRequest::Ping);
+    bridge.send(IpcRequest::PtyAttach {
+        bot_id: "bot-1".into(),
+        cols: 80,
+        rows: 24,
+    });
+
+    let mut saw_ping = false;
+    let mut saw_attach_resp = false;
+    let mut saw_snapshot = false;
+    let mut saw_output = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !(saw_ping && saw_attach_resp && saw_snapshot && saw_output) && Instant::now() < deadline
+    {
+        for msg in bridge.drain_messages() {
+            match msg {
+                BridgeMessage::Response {
+                    request: IpcRequest::Ping,
+                    response: IpcResponse::Ok(_),
+                } => saw_ping = true,
+                BridgeMessage::Response {
+                    request: IpcRequest::PtyAttach { .. },
+                    response: IpcResponse::Ok(_),
+                } => saw_attach_resp = true,
+                BridgeMessage::Event(IpcEvent::PtySnapshot { vt_replay, .. }) => {
+                    assert_eq!(vt_replay, b"snap-ok");
+                    saw_snapshot = true;
+                }
+                BridgeMessage::Event(IpcEvent::PtyOutput { data, .. }) => {
+                    assert_eq!(data, b"-live");
+                    saw_output = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_ping, "missing Ping RPC response");
+    assert!(saw_attach_resp, "missing PtyAttach IpcFrame::Response");
+    assert!(saw_snapshot, "missing PtySnapshot IpcFrame::Event");
+    assert!(saw_output, "missing PtyOutput IpcFrame::Event");
+
+    assert!(bridge.stop_daemon_sync().is_ok());
+    stop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server must receive synchronous DaemonStop");
+    drop(bridge);
+    server.join().expect("server thread");
+}

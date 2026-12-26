@@ -1,0 +1,830 @@
+mod blackboard;
+mod codec;
+mod error;
+mod queue;
+mod records;
+mod schema;
+mod writer;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use swarmoo_core::{
+    BlackboardEntry, BlackboardTask, Bot, BotState, ChatMessage, InboxItem, InboxStatus,
+    LedgerBucket, LedgerSummary, MemoryTier, Project, ScheduledEvent, SearchHit,
+};
+
+pub use crate::blackboard::{
+    CasResult, bot_namespace, issue_canonical_swarm_id, issue_canonical_task_id, issue_swarm_key,
+    issue_task_key, project_namespace, swarm_namespace, validate_namespace,
+};
+use crate::codec::{enum_to_str, opt_str_to_enum, str_to_enum};
+pub use crate::error::{Result, StoreError};
+pub use crate::queue::{EnqueueResult, EventNew};
+pub use crate::records::{CostLedgerEntry, LedgerReport, MemoryEntry, UsageTotals, escape_fts5_query};
+use crate::writer::{GroupCommitWriter, WriteOp, row_to_event, row_to_inbox_item};
+
+const DEFAULT_READ_POOL_SIZE: usize = 4;
+
+#[derive(Clone)]
+pub struct SwarmooStore {
+    db_path: PathBuf,
+    writer: GroupCommitWriter,
+    fallback_writer: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    read_idx: Arc<AtomicUsize>,
+}
+
+impl SwarmooStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_readers(path, DEFAULT_READ_POOL_SIZE)
+    }
+
+    pub fn open_with_readers(path: impl AsRef<Path>, reader_count: usize) -> Result<Self> {
+        let db_path = path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let writer_conn = Connection::open(&db_path)?;
+        let version: i32 = writer_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if version == schema::SCHEMA_VERSION {
+            writer_conn.execute_batch(schema::WRITER_PRAGMA_SQL)?;
+        } else {
+            writer_conn.execute_batch(schema::INIT_SQL)?;
+        }
+
+        let mut readers = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            let reader = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            reader.execute_batch(schema::READER_PRAGMA_SQL)?;
+            readers.push(Mutex::new(reader));
+        }
+
+        let fallback_writer = Arc::new(Mutex::new(writer_conn));
+        let writer = GroupCommitWriter::spawn(Arc::clone(&fallback_writer));
+
+        Ok(Self {
+            db_path,
+            writer,
+            fallback_writer,
+            readers: Arc::new(readers),
+            read_idx: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub async fn flush(&self) -> Result<()> {
+        self.writer.submit_unit(WriteOp::Flush).await
+    }
+
+    fn reader(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            return self.fallback_writer.lock();
+        }
+        let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[idx].lock()
+    }
+
+    pub async fn upsert_project(&self, project: Project) -> Result<()> {
+        self.writer.submit_unit(WriteOp::UpsertProject(project)).await
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT id, name, primary_repo_path, readonly_repos_json,
+                    safety_mode, jrpg_theme, template_source, config_json
+             FROM projects WHERE id = ?1",
+            params![id],
+            row_to_project,
+        )
+        .optional()
+        .map_err(StoreError::from)
+        .and_then(|opt| opt.transpose())
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, primary_repo_path, readonly_repos_json,
+                    safety_mode, jrpg_theme, template_source, config_json
+             FROM projects ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_project)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub async fn upsert_bot(&self, bot: Bot) -> Result<()> {
+        self.writer.submit_unit(WriteOp::UpsertBot(bot)).await
+    }
+
+    pub async fn update_bot_state(&self, bot_id: &str, state: BotState) -> Result<()> {
+        self.writer
+            .submit_unit(WriteOp::UpdateBotState {
+                bot_id: bot_id.to_owned(),
+                state,
+            })
+            .await
+    }
+
+    pub fn get_bot(&self, id: &str) -> Result<Option<Bot>> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT id, project_id, nickname, avatar_id, engine, role, model_slot,
+                    safety_mode, account_profile, mcp_enabled, state, worktree_path, bare_profile
+             FROM bots WHERE id = ?1",
+            params![id],
+            row_to_bot,
+        )
+        .optional()
+        .map_err(StoreError::from)
+        .and_then(|opt| opt.transpose())
+    }
+
+    pub fn list_bots(&self, project_id: Option<&str>) -> Result<Vec<Bot>> {
+        let conn = self.reader();
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, project_id, nickname, avatar_id, engine, role, model_slot,
+                        safety_mode, account_profile, mcp_enabled, state, worktree_path, bare_profile
+                 FROM bots WHERE project_id = ?1 ORDER BY id ASC",
+            )?;
+            for row in stmt.query_map(params![pid], row_to_bot)? {
+                out.push(row??);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, project_id, nickname, avatar_id, engine, role, model_slot,
+                        safety_mode, account_profile, mcp_enabled, state, worktree_path, bare_profile
+                 FROM bots ORDER BY id ASC",
+            )?;
+            for row in stmt.query_map([], row_to_bot)? {
+                out.push(row??);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn append_chat_message(&self, msg: ChatMessage) -> Result<()> {
+        self.writer
+            .submit_unit(WriteOp::AppendChatMessage(msg))
+            .await
+    }
+
+    pub fn list_chat_messages(
+        &self,
+        project_id: &str,
+        channel_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, channel_id, sender_bot_id, priority, content, created_at
+             FROM chat_messages
+             WHERE project_id = ?1 AND channel_id = ?2
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, channel_id, limit as i64], |r| {
+            Ok(ChatMessage {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                channel_id: r.get(2)?,
+                sender_bot_id: r.get(3)?,
+                priority: r.get(4)?,
+                content: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        rows.map(|r| r.map_err(StoreError::from)).collect()
+    }
+
+    pub fn list_project_chat_messages(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, channel_id, sender_bot_id, priority, content, created_at
+             FROM chat_messages
+             WHERE project_id = ?1
+             ORDER BY created_at DESC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit as i64], |r| {
+            Ok(ChatMessage {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                channel_id: r.get(2)?,
+                sender_bot_id: r.get(3)?,
+                priority: r.get(4)?,
+                content: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        rows.map(|r| r.map_err(StoreError::from)).collect()
+    }
+
+    pub async fn insert_inbox_item(&self, item: InboxItem) -> Result<()> {
+        self.writer.submit_unit(WriteOp::InsertInboxItem(item)).await
+    }
+
+    pub async fn resolve_inbox_item(&self, id: &str, status: InboxStatus) -> Result<InboxItem> {
+        self.writer
+            .submit_inbox(WriteOp::ResolveInboxItem {
+                id: id.to_owned(),
+                status,
+            })
+            .await
+    }
+
+    pub fn list_user_inbox(
+        &self,
+        project_id: Option<&str>,
+        status: Option<InboxStatus>,
+    ) -> Result<Vec<InboxItem>> {
+        let conn = self.reader();
+        let status_str = status.map(|s| enum_to_str(&s)).transpose()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, scope, target_bot_id, project_id, category, status,
+                    payload_json, pow_evidence_json, priority, created_at
+             FROM inbox_items
+             WHERE scope = 'user'
+               AND category IN ('decision', 'approval', 'blocker', 'deliverable')
+               AND (?1 IS NULL OR project_id = ?1)
+               AND (?2 IS NULL OR status = ?2)
+             ORDER BY priority DESC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id, status_str], row_to_inbox_item)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn list_bot_inbox(
+        &self,
+        target_bot_id: &str,
+        status: Option<InboxStatus>,
+    ) -> Result<Vec<InboxItem>> {
+        let conn = self.reader();
+        let status_str = status.map(|s| enum_to_str(&s)).transpose()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, scope, target_bot_id, project_id, category, status,
+                    payload_json, pow_evidence_json, priority, created_at
+             FROM inbox_items
+             WHERE scope = 'bot'
+               AND target_bot_id = ?1
+               AND (?2 IS NULL OR status = ?2)
+             ORDER BY priority DESC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![target_bot_id, status_str], row_to_inbox_item)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn get_inbox_item(&self, id: &str) -> Result<Option<InboxItem>> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT id, scope, target_bot_id, project_id, category, status,
+                    payload_json, pow_evidence_json, priority, created_at
+             FROM inbox_items WHERE id = ?1",
+            params![id],
+            row_to_inbox_item,
+        )
+        .optional()
+        .map_err(StoreError::from)
+        .and_then(|opt| opt.transpose())
+    }
+
+    pub async fn cas_set_blackboard(
+        &self,
+        namespace: &str,
+        key: &str,
+        expected_version: u64,
+        value_json: &str,
+        updated_by: &str,
+    ) -> Result<CasResult> {
+        validate_namespace(namespace)?;
+        self.writer
+            .submit_cas(WriteOp::CasSetBlackboard {
+                namespace: namespace.to_owned(),
+                key: key.to_owned(),
+                expected_version,
+                value_json: value_json.to_owned(),
+                updated_by: updated_by.to_owned(),
+            })
+            .await
+    }
+
+    pub fn get_blackboard(&self, namespace: &str, key: &str) -> Result<Option<BlackboardEntry>> {
+        validate_namespace(namespace)?;
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT namespace, key, version, value_json, updated_by, updated_at
+             FROM blackboard_entries WHERE namespace = ?1 AND key = ?2",
+            params![namespace, key],
+            row_to_blackboard_entry,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_blackboard(
+        &self,
+        namespace: &str,
+        key_prefix: Option<&str>,
+    ) -> Result<Vec<BlackboardEntry>> {
+        validate_namespace(namespace)?;
+        let conn = self.reader();
+        let mut out = Vec::new();
+        if let Some(prefix) = key_prefix {
+            let escaped = prefix
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("{escaped}%");
+            let mut stmt = conn.prepare_cached(
+                "SELECT namespace, key, version, value_json, updated_by, updated_at
+                 FROM blackboard_entries
+                 WHERE namespace = ?1 AND key LIKE ?2 ESCAPE '\\'
+                 ORDER BY key ASC",
+            )?;
+            for row in stmt.query_map(params![namespace, pattern], row_to_blackboard_entry)? {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT namespace, key, version, value_json, updated_by, updated_at
+                 FROM blackboard_entries
+                 WHERE namespace = ?1
+                 ORDER BY key ASC",
+            )?;
+            for row in stmt.query_map(params![namespace], row_to_blackboard_entry)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn enqueue_event(&self, event: EventNew) -> Result<EnqueueResult> {
+        self.writer
+            .submit_enqueue(WriteOp::EnqueueEvent(event))
+            .await
+    }
+
+    pub async fn dequeue_next_event(&self, now: i64) -> Result<Option<ScheduledEvent>> {
+        self.writer
+            .submit_opt_event(WriteOp::DequeueNextEvent { now })
+            .await
+    }
+
+    pub async fn complete_event(&self, id: &str) -> Result<()> {
+        self.writer
+            .submit_unit(WriteOp::CompleteEvent { id: id.to_owned() })
+            .await
+    }
+
+    pub async fn requeue_event(&self, id: &str) -> Result<bool> {
+        let changed = self
+            .writer
+            .submit_count(WriteOp::RequeueEvent { id: id.to_owned() })
+            .await?;
+        Ok(changed > 0)
+    }
+
+    pub async fn fail_event(
+        &self,
+        id: &str,
+        now: i64,
+        max_attempts: u32,
+        base_backoff_secs: i64,
+    ) -> Result<ScheduledEvent> {
+        self.writer
+            .submit_event(WriteOp::FailEvent {
+                id: id.to_owned(),
+                now,
+                max_attempts,
+                base_backoff_secs,
+            })
+            .await
+    }
+
+    pub async fn recover_processing_events(&self) -> Result<usize> {
+        self.writer
+            .submit_count(WriteOp::RecoverProcessingEvents)
+            .await
+    }
+
+    pub fn get_event(&self, id: &str) -> Result<Option<ScheduledEvent>> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT id, dedup_key, kind, target_bot_id, priority,
+                    payload_json, attempts, next_retry_at, status, created_at
+             FROM event_queue WHERE id = ?1",
+            params![id],
+            row_to_event,
+        )
+        .optional()
+        .map_err(StoreError::from)
+        .and_then(|opt| opt.transpose())
+    }
+
+    pub async fn record_cost(&self, entry: CostLedgerEntry) -> Result<()> {
+        self.writer.submit_unit(WriteOp::RecordCost(entry)).await
+    }
+
+    pub fn list_cost_entries(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CostLedgerEntry>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, bot_id, role, engine, model_slot,
+                    duration_ms, turns, est_usage_json, reason, created_at
+             FROM cost_ledger
+             WHERE (?1 IS NULL OR project_id = ?1)
+             ORDER BY created_at DESC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit as i64], row_to_cost_entry)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn ledger_summary(&self, project_id: Option<&str>) -> Result<LedgerSummary> {
+        Ok(self.ledger_report(project_id)?.summary)
+    }
+
+    pub fn ledger_report(&self, project_id: Option<&str>) -> Result<LedgerReport> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT project_id, bot_id, role, model_slot, duration_ms, turns, est_usage_json, reason
+             FROM cost_ledger
+             WHERE (?1 IS NULL OR project_id = ?1)",
+        )?;
+        let mut total_turns = 0u64;
+        let mut total_duration_ms = 0u64;
+        let mut breaker_trips = 0u64;
+        let mut est_usage = UsageTotals::default();
+        let mut by_project: BTreeMap<String, LedgerBucket> = BTreeMap::new();
+        let mut by_bot: BTreeMap<String, LedgerBucket> = BTreeMap::new();
+        let mut by_slot: BTreeMap<String, LedgerBucket> = BTreeMap::new();
+        let mut by_role: BTreeMap<String, LedgerBucket> = BTreeMap::new();
+
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (proj, bot, role, slot, dur, turns, usage_json, reason) = row?;
+            let dur = dur.max(0) as u64;
+            let turns = turns.max(0) as u64;
+            let breaker = u64::from(reason.to_ascii_lowercase().contains("breaker"));
+            total_duration_ms = total_duration_ms.saturating_add(dur);
+            total_turns = total_turns.saturating_add(turns);
+            breaker_trips = breaker_trips.saturating_add(breaker);
+            accumulate_usage(&mut est_usage, &usage_json);
+            accumulate_bucket(&mut by_project, proj, turns, dur, breaker);
+            accumulate_bucket(&mut by_bot, bot, turns, dur, breaker);
+            accumulate_bucket(&mut by_slot, slot, turns, dur, breaker);
+            accumulate_bucket(&mut by_role, role, turns, dur, breaker);
+        }
+
+        Ok(LedgerReport {
+            summary: LedgerSummary {
+                total_turns,
+                total_duration_ms,
+                breaker_trips,
+                by_project: by_project.into_values().collect(),
+                by_bot: by_bot.into_values().collect(),
+                by_slot: by_slot.into_values().collect(),
+            },
+            by_role: by_role.into_values().collect(),
+            est_usage,
+        })
+    }
+
+    pub async fn upsert_memory_entry(&self, entry: MemoryEntry) -> Result<()> {
+        self.writer
+            .submit_unit(WriteOp::UpsertMemoryEntry(entry))
+            .await
+    }
+
+    pub async fn delete_memory_entry(&self, id: &str) -> Result<()> {
+        self.writer
+            .submit_unit(WriteOp::DeleteMemoryEntry { id: id.to_owned() })
+            .await
+    }
+
+    pub fn list_memory_entries(
+        &self,
+        project_id: &str,
+        tier: Option<MemoryTier>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let conn = self.reader();
+        let tier_str = tier.map(|t| enum_to_str(&t)).transpose()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, tier, ref_key, content, created_at
+             FROM memory_entries
+             WHERE project_id = ?1 AND (?2 IS NULL OR tier = ?2)
+             ORDER BY created_at DESC, id ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, tier_str, limit as i64], row_to_memory_entry)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn search_memory_fts(
+        &self,
+        project_id: &str,
+        query: &str,
+        tier: Option<MemoryTier>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let escaped = escape_fts5_query(query);
+        if escaped.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.reader();
+        let tier_str = tier.map(|t| enum_to_str(&t)).transpose()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT entry_id, tier, ref_key, snippet(memory_fts, 4, '[', ']', '...', 16), bm25(memory_fts)
+             FROM memory_fts
+             WHERE memory_fts MATCH ?1
+               AND project_id = ?2
+               AND (?3 IS NULL OR tier = ?3)
+             ORDER BY bm25(memory_fts) ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![escaped, project_id, tier_str, limit as i64],
+            |r| {
+                let id: String = r.get(0)?;
+                let tier_raw: String = r.get(1)?;
+                let ref_key: String = r.get(2)?;
+                let snippet: String = r.get(3)?;
+                let score: f64 = r.get(4)?;
+                Ok((id, tier_raw, ref_key, snippet, score))
+            },
+        )?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (id, tier_raw, ref_key, snippet, score) = row?;
+            hits.push(SearchHit {
+                id,
+                tier: str_to_enum(&tier_raw)?,
+                ref_key,
+                snippet,
+                score,
+            });
+        }
+        Ok(hits)
+    }
+
+    pub async fn upsert_task(&self, task: BlackboardTask) -> Result<()> {
+        self.writer.submit_unit(WriteOp::UpsertTask(task)).await
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<BlackboardTask>> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
+                    reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
+             FROM blackboard_tasks WHERE id = ?1",
+            params![id],
+            row_to_task,
+        )
+        .optional()
+        .map_err(StoreError::from)
+        .and_then(|opt| opt.transpose())
+    }
+
+    pub fn list_tasks(&self, project_id: Option<&str>) -> Result<Vec<BlackboardTask>> {
+        let conn = self.reader();
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
+                        reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
+                 FROM blackboard_tasks WHERE project_id = ?1 ORDER BY id ASC",
+            )?;
+            for row in stmt.query_map(params![pid], row_to_task)? {
+                out.push(row??);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
+                        reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
+                 FROM blackboard_tasks ORDER BY id ASC",
+            )?;
+            for row in stmt.query_map([], row_to_task)? {
+                out.push(row??);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_project(r: &Row<'_>) -> rusqlite::Result<Result<Project>> {
+    let id: String = r.get(0)?;
+    let name: String = r.get(1)?;
+    let primary_repo_path: String = r.get(2)?;
+    let readonly_repos_json: String = r.get(3)?;
+    let safety_mode: String = r.get(4)?;
+    let jrpg_theme: String = r.get(5)?;
+    let template_source: Option<String> = r.get(6)?;
+    let config_json: String = r.get(7)?;
+    Ok((|| {
+        let readonly_repos: Vec<String> = serde_json::from_str(&readonly_repos_json)?;
+        Ok(Project {
+            id,
+            name,
+            primary_repo_path: PathBuf::from(primary_repo_path),
+            readonly_repos: readonly_repos.into_iter().map(PathBuf::from).collect(),
+            safety_mode: str_to_enum(&safety_mode)?,
+            jrpg_theme: str_to_enum(&jrpg_theme)?,
+            template_source,
+            config_json: serde_json::from_str(&config_json)?,
+        })
+    })())
+}
+
+fn row_to_bot(r: &Row<'_>) -> rusqlite::Result<Result<Bot>> {
+    let id: String = r.get(0)?;
+    let project_id: String = r.get(1)?;
+    let nickname: String = r.get(2)?;
+    let avatar_id: String = r.get(3)?;
+    let engine: String = r.get(4)?;
+    let role: String = r.get(5)?;
+    let model_slot: String = r.get(6)?;
+    let safety_mode: Option<String> = r.get(7)?;
+    let account_profile: Option<String> = r.get(8)?;
+    let mcp_enabled: i64 = r.get(9)?;
+    let state: String = r.get(10)?;
+    let worktree_path: Option<String> = r.get(11)?;
+    let bare_profile: i64 = r.get(12)?;
+    Ok((|| {
+        Ok(Bot {
+            id,
+            project_id,
+            nickname,
+            avatar_id,
+            engine: str_to_enum(&engine)?,
+            role: str_to_enum(&role)?,
+            model_slot: str_to_enum(&model_slot)?,
+            safety_mode: opt_str_to_enum(safety_mode)?,
+            account_profile,
+            mcp_enabled: mcp_enabled != 0,
+            state: str_to_enum(&state)?,
+            worktree_path: worktree_path.map(PathBuf::from),
+            bare_profile: bare_profile != 0,
+        })
+    })())
+}
+
+fn row_to_cost_entry(r: &Row<'_>) -> rusqlite::Result<Result<CostLedgerEntry>> {
+    let id: String = r.get(0)?;
+    let project_id: String = r.get(1)?;
+    let bot_id: String = r.get(2)?;
+    let role: String = r.get(3)?;
+    let engine: String = r.get(4)?;
+    let model_slot: String = r.get(5)?;
+    let duration_ms: i64 = r.get(6)?;
+    let turns: i64 = r.get(7)?;
+    let est_usage_json: String = r.get(8)?;
+    let reason: String = r.get(9)?;
+    let created_at: i64 = r.get(10)?;
+    Ok((|| {
+        Ok(CostLedgerEntry {
+            id,
+            project_id,
+            bot_id,
+            role: str_to_enum(&role)?,
+            engine: str_to_enum(&engine)?,
+            model_slot: str_to_enum(&model_slot)?,
+            duration_ms: duration_ms.max(0) as u64,
+            turns: turns.max(0) as u64,
+            est_usage_json,
+            reason,
+            created_at,
+        })
+    })())
+}
+
+fn row_to_memory_entry(r: &Row<'_>) -> rusqlite::Result<Result<MemoryEntry>> {
+    let id: String = r.get(0)?;
+    let project_id: String = r.get(1)?;
+    let tier: String = r.get(2)?;
+    let ref_key: String = r.get(3)?;
+    let content: String = r.get(4)?;
+    let created_at: i64 = r.get(5)?;
+    Ok((|| {
+        Ok(MemoryEntry {
+            id,
+            project_id,
+            tier: str_to_enum(&tier)?,
+            ref_key,
+            content,
+            created_at,
+        })
+    })())
+}
+
+fn accumulate_bucket(
+    map: &mut BTreeMap<String, LedgerBucket>,
+    key: String,
+    turns: u64,
+    dur: u64,
+    breaker: u64,
+) {
+    let bucket = map.entry(key.clone()).or_insert(LedgerBucket {
+        key,
+        turns: 0,
+        duration_ms: 0,
+        breaker_trips: 0,
+    });
+    bucket.turns = bucket.turns.saturating_add(turns);
+    bucket.duration_ms = bucket.duration_ms.saturating_add(dur);
+    bucket.breaker_trips = bucket.breaker_trips.saturating_add(breaker);
+}
+
+fn accumulate_usage(totals: &mut UsageTotals, usage_json: &str) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(usage_json) else {
+        return;
+    };
+    totals.input_tokens = totals
+        .input_tokens
+        .saturating_add(val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0));
+    totals.output_tokens = totals
+        .output_tokens
+        .saturating_add(val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0));
+    if let Some(cost) = val.get("estimated_cost_usd").and_then(|v| v.as_f64()) {
+        totals.estimated_cost_usd += cost;
+    }
+}
+
+fn row_to_blackboard_entry(r: &Row<'_>) -> rusqlite::Result<BlackboardEntry> {
+    let version: i64 = r.get(2)?;
+    Ok(BlackboardEntry {
+        namespace: r.get(0)?,
+        key: r.get(1)?,
+        version: version.max(0) as u64,
+        value_json: r.get(3)?,
+        updated_by: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
+}
+
+fn row_to_task(r: &Row<'_>) -> rusqlite::Result<Result<BlackboardTask>> {
+    let id: String = r.get(0)?;
+    let project_id: String = r.get(1)?;
+    let swarm_id: Option<String> = r.get(2)?;
+    let title: String = r.get(3)?;
+    let deps_json: String = r.get(4)?;
+    let assignee_bot_id: Option<String> = r.get(5)?;
+    let reviewer_bot_id: Option<String> = r.get(6)?;
+    let branch: Option<String> = r.get(7)?;
+    let status: String = r.get(8)?;
+    let pow_status: Option<String> = r.get(9)?;
+    let pow_evidence_json: Option<String> = r.get(10)?;
+    let review_rounds: i64 = r.get(11)?;
+    Ok((|| {
+        Ok(BlackboardTask {
+            id,
+            project_id,
+            swarm_id,
+            title,
+            deps: serde_json::from_str(&deps_json)?,
+            assignee_bot_id,
+            reviewer_bot_id,
+            branch,
+            status: str_to_enum(&status)?,
+            pow_status,
+            pow_evidence_json,
+            review_rounds: review_rounds.max(0) as u32,
+        })
+    })())
+}

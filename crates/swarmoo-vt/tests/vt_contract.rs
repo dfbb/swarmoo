@@ -1,0 +1,143 @@
+use std::time::Instant;
+
+use swarmoo_vt::{
+    CursorStyle, KeyAction, KeyCode, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton,
+    MouseEncoder, MouseInput, OscEvent, RenderDirty, Rgb, Terminal, encode_paste,
+    format_plain_active_screen, format_vt_replay,
+};
+
+#[test]
+fn zigless_backend_exposes_consistent_api() {
+    let mut term = Terminal::new(40, 10, 100);
+    #[cfg(not(has_libghostty_vt))]
+    assert_eq!(term.backend_name(), "vte");
+    #[cfg(has_libghostty_vt)]
+    assert_eq!(term.backend_name(), "libghostty-vt");
+
+    term.feed(b"hello");
+    let frame = term.render_frame();
+    assert_eq!(frame.cols, 40);
+    assert_eq!(frame.rows, 10);
+    assert_eq!(frame.dirty, RenderDirty::Full);
+    assert_eq!(frame.cursor.col, 5);
+    assert_eq!(frame.cursor.row, 0);
+    assert_eq!(frame.cursor.style, CursorStyle::Block);
+
+    let clean = term.render_frame();
+    assert_eq!(clean.dirty, RenderDirty::Clean);
+}
+
+#[test]
+fn parses_sgr_colors_cursor_movement_wrap_scrollback_and_osc() {
+    let mut term = Terminal::new(10, 3, 50);
+    term.feed(b"\x1b]0;Build Bot\x07");
+    term.feed(b"\x1b]7;file://host/repo\x07");
+    term.feed(b"\x1b]9;done\x07");
+    term.feed(b"\x1b[1;38;2;255;10;20;48;2;1;2;3mabcdefghijkl\x1b[0m\r\n");
+    term.feed(b"line2\r\nline3\r\nline4");
+
+    let events = term.drain_osc_events();
+    assert!(events.contains(&OscEvent::Title("Build Bot".into())));
+    assert!(events.contains(&OscEvent::Cwd("file://host/repo".into())));
+    assert!(events.contains(&OscEvent::Notification("done".into())));
+    assert_eq!(term.title(), "Build Bot");
+
+    // 5 visual rows were written on a 3-row viewport (wrapped abcd..kl + line2 + line3 + line4).
+    assert!(term.scrollback_len() >= 2);
+    let plain = format_plain_active_screen(&term);
+    assert!(plain.contains("line4"), "plain active screen:\n{plain}");
+
+    // Scroll back to inspect the colored first row.
+    term.set_scroll_offset(term.scrollback_len());
+    let scrolled = term.render_frame();
+    let first = &scrolled.rows_data[0].cells[0];
+    assert_eq!(first.grapheme.as_slice(), &['a']);
+    assert_eq!(first.fg, Rgb::new(255, 10, 20));
+    assert_eq!(first.bg, Some(Rgb::new(1, 2, 3)));
+    assert!(first.flags.bold);
+
+    // Selection extracts text across scrolled region.
+    term.set_selection((0, 0), (3, 0));
+    let framed = term.render_frame();
+    assert!(framed.rows_data[0].cells[0].flags.selected);
+    assert_eq!(term.selected_text(), "abcd");
+
+    // VT replay restores visible content in a fresh terminal.
+    term.set_scroll_offset(0);
+    let replay = format_vt_replay(&term);
+    let mut restored = Terminal::new(10, 3, 50);
+    restored.feed(&replay);
+    assert_eq!(
+        format_plain_active_screen(&restored),
+        format_plain_active_screen(&term)
+    );
+}
+
+#[test]
+fn encodes_keys_mouse_sgr_and_bracketed_paste() {
+    let mut term = Terminal::new(80, 24, 100);
+    term.feed(b"\x1b[?1h\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+    assert!(term.application_cursor_keys());
+    assert!(term.mouse_tracking_enabled());
+    assert!(term.bracketed_paste_mode());
+
+    let mut keys = KeyEncoder::new();
+    keys.sync_from_terminal(&term);
+    assert_eq!(
+        keys.encode(&KeyInput {
+            action: KeyAction::Press,
+            key: KeyCode::Char('c'),
+            mods: Mods(Mods::CTRL),
+            utf8: "c".into(),
+        }),
+        vec![0x03]
+    );
+    assert_eq!(
+        keys.encode(&KeyInput {
+            action: KeyAction::Press,
+            key: KeyCode::Up,
+            mods: Mods::default(),
+            utf8: String::new(),
+        }),
+        b"\x1bOA"
+    );
+
+    let mut mouse = MouseEncoder::new();
+    mouse.sync_from_terminal(&term);
+    assert_eq!(
+        mouse.encode(&MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: Mods::default(),
+            col: 4,
+            row: 2,
+        }),
+        b"\x1b[<0;5;3M"
+    );
+
+    assert_eq!(encode_paste("hi\nbye"), b"\x1b[200~hi\nbye\x1b[201~");
+}
+
+#[test]
+fn ten_thousand_line_scrollback_renders_well_under_50ms() {
+    let mut term = Terminal::new(120, 40, 12_000);
+    let mut payload = String::with_capacity(10_500 * 48);
+    for i in 0..10_500 {
+        payload.push_str(&format!("\x1b[32mline-{i:05}\x1b[0m payload build log entry\r\n"));
+    }
+    term.feed(payload.as_bytes());
+    assert!(term.scrollback_len() >= 10_000);
+    assert!(term.scrollback_len() <= 12_000);
+
+    for offset in [0, term.scrollback_len() / 2, term.scrollback_len()] {
+        term.set_scroll_offset(offset);
+        let t0 = Instant::now();
+        let frame = term.render_frame();
+        let elapsed = t0.elapsed();
+        assert_eq!(frame.rows_data.len(), 40);
+        assert!(
+            elapsed.as_millis() < 50,
+            "render_frame at offset {offset} took {elapsed:?}"
+        );
+    }
+}

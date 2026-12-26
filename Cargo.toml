@@ -72,7 +72,6 @@ flate2 = "1"
 regex = "1"
 regex-lite = "0.1"
 walkdir = "3"
-notify = "8"
 
 # Crypto & networking (pure-Rust rustls/ring; zero native-tls, zero russh)
 subtle = "2"
