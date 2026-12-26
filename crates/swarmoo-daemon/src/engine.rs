@@ -1864,6 +1864,15 @@ impl DaemonCore {
                     }
                 };
                 wake_text.push_str(hint);
+            } else if item.category == InboxCategory::Request
+                && item.payload_json.contains("\"action\":\"review_pow\"")
+            {
+                let hint = if self.bot_effective_mcp(&target_id) {
+                    "\n(Headless Reviewer: audit files and PoW now, then MUST call MCP task_review(task_id, approved, findings) before ending your turn — never wait for TTY confirmation.)"
+                } else {
+                    "\n(Headless Reviewer: audit files and PoW now, then MUST run `swarmoo task review --task \"<task_id>\" --approve|--reject --findings \"<msg>\"` before ending your turn — never wait for TTY confirmation.)"
+                };
+                wake_text.push_str(hint);
             }
             self.store
                 .enqueue_event(EventNew {

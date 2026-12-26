@@ -2405,6 +2405,7 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
         .unwrap()
         .to_string();
 
+    let before_rev = harness.pty().sent_bytes(&rev_id).len();
     let pow = http_req(
         addr,
         Method::POST,
@@ -2418,6 +2419,13 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
     .await;
     assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
     assert_eq!(pow.json()["reviewer_bot_id"], rev_id, "must reuse existing heterogeneous Reviewer");
+    harness.tick().await;
+    let rev_wake =
+        String::from_utf8_lossy(&harness.pty().sent_bytes(&rev_id)[before_rev..]).to_string();
+    assert!(
+        rev_wake.contains("Headless Reviewer") && rev_wake.contains("MCP task_review"),
+        "review_pow wake must tell MCP-enabled Reviewer to submit task_review autonomously: {rev_wake}"
+    );
 
     let bots_after = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-rev", None, None)
         .await
