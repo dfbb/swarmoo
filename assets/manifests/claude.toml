@@ -13,7 +13,7 @@ id = "permission_prompt"
 state = "waiting_human"
 priority = 1000
 source = "bottom"
-regex = ['(?i)(trust this folder\?|do you want to proceed\?|enter to confirm|enter to select|tab to amend|auto mode couldn.t check this action|esc to cancel|\[y/n\])']
+regex = ['(?i)(trust this folder\?|enter to confirm|enter to select|tab to amend|esc to cancel|\[y/n\]|\(y/n\)|(?:^|\n)\s*[❯>›]\s*(?:yes|no|\d+[.)])\b)']
 
 [[rules]]
 id = "yn_blocker"

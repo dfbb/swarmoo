@@ -13,11 +13,11 @@ pub enum PromptTracker {
     #[default]
     Idle,
     Open {
-        header_key: String,
+        anchor: Vec<String>,
         last_tail: String,
     },
     Resolving {
-        header_key: String,
+        anchor: Vec<String>,
     },
 }
 
@@ -41,33 +41,36 @@ impl PromptTracker {
         if tail.is_empty() {
             return PromptTransition::NoChange;
         }
-        let key = header_key(&tail);
+        let anchor = modal_anchor(&tail);
 
         match self {
             Self::Idle => {
                 *self = Self::Open {
-                    header_key: key,
+                    anchor,
                     last_tail: tail.clone(),
                 };
                 PromptTransition::Opened { screen_tail: tail }
             }
             Self::Open {
-                header_key: cur_key,
+                anchor: cur_anchor,
                 last_tail,
             } => {
-                *cur_key = key;
+                *cur_anchor = anchor;
                 *last_tail = tail;
                 PromptTransition::NoChange
             }
             Self::Resolving {
-                header_key: resolving_key,
+                anchor: resolving_anchor,
             } => {
-                if key == *resolving_key || (!key.is_empty() && resolving_key.contains(&key)) {
-                    // Suppress dismissal redraws & partial teardown frames (e.g. `❯ No -> ❯ Yes`).
+                if !has_active_choice_chrome(&tail)
+                    || anchor.is_empty()
+                    || anchors_overlap(&anchor, resolving_anchor)
+                {
+                    // Suppress scrollback shifts, timer ticks, selector flips, and partial teardown frames.
                     PromptTransition::NoChange
                 } else {
                     *self = Self::Open {
-                        header_key: key,
+                        anchor,
                         last_tail: tail.clone(),
                     };
                     PromptTransition::Opened { screen_tail: tail }
@@ -89,7 +92,7 @@ impl PromptTracker {
             stored_tail
         };
         *self = Self::Resolving {
-            header_key: header_key(key_src),
+            anchor: modal_anchor(key_src),
         };
         let is_yn = has_yn_prompt(&live_tail) || has_yn_prompt(stored_tail);
         let on_no = selector_on_no(&live_tail) || selector_on_no(stored_tail);
@@ -128,11 +131,21 @@ pub fn capture_waiting_human_tail(terminal: &Terminal) -> String {
     }
 }
 
-pub fn header_key(tail: &str) -> String {
-    let kept: Vec<String> = tail
+pub fn modal_anchor(tail: &str) -> Vec<String> {
+    let mut kept: Vec<String> = tail
         .lines()
         .filter_map(|line| {
-            let t = line.trim();
+            let pre_timer = strip_box_and_spinner(line);
+            let pre_timer_trimmed = pre_timer.trim();
+            if pre_timer_trimmed.is_empty() {
+                return None;
+            }
+            let pre_timer_lower = pre_timer_trimmed.to_ascii_lowercase();
+            if is_transient_status_line(&pre_timer_lower) {
+                return None;
+            }
+            let normalized = strip_elapsed_timers(pre_timer_trimmed);
+            let t = normalized.trim();
             if t.is_empty() {
                 return None;
             }
@@ -144,18 +157,99 @@ pub fn header_key(tail: &str) -> String {
             let lower = t.to_ascii_lowercase();
             if matches!(lower.as_str(), "yes" | "no" | "[y/n]" | "(y/n)")
                 || is_numbered_option_line(&lower)
-                || is_modal_chrome_line(&lower)
+                || is_modal_footer_chrome(&lower)
             {
                 return None;
             }
             Some(lower)
         })
         .collect();
-    if kept.is_empty() {
-        tail.trim().to_ascii_lowercase()
-    } else {
-        kept.join("\n")
+    let start = kept.len().saturating_sub(2);
+    kept.split_off(start)
+}
+
+pub fn has_active_choice_chrome(tail: &str) -> bool {
+    tail.lines().any(|line| {
+        let stripped = strip_box_and_spinner(line);
+        let t = stripped.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if let Some(first) = t.chars().next()
+            && matches!(first, '❯' | '>' | '›')
+            && !t[first.len_utf8()..].trim().is_empty()
+        {
+            return true;
+        }
+        let lower = t.to_ascii_lowercase();
+        is_numbered_option_line(&lower) || is_modal_footer_chrome(&lower) || has_yn_prompt(&lower)
+    })
+}
+
+fn anchors_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter()
+        .any(|l| b.iter().any(|r| r == l || r.contains(l) || l.contains(r)))
+}
+
+fn strip_box_and_spinner(line: &str) -> String {
+    line.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '│' | '╭'
+                    | '╮'
+                    | '╯'
+                    | '╰'
+                    | '┌'
+                    | '┐'
+                    | '┘'
+                    | '└'
+                    | '─'
+                    | '━'
+                    | '╌'
+                    | '╍'
+                    | '═'
+                    | '\u{2800}'..='\u{28FF}'
+                    | '◐'
+                    | '◓'
+                    | '◑'
+                    | '◒'
+                    | '✳'
+                    | '✢'
+                    | '✶'
+                    | '✻'
+                    | '✽'
+            )
+        })
+        .collect()
+}
+
+fn strip_elapsed_timers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j + 1 < bytes.len() && bytes[j] == b's' && bytes[j + 1] == b')' {
+                i = j + 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    out
+}
+
+fn is_transient_status_line(lower: &str) -> bool {
+    ["running command", "working ("]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn is_numbered_option_line(lower: &str) -> bool {
@@ -190,7 +284,7 @@ fn is_numbered_option_line(lower: &str) -> bool {
     )
 }
 
-fn is_modal_chrome_line(lower: &str) -> bool {
+fn is_modal_footer_chrome(lower: &str) -> bool {
     [
         "enter confirm",
         "enter to confirm",

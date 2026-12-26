@@ -13,7 +13,8 @@ id = "permission_or_question"
 state = "waiting_human"
 priority = 1000
 source = "bottom"
-regex = ['(?i)(requesting permission for:|run this command\?|allow access to this file\?|tab amend|esc skip|enter confirm|do you trust the contents of this project\?|\[y/n\])']
+regex = ['(?i)((?:^|\n)\s*[❯>›]\s*1[.)]\s+|tab amend|esc skip|enter confirm|do you trust the contents of this project\?|\[y/n\]|\(y/n\))']
+not_regex = ['(?m)^\s*[\x{2801}-\x{28FF}]+\s+']
 
 [[rules]]
 id = "idle_prompt"

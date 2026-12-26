@@ -252,6 +252,102 @@ fn cwd_root_cli_auto_spawn_bb_cas_chat_inbox_msg_and_status_hook() {
 
 #[cfg(unix)]
 #[test]
+fn cwd_root_inbox_ack_accepts_positional_and_flag_id_and_approves_pending_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let fake_path = install_fake_cli_bin(&tmp.path().join("fake-bin"));
+    let _daemon = DaemonGuard::start(&home, Some(&fake_path));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let sock = SwarmooPaths::from_home(&home).ipc_socket();
+    let (id_pos, id_flag) = rt.block_on(async {
+        let resp = IpcClient::request(
+            &sock,
+            &IpcRequest::ProjectUpsert(ProjectSpec {
+                id: Some("p1".into()),
+                name: "demo".into(),
+                primary_repo_path: repo.clone(),
+                readonly_repos: vec![],
+                safety_mode: SafetyMode::Tiered,
+                jrpg_theme: JrpgTheme::Office,
+                template_source: None,
+                config_json: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, IpcResponse::Project(_)), "ProjectUpsert={resp:?}");
+
+        let send = |payload: &str| {
+            let sock = sock.clone();
+            let payload = payload.to_string();
+            async move {
+                match IpcClient::request(
+                    &sock,
+                    &IpcRequest::InboxSend(swarmoo_core::InboxNew {
+                        scope: swarmoo_core::InboxScope::Bot,
+                        target_bot_id: Some("admin-p1".into()),
+                        project_id: Some("p1".into()),
+                        category: InboxCategory::Request,
+                        payload_json: payload,
+                        pow_evidence_json: None,
+                        priority: swarmoo_core::PRIORITY_WORKER,
+                    }),
+                )
+                .await
+                .unwrap()
+                {
+                    IpcResponse::InboxItem(it) => it.id,
+                    other => panic!("expected InboxItem, got {other:?}"),
+                }
+            }
+        };
+        (send(r#"{"k":"pos"}"#).await, send(r#"{"k":"flag"}"#).await)
+    });
+
+    let ack_pos = swarmoo_cmd(&home, &["inbox", "ack", &id_pos]).output().unwrap();
+    assert!(
+        ack_pos.status.success(),
+        "positional ack failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ack_pos.stdout),
+        String::from_utf8_lossy(&ack_pos.stderr)
+    );
+    let ack_flag = swarmoo_cmd(&home, &["inbox", "ack", "--id", &id_flag])
+        .output()
+        .unwrap();
+    assert!(
+        ack_flag.status.success(),
+        "flag ack failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ack_flag.stdout),
+        String::from_utf8_lossy(&ack_flag.stderr)
+    );
+
+    rt.block_on(async {
+        let items = match IpcClient::request(
+            &sock,
+            &IpcRequest::InboxList {
+                scope: "bot".into(),
+                project_id: Some("p1".into()),
+                bot_id: Some("admin-p1".into()),
+            },
+        )
+        .await
+        .unwrap()
+        {
+            IpcResponse::InboxItems(items) => items,
+            other => panic!("expected InboxItems, got {other:?}"),
+        };
+        for id in [&id_pos, &id_flag] {
+            let item = items.iter().find(|i| &i.id == id).expect("item present");
+            assert_eq!(item.status, InboxStatus::Approved, "item {id} must be approved");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");

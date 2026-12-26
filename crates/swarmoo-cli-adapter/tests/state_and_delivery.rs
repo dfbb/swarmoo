@@ -330,3 +330,105 @@ fn real_cli_screens_transition_cleanly_between_waiting_human_running_and_idle() 
     assert!(stale_det.clear_hook_if_idle_manifest(&idle_term, &[]));
     assert_eq!(stale_det.detect_from_terminal(&idle_term, &[]), BotState::Idle);
 }
+
+#[test]
+fn agy_and_claude_gate_waiting_human_on_active_choice_chrome_and_ignore_stale_spinners() {
+    use swarmoo_cli_adapter::{PromptTracker, PromptTransition, selector_on_no};
+
+    let agy_det = StateDetector::new(EngineKind::Agy);
+    // 1. Stale `Requesting permission for:` in upper scrollback + active braille thinking spinner -> Thinking.
+    let mut agy_stale = Terminal::new(120, 36, 100);
+    agy_stale.feed(
+        "Requesting permission for:\r\n  ls -la\r\n\
+         \u{28ef} I am now examining the output...\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(agy_det.detect_from_terminal(&agy_stale, &[]), BotState::Thinking);
+
+    // 2. Dismissal frame with braille `Running command...` + lingering footer -> Running.
+    let mut agy_teardown = Terminal::new(120, 36, 100);
+    agy_teardown.feed(
+        "Requesting permission for:\r\n  swarmoo bb get\r\n\
+         \u{28ef} Running command...\r\n\
+         \u{2191}/\u{2193} Navigate \u{00b7} Tab Amend\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(agy_det.detect_from_terminal(&agy_teardown, &[]), BotState::Running);
+
+    // 3. Claude mid-render auto-mode banner without interactive options -> NOT WaitingHuman,
+    //    then transitions to WaitingHuman with selector_on_no == true once options render.
+    let claude_det = StateDetector::new(EngineKind::ClaudeCode);
+    let mut claude_partial = Terminal::new(120, 36, 100);
+    claude_partial.feed(
+        "Auto mode couldn't check this action, so it needs your approval\r\n\
+         Do you want to proceed?\r\n"
+            .as_bytes(),
+    );
+    assert_ne!(
+        claude_det.detect_from_terminal(&claude_partial, &[]),
+        BotState::WaitingHuman
+    );
+    claude_partial.feed(
+        "\u{276f} No\r\n  Yes\r\ntab to amend \u{00b7} esc to cancel\r\n".as_bytes(),
+    );
+    assert_eq!(
+        claude_det.detect_from_terminal(&claude_partial, &[]),
+        BotState::WaitingHuman
+    );
+    assert!(selector_on_no(&claude_partial.format_plain_active_screen()));
+
+    // 4. PromptTracker Resolving suppresses scrollback shifts, timer ticks, and selector flips,
+    //    while opening a genuinely distinct chained modal with active choices.
+    let mut term = Terminal::new(120, 36, 100);
+    term.feed(
+        "prior output line 0\r\n\
+         Auto mode couldn't check this action\r\n\
+         Do you want to proceed? (0s)\r\n\
+         \u{276f} No\r\n  Yes\r\n\
+         tab to amend \u{00b7} esc to cancel\r\n"
+            .as_bytes(),
+    );
+    let mut pt = PromptTracker::default();
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { .. }
+    ));
+    let bytes = pt.begin_resolve(&term, "", true);
+    assert_eq!(bytes, b"\x1b[B\r");
+
+    // 3 scrollback lines shift in above the modal, timer advances, selector flips to Yes -> NoChange.
+    term.feed(
+        "\x1b[2J\x1b[H\
+         shifted scrollback 1\r\n\
+         shifted scrollback 2\r\n\
+         shifted scrollback 3\r\n\
+         Auto mode couldn't check this action\r\n\
+         Do you want to proceed? (4s)\r\n\
+           No\r\n\u{276f} Yes\r\n\
+         tab to amend \u{00b7} esc to cancel\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(pt.observe(BotState::WaitingHuman, &term), PromptTransition::NoChange);
+
+    // Spinner/footer-only teardown frame without choice chrome -> NoChange.
+    term.feed(
+        "\x1b[2J\x1b[H\
+         different upper line\r\n\
+         \u{28ef} Running command...\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(pt.observe(BotState::WaitingHuman, &term), PromptTransition::NoChange);
+
+    // Distinct chained modal with active choice chrome -> Opened.
+    term.feed(
+        "\x1b[2J\x1b[H\
+         Allow access to this file?\r\n\
+         /tmp/chained.txt\r\n\
+         \u{203a} 1. Yes\r\n  2. No\r\n"
+            .as_bytes(),
+    );
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { screen_tail } if screen_tail.contains("/tmp/chained.txt")
+    ));
+}

@@ -127,6 +127,17 @@ enum InboxAction {
         #[arg(long)]
         note: Option<String>,
     },
+    Ack {
+        item_id: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        reject: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -427,6 +438,33 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 let op = CollabOp::InboxResolve {
                     item_id: id,
                     approved,
+                    note,
+                };
+                run_collab_op(&paths, op, false).await
+            }
+            InboxAction::Ack {
+                item_id,
+                id,
+                approve,
+                reject,
+                note,
+            } => {
+                if approve && reject {
+                    bail!("specify at most one of --approve or --reject");
+                }
+                let item_id = match (item_id, id) {
+                    (Some(p), None) => p,
+                    (None, Some(f)) => f,
+                    (Some(_), Some(_)) => {
+                        bail!("specify item id either positionally or via --id, not both")
+                    }
+                    (None, None) => {
+                        bail!("missing inbox item id (pass <ITEM_ID> or --id <ITEM_ID>)")
+                    }
+                };
+                let op = CollabOp::InboxResolve {
+                    item_id,
+                    approved: !reject,
                     note,
                 };
                 run_collab_op(&paths, op, false).await

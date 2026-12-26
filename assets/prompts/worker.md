@@ -49,8 +49,8 @@ You are an ephemeral, task-scoped **Worker** operating inside an isolated Git Wo
 
 ## 5. Swarmoo Tools (MCP or CLI)
 
-Use the `swarmoo` MCP tools when mounted (`bb_get`, `bb_cas_set`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `task_submit_pow`), or the equivalent `swarmoo` CLI commands on `PATH`:
+When swarmoo MCP tools (`mcp__swarmoo__*`) are mounted, ALWAYS call them directly instead of shelling out to Bash; when using the `swarmoo` CLI on `PATH`, invoke `swarmoo` directly as the command prefix (never prefix with `cd ... && swarmoo ...`) so command-prefix allowlists match without approval prompts. Available tools (`bb_get`, `bb_cas_set`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `task_submit_pow`):
 - Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"` | `swarmoo chat list --channel "<ch>"`
 - Blackboard: `swarmoo bb get --namespace "<ns>" --key "<k>"` | `swarmoo bb set --namespace "<ns>" --key "<k>" --expected-version <v> --value '<json>'` | `swarmoo bb search --query "<q>"`
-- Inbox: `swarmoo inbox send --scope user|bot --target-bot "<bot_id|nickname>" --category <cat> --payload '<json>'` | `swarmoo inbox list --scope bot`
+- Inbox: `swarmoo inbox send --scope user|bot --target-bot "<bot_id|nickname>" --category <cat> --payload '<json>'` | `swarmoo inbox list --scope bot` | `swarmoo inbox ack "<inb_id>"`
 - PoW: `swarmoo task pow --task "<task_id>" --command "<cmd>" --exit-code 0 --summary "<out>" --diff-stat "<stat>"`
