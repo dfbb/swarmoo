@@ -187,7 +187,7 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
                 // which triggers Plan Mode file-writes and blocks MCP task_review/inbox_send).
                 args.push("--allowedTools".into());
                 args.push(if spec.mcp_enabled {
-                    "Read,Glob,Grep,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into()
+                    "Read,Glob,Grep,mcp__swarmoo__project_list,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into()
                 } else {
                     "Read,Glob,Grep".into()
                 });
@@ -448,6 +448,7 @@ fn write_agy_settings(
     }
     let allow: Vec<String> = if read_only {
         [
+            "command(swarmoo project list)",
             "command(swarmoo bb get)",
             "command(swarmoo bb search)",
             "command(swarmoo inbox)",

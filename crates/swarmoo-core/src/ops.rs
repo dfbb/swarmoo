@@ -19,6 +19,7 @@ pub struct CollabContext {
 pub enum PostFilter {
     #[default]
     None,
+    Projects,
     BotsByProject(Option<String>),
     Tasks {
         project_id: Option<String>,
@@ -35,8 +36,10 @@ pub enum PostFilter {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CollabOp {
+    ProjectList,
     BbGet {
-        namespace: String,
+        namespace: Option<String>,
+        project_id: Option<String>,
         key: String,
     },
     BbCasSet {
@@ -56,6 +59,7 @@ pub enum CollabOp {
         scope: InboxScope,
         target_bot_id: Option<String>,
         project_id: Option<String>,
+        sender_id: Option<String>,
         category: InboxCategory,
         payload_json: String,
         pow_evidence_json: Option<String>,
@@ -143,8 +147,17 @@ impl CollabOp {
         };
 
         match self {
-            Self::BbGet { namespace, key } => {
-                Ok((IpcRequest::BbGet { namespace, key }, PostFilter::None))
+            Self::ProjectList => Ok((IpcRequest::GetSnapshot, PostFilter::Projects)),
+            Self::BbGet {
+                namespace,
+                project_id,
+                key,
+            } => {
+                let ns = match namespace.filter(|s| !s.trim().is_empty()) {
+                    Some(ns) => ns,
+                    None => format!("project:{}", req_project(project_id)?),
+                };
+                Ok((IpcRequest::BbGet { namespace: ns, key }, PostFilter::None))
             }
             Self::BbCasSet {
                 namespace,
@@ -180,6 +193,7 @@ impl CollabOp {
                 scope,
                 target_bot_id,
                 project_id,
+                sender_id,
                 category,
                 payload_json,
                 pow_evidence_json,
@@ -189,6 +203,7 @@ impl CollabOp {
                     scope,
                     target_bot_id,
                     project_id: project_id.or_else(|| ctx.project_id.clone()),
+                    sender_bot_id: sender_id.or_else(|| ctx.bot_id.clone()),
                     category,
                     payload_json,
                     pow_evidence_json,
@@ -351,11 +366,24 @@ impl CollabOp {
 
 pub fn project_response(resp: IpcResponse, filter: PostFilter) -> Value {
     match (resp, filter) {
+        (IpcResponse::Snapshot(snap), PostFilter::Projects) => Value::Array(
+            snap.projects
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "primary_repo_path": p.primary_repo_path,
+                        "safety_mode": p.safety_mode,
+                    })
+                })
+                .collect(),
+        ),
         (IpcResponse::Snapshot(snap), PostFilter::BotsByProject(pid)) => {
             let bots: Vec<_> = snap
                 .bots
                 .into_iter()
-                .filter(|b| pid.as_deref().is_none_or(|p| b.project_id == p))
+                .filter(|b| matches_project_filter(&b.project_id, pid.as_deref(), &snap.projects))
                 .collect();
             serde_json::to_value(bots).unwrap_or_else(|_| json!([]))
         }
@@ -372,7 +400,9 @@ pub fn project_response(resp: IpcResponse, filter: PostFilter) -> Value {
             let mut tasks: Vec<_> = snap
                 .tasks
                 .into_iter()
-                .filter(|t| project_id.as_deref().is_none_or(|p| t.project_id == p))
+                .filter(|t| {
+                    matches_project_filter(&t.project_id, project_id.as_deref(), &snap.projects)
+                })
                 .filter(|t| status.is_none_or(|s| t.status == s))
                 .filter(|t| task_id.as_deref().is_none_or(|id| t.id == id))
                 .collect();
@@ -406,4 +436,30 @@ pub fn project_response(resp: IpcResponse, filter: PostFilter) -> Value {
         }
         (other, _) => other.to_payload_json(),
     }
+}
+
+fn resolve_snapshot_project_id(raw: &str, projects: &[crate::domain::Project]) -> Option<String> {
+    let trimmed = raw.trim();
+    if projects.iter().any(|p| p.id == trimmed) {
+        return Some(trimmed.to_string());
+    }
+    projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+        .map(|p| p.id.clone())
+}
+
+fn matches_project_filter(
+    target_pid: &str,
+    filter: Option<&str>,
+    projects: &[crate::domain::Project],
+) -> bool {
+    let Some(raw) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if raw.eq_ignore_ascii_case("all") || raw == "*" {
+        return true;
+    }
+    resolve_snapshot_project_id(raw, projects).is_some_and(|resolved| target_pid == resolved)
+        || target_pid == raw
 }

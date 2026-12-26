@@ -306,6 +306,8 @@ pub struct InboxNew {
     pub scope: InboxScope,
     pub target_bot_id: Option<String>,
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_bot_id: Option<String>,
     pub category: InboxCategory,
     pub payload_json: String,
     pub pow_evidence_json: Option<String>,

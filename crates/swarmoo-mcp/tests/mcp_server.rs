@@ -130,6 +130,7 @@ async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
         "task_create",
         "task_list",
         "task_review",
+        "project_list",
     ];
     assert_eq!(names, expected);
     assert_eq!(TOOL_NAMES, expected);
@@ -264,6 +265,7 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
             scope: InboxScope::User,
             target_bot_id: None,
             project_id: Some("proj-9".into()),
+            sender_bot_id: Some("bot-42".into()),
             category: InboxCategory::Approval,
             payload_json: "{\"cmd\":\"git push\"}".into(),
             pow_evidence_json: None,
@@ -673,6 +675,161 @@ async fn task_and_inbox_lists_bound_order_strip_historical_pow_and_expose_schema
         serde_json::from_str(responses[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(pending_one.len(), 1);
     assert_eq!(pending_one[0]["id"], "inb-20");
+
+    ipc_task.abort();
+}
+
+#[tokio::test]
+async fn cross_project_discovery_aggregation_and_bb_get_project_shorthand() {
+    let (_dir, paths) = test_paths();
+    let projects = vec![
+        swarmoo_core::Project {
+            id: "proj-a".into(),
+            name: "Alpha".into(),
+            primary_repo_path: "/tmp/a".into(),
+            readonly_repos: vec![],
+            safety_mode: swarmoo_core::SafetyMode::Tiered,
+            jrpg_theme: swarmoo_core::JrpgTheme::Office,
+            template_source: None,
+            config_json: "{}".into(),
+        },
+        swarmoo_core::Project {
+            id: "proj-b".into(),
+            name: "Beta".into(),
+            primary_repo_path: "/tmp/b".into(),
+            readonly_repos: vec![],
+            safety_mode: swarmoo_core::SafetyMode::Yolo,
+            jrpg_theme: swarmoo_core::JrpgTheme::Office,
+            template_source: None,
+            config_json: "{}".into(),
+        },
+    ];
+    let bots = vec![
+        swarmoo_core::Bot {
+            id: "b-a".into(),
+            project_id: "proj-a".into(),
+            nickname: "Admin".into(),
+            avatar_id: "admin".into(),
+            engine: swarmoo_core::EngineKind::ClaudeCode,
+            role: swarmoo_core::BotRole::Admin,
+            model_slot: swarmoo_core::ModelSlot::Planner,
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            state: swarmoo_core::BotState::Idle,
+            worktree_path: None,
+            bare_profile: false,
+        },
+        swarmoo_core::Bot {
+            id: "b-b".into(),
+            project_id: "proj-b".into(),
+            nickname: "Admin".into(),
+            avatar_id: "admin".into(),
+            engine: swarmoo_core::EngineKind::Codex,
+            role: swarmoo_core::BotRole::Admin,
+            model_slot: swarmoo_core::ModelSlot::Planner,
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            state: swarmoo_core::BotState::Idle,
+            worktree_path: None,
+            bare_profile: false,
+        },
+    ];
+    let tasks = vec![
+        swarmoo_core::BlackboardTask {
+            id: "t-a".into(),
+            project_id: "proj-a".into(),
+            swarm_id: None,
+            title: "Alpha task".into(),
+            deps: vec![],
+            assignee_bot_id: Some("b-a".into()),
+            reviewer_bot_id: None,
+            branch: None,
+            status: swarmoo_core::TaskStatus::InProgress,
+            pow_status: None,
+            pow_evidence_json: None,
+            review_rounds: 0,
+        },
+        swarmoo_core::BlackboardTask {
+            id: "t-b".into(),
+            project_id: "proj-b".into(),
+            swarm_id: None,
+            title: "Beta task".into(),
+            deps: vec![],
+            assignee_bot_id: Some("b-b".into()),
+            reviewer_bot_id: None,
+            branch: None,
+            status: swarmoo_core::TaskStatus::Done,
+            pow_status: None,
+            pow_evidence_json: None,
+            review_rounds: 0,
+        },
+    ];
+
+    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), move |req| match req {
+        IpcRequest::GetSnapshot => IpcResponse::Snapshot(swarmoo_core::WorkspaceSnapshot {
+            projects: projects.clone(),
+            bots: bots.clone(),
+            tasks: tasks.clone(),
+            user_inbox: vec![],
+            quota: Default::default(),
+            ledger: Default::default(),
+            remote: Default::default(),
+            config: Default::default(),
+        }),
+        IpcRequest::BbGet { namespace, key } => {
+            IpcResponse::BlackboardEntry(Some(swarmoo_core::BlackboardEntry {
+                namespace,
+                key,
+                version: 1,
+                value_json: "{\"ok\":true}".into(),
+                updated_by: "b-a".into(),
+                updated_at: 1,
+            }))
+        }
+        _ => IpcResponse::ack("ok"),
+    })
+    .await;
+
+    let ctx = McpContext::new(paths.ipc_socket(), Some("b-a".into()), Some("proj-a".into()));
+    let responses = run_session(
+        ctx,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bot_list","arguments":{"project_id":"all"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bot_list","arguments":{"project_id":"Beta"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{"project_id":"all"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bb_get","arguments":{"project_id":"proj-b","key":"spec"}}}),
+        ],
+    )
+    .await;
+
+    let plist: Vec<Value> =
+        serde_json::from_str(responses[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(plist.len(), 2);
+    assert_eq!(plist[0]["id"], "proj-a");
+    assert_eq!(plist[1]["name"], "Beta");
+
+    let all_bots: Vec<Value> =
+        serde_json::from_str(responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(all_bots.len(), 2);
+
+    let beta_bots: Vec<Value> =
+        serde_json::from_str(responses[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(beta_bots.len(), 1);
+    assert_eq!(beta_bots[0]["id"], "b-b");
+
+    let all_tasks: Vec<Value> =
+        serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(all_tasks.len(), 2);
+    assert_eq!(all_tasks[0]["id"], "t-a");
+
+    let seen = recorded.lock().unwrap().clone();
+    assert!(matches!(
+        &seen[4],
+        IpcRequest::BbGet { namespace, key } if namespace == "project:proj-b" && key == "spec"
+    ));
 
     ipc_task.abort();
 }

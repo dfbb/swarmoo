@@ -324,6 +324,7 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
             scope: InboxScope::Bot,
             target_bot_id: Some("bot-1".into()),
             project_id: Some("proj-1".into()),
+            sender_bot_id: None,
             category: InboxCategory::Wake,
             payload_json: "{}".into(),
             pow_evidence_json: None,

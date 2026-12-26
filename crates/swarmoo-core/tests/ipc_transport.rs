@@ -81,6 +81,7 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
             scope: InboxScope::User,
             target_bot_id: None,
             project_id: Some("p1".into()),
+            sender_bot_id: None,
             category: InboxCategory::Approval,
             payload_json: "{}".into(),
             pow_evidence_json: None,

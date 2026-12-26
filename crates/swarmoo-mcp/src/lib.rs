@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 15] = [
     "bb_get",
     "bb_cas_set",
     "bb_search",
@@ -26,6 +26,7 @@ pub const TOOL_NAMES: [&str; 14] = [
     "task_create",
     "task_list",
     "task_review",
+    "project_list",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,14 +86,15 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "bb_get",
-            "description": "Read a versioned Blackboard entry by namespace and key.",
+            "description": "Read a versioned Blackboard entry by namespace (or project_id -> 'project:<id>') and key.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "namespace": { "type": "string" },
+                    "project_id": { "type": "string" },
                     "key": { "type": "string" }
                 },
-                "required": ["namespace", "key"],
+                "required": ["key"],
                 "additionalProperties": false
             }
         },
@@ -129,13 +131,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "inbox_send",
-            "description": "Post a new item into the User or Bot Inbox. When scope='bot', target_bot_id is required (exact bot ID or project-local nickname).",
+            "description": "Post a new item into the User or Bot Inbox. When scope='bot', target_bot_id is required (exact bot ID, local nickname, or cross-project '<project_id_or_name>:<nickname>').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scope": { "type": "string", "enum": ["user", "bot"] },
                     "target_bot_id": { "type": "string" },
                     "project_id": { "type": "string" },
+                    "sender_id": { "type": "string" },
                     "category": {
                         "type": "string",
                         "enum": ["decision", "approval", "blocker", "deliverable", "request", "error", "wake"]
@@ -241,7 +244,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "bot_list",
-            "description": "List bots in the current or specified project.",
+            "description": "List bots in the current, specified project (id or name), or across all projects ('all'/'*').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -329,6 +332,15 @@ pub fn tool_definitions() -> Value {
                     "findings": { "type": "string" }
                 },
                 "required": ["task_id", "approved", "findings"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "project_list",
+            "description": "List all Swarmoo projects (id, name, primary_repo_path, safety_mode) for cross-project discovery and aggregation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }
         }
@@ -478,6 +490,7 @@ fn parse_collab_op(tool: &str, args: Value) -> Result<CollabOp, String> {
             let a: BbGetArgs = parse_args(args)?;
             Ok(CollabOp::BbGet {
                 namespace: a.namespace,
+                project_id: a.project_id,
                 key: a.key,
             })
         }
@@ -506,6 +519,7 @@ fn parse_collab_op(tool: &str, args: Value) -> Result<CollabOp, String> {
                 scope: a.scope,
                 target_bot_id: a.target_bot_id,
                 project_id: a.project_id,
+                sender_id: a.sender_id,
                 category: a.category,
                 payload_json: a.payload_json,
                 pow_evidence_json: a.pow_evidence_json,
@@ -620,6 +634,10 @@ fn parse_collab_op(tool: &str, args: Value) -> Result<CollabOp, String> {
                 findings: a.findings,
             })
         }
+        "project_list" => {
+            let _: EmptyArgs = parse_args(args)?;
+            Ok(CollabOp::ProjectList)
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -656,8 +674,13 @@ fn rpc_error(id: Value, code: i32, message: String) -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BbGetArgs {
-    namespace: String,
+    namespace: Option<String>,
+    project_id: Option<String>,
     key: String,
 }
 
@@ -686,6 +709,7 @@ struct InboxSendArgs {
     scope: InboxScope,
     target_bot_id: Option<String>,
     project_id: Option<String>,
+    sender_id: Option<String>,
     category: InboxCategory,
     payload_json: String,
     pow_evidence_json: Option<String>,

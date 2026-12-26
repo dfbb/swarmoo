@@ -54,6 +54,11 @@ enum Commands {
         #[command(subcommand)]
         action: BotAction,
     },
+    /// List Swarmoo projects for cross-project discovery
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
     /// Create, list, submit Proof-of-Work, or review Kanban tasks
     Task {
         #[command(subcommand)]
@@ -92,6 +97,11 @@ enum DaemonAction {
 }
 
 #[derive(Subcommand)]
+enum ProjectAction {
+    List,
+}
+
+#[derive(Subcommand)]
 enum InboxAction {
     Send {
         #[arg(long, default_value = "user")]
@@ -104,6 +114,8 @@ enum InboxAction {
         target_bot: Option<String>,
         #[arg(long)]
         project: Option<String>,
+        #[arg(long)]
+        sender: Option<String>,
         #[arg(long)]
         pow: Option<String>,
         #[arg(long)]
@@ -148,7 +160,9 @@ enum InboxAction {
 enum BbAction {
     Get {
         #[arg(long)]
-        namespace: String,
+        namespace: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long)]
         key: String,
     },
@@ -403,6 +417,9 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
             swarmoo_mcp::run_stdio_mcp(paths).await?;
             Ok(0)
         }
+        Commands::Project { action } => match action {
+            ProjectAction::List => run_collab_op(&paths, CollabOp::ProjectList, true).await,
+        },
         Commands::Inbox { action } => match action {
             InboxAction::Send {
                 scope,
@@ -410,6 +427,7 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 payload,
                 target_bot,
                 project,
+                sender,
                 pow,
                 priority,
             } => {
@@ -417,6 +435,7 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                     scope: parse_enum::<InboxScope>(&scope, "scope")?,
                     target_bot_id: target_bot,
                     project_id: project,
+                    sender_id: sender,
                     category: parse_enum::<InboxCategory>(&category, "category")?,
                     payload_json: payload,
                     pow_evidence_json: pow,
@@ -490,8 +509,21 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
             }
         },
         Commands::Bb { action } => match action {
-            BbAction::Get { namespace, key } => {
-                run_collab_op(&paths, CollabOp::BbGet { namespace, key }, true).await
+            BbAction::Get {
+                namespace,
+                project,
+                key,
+            } => {
+                run_collab_op(
+                    &paths,
+                    CollabOp::BbGet {
+                        namespace,
+                        project_id: project,
+                        key,
+                    },
+                    true,
+                )
+                .await
             }
             BbAction::Set {
                 namespace,

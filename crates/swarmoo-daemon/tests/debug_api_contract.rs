@@ -2314,6 +2314,7 @@ async fn bot_inbox_requires_valid_target_supports_project_wide_listing_and_gates
             scope: swarmoo_core::InboxScope::Bot,
             target_bot_id: Some(b_to.clone()),
             project_id: Some("p-to".into()),
+            sender_bot_id: None,
             category: swarmoo_core::InboxCategory::Request,
             payload_json: "{\"msg\":\"after-timeout\"}".into(),
             pow_evidence_json: None,
@@ -2830,6 +2831,196 @@ async fn cjk_mentions_wake_exact_targets_and_done_task_review_is_idempotent() {
     )
     .await;
     assert_eq!(reject_done.status, StatusCode::CONFLICT, "{}", reject_done.text());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_project_inbox_and_chat_mentions_route_and_normalize_canonically() {
+    let dir = TempDir::new().unwrap();
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-a", "Alpha", &repo_a).await;
+    create_project(addr, "proj-b", "Beta", &repo_b).await;
+
+    let admin_a = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-a", None, None)
+        .await
+        .json()
+        .as_array()
+        .unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let admin_b = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-b", None, None)
+        .await
+        .json()
+        .as_array()
+        .unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for id in [&admin_a, &admin_b] {
+        harness
+            .pty()
+            .emit_output(id, PtyOutputMsg::Data(b"? for shortcuts\r\n".to_vec()));
+    }
+    harness.tick().await;
+
+    // 1. Cross-project Inbox from proj-b's Admin to "proj-a:Admin" (while passing sender's project_id="proj-b")
+    //    must normalize project_id to "proj-a" and wake admin_a with "proj-b:Admin" reply instructions.
+    let send = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "target_bot_id": "proj-a:Admin",
+            "project_id": "proj-b",
+            "sender_bot_id": admin_b,
+            "category": "request",
+            "payload_json": "{\"ask\":\"status\"}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(send.status, StatusCode::OK, "{}", send.text());
+    let created = send.json();
+    assert_eq!(created["project_id"], "proj-a", "must file under target project proj-a");
+    assert_eq!(created["target_bot_id"], admin_a);
+    harness.tick().await;
+    let wake_a = String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_a)).to_string();
+    assert!(
+        wake_a.contains("Cross-Project Inbox") && wake_a.contains("proj-b:Admin"),
+        "expected cross-project inbox wake with reply hint: {wake_a}"
+    );
+
+    // 2. Cross-project chat mention `@proj-a:Admin` in proj-b wakes admin_a (not admin_b) with origin context.
+    let a_before = harness.pty().sent_bytes(&admin_a).len();
+    let b_before = harness.pty().sent_bytes(&admin_b).len();
+    let chat = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-b",
+            "sender_id": "human",
+            "content": "@proj-a:Admin please aggregate"
+        })),
+    )
+    .await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.text());
+    harness.tick().await;
+    let chat_wake_a = String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_a)[a_before..]).to_string();
+    assert!(
+        chat_wake_a.contains("Cross-Project Chat from proj-b") && chat_wake_a.contains("proj-b"),
+        "expected cross-project chat wake: {chat_wake_a}"
+    );
+    assert_eq!(
+        harness.pty().sent_bytes(&admin_b).len(),
+        b_before,
+        "local proj-b Admin must not wake when only @proj-a:Admin was mentioned"
+    );
+
+    // 3. Direct cross-project reply from admin_a into proj-b labels sender as "proj-a:Admin".
+    let b_before_reply = harness.pty().sent_bytes(&admin_b).len();
+    let reply = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-b",
+            "sender_id": admin_a,
+            "content": "@Admin all 9 suites green"
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    harness.tick().await;
+    let reply_wake_b =
+        String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_b)[b_before_reply..]).to_string();
+    assert!(
+        reply_wake_b.contains("from proj-a:Admin"),
+        "cross-project sender must be labeled proj-a:Admin to prevent collision: {reply_wake_b}"
+    );
+
+    // 4. Qualified `@proj-a:Admin` posted directly into proj-a's #main wakes admin_a,
+    //    and combining with `@Admin` wakes admin_a exactly once (no duplicate).
+    let a_before_qual = harness.pty().sent_bytes(&admin_a).len();
+    let qual_only = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-a",
+            "sender_id": admin_b,
+            "content": "@proj-a:Admin status check"
+        })),
+    )
+    .await;
+    assert_eq!(qual_only.status, StatusCode::OK, "{}", qual_only.text());
+    harness.tick().await;
+    let qual_only_wake =
+        String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_a)[a_before_qual..]).to_string();
+    assert!(
+        qual_only_wake.contains("status check"),
+        "qualified @proj-a:Admin posted directly into proj-a must wake admin_a: {qual_only_wake}"
+    );
+    let a_before_dup = harness.pty().sent_bytes(&admin_a).len();
+    let qual = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-a",
+            "sender_id": admin_b,
+            "content": "@proj-a:Admin @Admin please confirm"
+        })),
+    )
+    .await;
+    assert_eq!(qual.status, StatusCode::OK, "{}", qual.text());
+    harness.tick().await;
+    harness.tick().await;
+    let qual_wake_a =
+        String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_a)[a_before_dup..]).to_string();
+    assert_eq!(
+        qual_wake_a.matches("please confirm").count(),
+        1,
+        "qualified @proj-a:Admin + @Admin must wake admin_a exactly once: {qual_wake_a}"
+    );
+
+    // 5. Unmentioned cross-project reply posted into proj-b's #main default-wakes proj-b's Admin.
+    let b_before_unm = harness.pty().sent_bytes(&admin_b).len();
+    let unmentioned = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-b",
+            "sender_id": admin_a,
+            "content": "summary without mention"
+        })),
+    )
+    .await;
+    assert_eq!(unmentioned.status, StatusCode::OK, "{}", unmentioned.text());
+    harness.tick().await;
+    let unm_wake_b =
+        String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_b)[b_before_unm..]).to_string();
+    assert!(
+        unm_wake_b.contains("from proj-a:Admin") && unm_wake_b.contains("summary without mention"),
+        "unmentioned cross-project post must default-wake destination Admin: {unm_wake_b}"
+    );
 
     harness.shutdown().await;
 }

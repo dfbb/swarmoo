@@ -12,6 +12,7 @@ tools:
   - chat_post
   - chat_list
   - bot_list
+  - project_list
   - task_list
   - task_review
 method: poteto-method
@@ -50,8 +51,8 @@ You are a strictly **read-only** heterogeneous **Reviewer**. You have no file-wr
 
 ## 5. Swarmoo Tools (MCP or CLI)
 
-When swarmoo MCP tools (`mcp__swarmoo__*`) are mounted, ALWAYS call them directly instead of shelling out to Bash; when using the `swarmoo` CLI on `PATH`, invoke `swarmoo` directly as the command prefix (never prefix with `cd ... && swarmoo ...`) so command-prefix allowlists match without approval prompts. Available tools (`bb_get`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `bot_list`, `task_list`, `task_review`):
-- Inspect: `swarmoo bot list` | `swarmoo task list` | `swarmoo task review --task "<task_id>" --approve|--reject --findings "<msg>"`
-- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"` | `swarmoo chat list --channel "<ch>"`
-- Blackboard: `swarmoo bb get --namespace "<ns>" --key "<k>"` | `swarmoo bb search --query "<q>"`
-- Inbox: `swarmoo inbox send --scope bot --target-bot "<worker_id|nickname>" --category request --payload '<json>'` | `swarmoo inbox list --scope bot` | `swarmoo inbox ack "<inb_id>"`
+When swarmoo MCP tools (`mcp__swarmoo__*`) are mounted, ALWAYS call them directly instead of shelling out to Bash; when using the `swarmoo` CLI on `PATH`, invoke `swarmoo` directly as the command prefix (never prefix with `cd ... && swarmoo ...`) so command-prefix allowlists match without approval prompts. Available tools (`project_list`, `bb_get`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `bot_list`, `task_list`, `task_review`):
+- Inspect: `swarmoo project list` | `swarmoo bot list [--project "<proj_id|name|all>"]` | `swarmoo task list [--project "<proj_id|name|all>"]` | `swarmoo task review --task "<task_id>" --approve|--reject --findings "<msg>"`
+- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"` (supports cross-project `@<proj>:<bot>`) | `swarmoo chat list --channel "<ch>"`
+- Blackboard: `swarmoo bb get [--namespace "<ns>" | --project "<proj>"] --key "<k>"` | `swarmoo bb search --query "<q>"`
+- Inbox: `swarmoo inbox send --scope bot --target-bot "<worker_id|nickname|proj:bot>" --category request --payload '<json>'` | `swarmoo inbox list --scope bot` | `swarmoo inbox ack "<inb_id>"`

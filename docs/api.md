@@ -211,7 +211,7 @@ Returns:
 Lists the most recent `limit` chat messages in chronological order for `#main` or a task swarm channel (`swarm:<task_id>`).
 
 ### `POST /api/v1/chat`
-Posts a chat message (supports `@all`, `@BotNickname`, `@claude`, `@codex`, `@agy` automatic event routing & wakeups).
+Posts a chat message (supports local `@all`, `@everyone`, `@所有人`, `@BotNickname`, `@claude`, `@codex`, `@agy` and project-qualified `@<project_id_or_name>:<bot_id_or_nickname>` or `/` event routing & wakeups, both cross-project and when posting directly into that project, including CJK punctuation boundaries). When `sender_id` resolves to a bot from a different project, the wake label is prefixed with `<src_project_id>:<nickname>`, reply hints include `@<nickname>`, and posts with zero explicit mentions default-wake the destination project's `Admin`.
 
 Body:
 ```json
@@ -232,7 +232,7 @@ Body:
 Lists Inbox items (`scope` defaults to `"user"`; invalid `scope` returns `400 invalid_input`). When `scope="bot"`, omitting `bot_id` returns all bot inbox items for `project_id` (or all projects if omitted), and `bot_id` accepts either an exact bot ID or a project-local nickname.
 
 ### `POST /api/v1/inbox`
-Creates a new Inbox item (`InboxNew` JSON). For `scope: "bot"`, `target_bot_id` is required (`400 invalid_input` when missing/blank; `404 not_found` when unresolvable) and accepts either an exact bot ID or a case-insensitive project-local nickname (normalized to the canonical bot ID before storage); stopped/`done`/`error` target bots are woken automatically (including internal `task pow` / `task review` wakeups).
+Creates a new Inbox item (`InboxNew` JSON, with optional `sender_bot_id` for peer/cross-project reply attribution). For `scope: "bot"`, `target_bot_id` is required (`400 invalid_input` when missing/blank; `404 not_found` when unresolvable) and accepts an exact bot ID, a case-insensitive project-local nickname, or cross-project `<project_id_or_name>:<bot_id_or_nickname>` (also `/`); `target_bot_id` is normalized to the canonical bot ID and `project_id` is always normalized to the target bot's project before storage. Stopped/`done`/`error` target bots are woken automatically (including cross-project reply instructions when sender and target belong to different projects, plus internal `task pow` / `task review` wakeups).
 
 ### `POST /api/v1/inbox/:item_id/resolve`
 Approves, rejects, or resolves an Inbox item (also unblocks any waiting PATH/git shim gate or forwards confirmation/cancel keys to a waiting `cli_prompt` PTY prompt).

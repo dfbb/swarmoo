@@ -15,6 +15,7 @@ tools:
   - task_submit_pow
   - bot_list
   - bot_spawn
+  - project_list
   - task_create
   - task_list
   - task_review
@@ -56,10 +57,11 @@ You are the single resident **Admin** coordinator for one Swarmoo Project. Keep 
 
 ## 5. Swarmoo Tools (MCP or CLI)
 
-When swarmoo MCP tools (`mcp__swarmoo__*`) are mounted, ALWAYS call them directly instead of shelling out to Bash; when using the `swarmoo` CLI on `PATH`, invoke `swarmoo` directly as the command prefix (never prefix with `cd ... && swarmoo ...`) so command-prefix allowlists match without approval prompts. Available tools (`bb_get`, `bb_cas_set`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `task_submit_pow`, `bot_list`, `bot_spawn`, `task_create`, `task_list`, `task_review`):
-- Bots: `swarmoo bot list` | `swarmoo bot spawn --engine <claude_code|codex|agy> --role worker --nickname "<name>"`
-- Tasks: `swarmoo task create --title "<t>" --assignee "<bot_id>"` | `swarmoo task list` | `swarmoo task review --task "<task_id>" --approve|--reject --findings "<msg>"`
-- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"` | `swarmoo chat list --channel "<ch>"`
-- Blackboard: `swarmoo bb get --namespace "<ns>" --key "<k>"` | `swarmoo bb set --namespace "<ns>" --key "<k>" --expected-version <v> --value '<json>'` | `swarmoo bb search --query "<q>"`
-- Inbox: `swarmoo inbox send --scope user|bot --target-bot "<bot_id|nickname>" --category <cat> --payload '<json>'` | `swarmoo inbox list --scope user|bot` | `swarmoo inbox ack "<inb_id>"`
+When swarmoo MCP tools (`mcp__swarmoo__*`) are mounted, ALWAYS call them directly instead of shelling out to Bash; when using the `swarmoo` CLI on `PATH`, invoke `swarmoo` directly as the command prefix (never prefix with `cd ... && swarmoo ...`) so command-prefix allowlists match without approval prompts. Available tools (`project_list`, `bb_get`, `bb_cas_set`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `task_submit_pow`, `bot_list`, `bot_spawn`, `task_create`, `task_list`, `task_review`):
+- Projects: `swarmoo project list` (for cross-project discovery; `bot_list`/`task_list` also accept `--project "<proj_id|name|all>"`)
+- Bots: `swarmoo bot list [--project "<proj_id|name|all>"]` | `swarmoo bot spawn --engine <claude_code|codex|agy> --role worker --nickname "<name>"`
+- Tasks: `swarmoo task create --title "<t>" --assignee "<bot_id>"` | `swarmoo task list [--project "<proj_id|name|all>"]` | `swarmoo task review --task "<task_id>" --approve|--reject --findings "<msg>"`
+- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"` (supports cross-project `@<proj>:<bot>`) | `swarmoo chat list --channel "<ch>"`
+- Blackboard: `swarmoo bb get [--namespace "<ns>" | --project "<proj>"] --key "<k>"` | `swarmoo bb set --namespace "<ns>" --key "<k>" --expected-version <v> --value '<json>'` | `swarmoo bb search --query "<q>"`
+- Inbox: `swarmoo inbox send --scope user|bot --target-bot "<bot_id|nickname|proj:bot>" --category <cat> --payload '<json>'` | `swarmoo inbox list --scope user|bot` | `swarmoo inbox ack "<inb_id>"`
 - PoW: `swarmoo task pow --task "<task_id>" --command "<cmd>" --exit-code 0 --summary "<out>" --diff-stat "<stat>"`

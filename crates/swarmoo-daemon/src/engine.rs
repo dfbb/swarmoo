@@ -1673,13 +1673,27 @@ impl DaemonCore {
         sender_id: &str,
         content: &str,
     ) -> Result<ChatMessage, (String, String)> {
+        let sender_bot = if sender_id == "human" || sender_id == "daemon" {
+            None
+        } else {
+            self.store.get_bot(sender_id).ok().flatten()
+        };
         let (priority, sender_label) = if sender_id == "human" {
             (PRIORITY_HUMAN, "Human".to_string())
-        } else if let Ok(Some(bot)) = self.store.get_bot(sender_id) {
-            (bot.role.priority(), bot.nickname)
+        } else if let Some(ref bot) = sender_bot {
+            let label = if bot.project_id != project_id {
+                format!("{}:{}", bot.project_id, bot.nickname)
+            } else {
+                bot.nickname.clone()
+            };
+            (bot.role.priority(), label)
         } else {
             (PRIORITY_WORKER, sender_id.to_string())
         };
+        let cross_sender_proj = sender_bot
+            .as_ref()
+            .filter(|b| b.project_id != project_id)
+            .map(|b| b.project_id.clone());
 
         let msg = ChatMessage {
             id: format!("msg-{}", Uuid::new_v4().simple()),
@@ -1700,46 +1714,155 @@ impl DaemonCore {
             .store
             .list_bots(Some(project_id))
             .map_err(err_store)?;
+        let all_projects = self.store.list_projects().unwrap_or_default();
+        let all_bots = self.store.list_bots(None).unwrap_or_default();
 
         if sender_id == "human" {
-            let mut targets = parse_mentions(content, &bots);
-            if targets.is_empty()
+            let mut local_targets = parse_mentions(content, &bots);
+            let mut remote_targets = Vec::new();
+            for bot in parse_qualified_mentions(content, &all_projects, &all_bots) {
+                if bot.project_id == project_id {
+                    if !local_targets.contains(&bot.id) {
+                        local_targets.push(bot.id);
+                    }
+                } else {
+                    remote_targets.push(bot);
+                }
+            }
+            if local_targets.is_empty()
+                && remote_targets.is_empty()
                 && let Some(admin) = bots.iter().find(|b| b.role == BotRole::Admin)
             {
-                targets.push(admin.id.clone());
+                local_targets.push(admin.id.clone());
             }
-            for target_id in targets {
-                self.ensure_bot_awake(&target_id).await;
-                let reply_hint = format_reply_hint(channel_id, self.bot_effective_mcp(&target_id));
-                let formatted = format!("[Swarmoo Chat #{channel_id} from {sender_label}]: {content}\n{reply_hint}");
+            for target_id in &local_targets {
+                self.ensure_bot_awake(target_id).await;
+                let reply_hint = format_reply_hint(channel_id, self.bot_effective_mcp(target_id));
+                let formatted = format!(
+                    "[Swarmoo Chat #{channel_id} from {sender_label}]: {content}\n{reply_hint}"
+                );
                 self.preempted_bots.lock().insert(target_id.clone());
                 self.store
                     .enqueue_event(EventNew {
                         dedup_key: format!("chat:{}:{}", msg.id, target_id),
                         kind: "prompt".into(),
-                        target_bot_id: Some(target_id),
+                        target_bot_id: Some(target_id.clone()),
                         priority: PRIORITY_HUMAN,
-                        payload_json: json!({ "text": formatted, "channel_id": channel_id }).to_string(),
+                        payload_json: json!({ "text": formatted, "channel_id": channel_id })
+                            .to_string(),
+                        created_at: msg.created_at,
+                    })
+                    .await
+                    .map_err(err_store)?;
+            }
+            for remote_bot in remote_targets {
+                if local_targets.contains(&remote_bot.id) {
+                    continue;
+                }
+                self.ensure_bot_awake(&remote_bot.id).await;
+                let reply_hint = format_cross_project_chat_reply_hint(
+                    project_id,
+                    channel_id,
+                    None,
+                    self.bot_effective_mcp(&remote_bot.id),
+                );
+                let formatted = format!(
+                    "[Cross-Project Chat from {project_id} #{channel_id} by {sender_label}]: {content}\n{reply_hint}"
+                );
+                self.preempted_bots.lock().insert(remote_bot.id.clone());
+                self.store
+                    .enqueue_event(EventNew {
+                        dedup_key: format!("chat:{}:{}", msg.id, remote_bot.id),
+                        kind: "prompt".into(),
+                        target_bot_id: Some(remote_bot.id),
+                        priority: PRIORITY_HUMAN,
+                        payload_json: json!({ "text": formatted, "channel_id": channel_id })
+                            .to_string(),
                         created_at: msg.created_at,
                     })
                     .await
                     .map_err(err_store)?;
             }
         } else if sender_id != "daemon" {
-            for target_id in parse_mentions(content, &bots) {
-                if target_id == sender_id {
+            let mut local_targets = parse_mentions(content, &bots);
+            let mut remote_targets = Vec::new();
+            for bot in parse_qualified_mentions(content, &all_projects, &all_bots) {
+                if bot.id == sender_id {
                     continue;
                 }
-                self.ensure_bot_awake(&target_id).await;
-                let reply_hint = format_reply_hint(channel_id, self.bot_effective_mcp(&target_id));
-                let formatted = format!("[Swarmoo Chat #{channel_id} from {sender_label}]: {content}\n{reply_hint}");
+                if bot.project_id == project_id {
+                    if !local_targets.contains(&bot.id) {
+                        local_targets.push(bot.id);
+                    }
+                } else {
+                    remote_targets.push(bot);
+                }
+            }
+            local_targets.retain(|id| id != sender_id);
+            if cross_sender_proj.is_some()
+                && local_targets.is_empty()
+                && remote_targets.is_empty()
+                && let Some(admin) = bots
+                    .iter()
+                    .find(|b| b.role == BotRole::Admin && b.id != sender_id)
+            {
+                local_targets.push(admin.id.clone());
+            }
+            for target_id in &local_targets {
+                self.ensure_bot_awake(target_id).await;
+                let reply_hint = if let Some(ref src_proj) = cross_sender_proj {
+                    format_cross_project_chat_reply_hint(
+                        src_proj,
+                        channel_id,
+                        Some(sender_label.as_str()),
+                        self.bot_effective_mcp(target_id),
+                    )
+                } else {
+                    format_reply_hint(channel_id, self.bot_effective_mcp(target_id))
+                };
+                let formatted = format!(
+                    "[Swarmoo Chat #{channel_id} from {sender_label}]: {content}\n{reply_hint}"
+                );
                 self.store
                     .enqueue_event(EventNew {
                         dedup_key: format!("chat:{}:{}", msg.id, target_id),
                         kind: "prompt".into(),
-                        target_bot_id: Some(target_id),
+                        target_bot_id: Some(target_id.clone()),
                         priority,
-                        payload_json: json!({ "text": formatted, "channel_id": channel_id }).to_string(),
+                        payload_json: json!({ "text": formatted, "channel_id": channel_id })
+                            .to_string(),
+                        created_at: msg.created_at,
+                    })
+                    .await
+                    .map_err(err_store)?;
+            }
+            for remote_bot in remote_targets {
+                if local_targets.contains(&remote_bot.id) {
+                    continue;
+                }
+                self.ensure_bot_awake(&remote_bot.id).await;
+                let reply_target = if sender_label.contains(':') {
+                    sender_label.clone()
+                } else {
+                    format!("{project_id}:{sender_label}")
+                };
+                let reply_hint = format_cross_project_chat_reply_hint(
+                    project_id,
+                    channel_id,
+                    Some(reply_target.as_str()),
+                    self.bot_effective_mcp(&remote_bot.id),
+                );
+                let formatted = format!(
+                    "[Cross-Project Chat from {project_id} #{channel_id} by {sender_label}]: {content}\n{reply_hint}"
+                );
+                self.store
+                    .enqueue_event(EventNew {
+                        dedup_key: format!("chat:{}:{}", msg.id, remote_bot.id),
+                        kind: "prompt".into(),
+                        target_bot_id: Some(remote_bot.id),
+                        priority,
+                        payload_json: json!({ "text": formatted, "channel_id": channel_id })
+                            .to_string(),
                         created_at: msg.created_at,
                     })
                     .await
@@ -1756,16 +1879,46 @@ impl DaemonCore {
             .is_some_and(|rt| rt.capabilities.effective_mcp)
     }
 
+    fn resolve_project_id(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(Some(proj)) = self.store.get_project(trimmed) {
+            return Some(proj.id);
+        }
+        self.store
+            .list_projects()
+            .ok()?
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+            .map(|p| p.id)
+    }
+
     fn resolve_bot_target(&self, default_project_id: &str, raw_target: &str) -> Option<Bot> {
-        let target = raw_target.trim();
+        let trimmed = raw_target.trim();
+        let target = trimmed.strip_prefix('@').unwrap_or(trimmed);
         if target.is_empty() {
             return None;
         }
         if let Ok(Some(bot)) = self.store.get_bot(target) {
             return Some(bot);
         }
-        if !default_project_id.is_empty()
-            && let Ok(bots) = self.store.list_bots(Some(default_project_id))
+        if let Some((proj_ref, bot_ref)) = target.split_once(':').or_else(|| target.split_once('/'))
+        {
+            let bot_ref = bot_ref.trim();
+            if !bot_ref.is_empty()
+                && let Some(pid) = self.resolve_project_id(proj_ref)
+                && let Ok(bots) = self.store.list_bots(Some(&pid))
+            {
+                return bots
+                    .into_iter()
+                    .find(|b| b.id == bot_ref || b.nickname.eq_ignore_ascii_case(bot_ref));
+            }
+            return None;
+        }
+        if let Some(pid) = self.resolve_project_id(default_project_id)
+            && let Ok(bots) = self.store.list_bots(Some(&pid))
         {
             return bots
                 .into_iter()
@@ -1791,7 +1944,8 @@ impl DaemonCore {
         self: &Arc<Self>,
         mut new_item: InboxNew,
     ) -> Result<InboxItem, (String, String)> {
-        let mut target_role = None;
+        let sender_bot_id = new_item.sender_bot_id.clone();
+        let mut target_bot_info: Option<Bot> = None;
         if new_item.scope == InboxScope::Bot {
             let raw_target = new_item
                 .target_bot_id
@@ -1812,12 +1966,12 @@ impl DaemonCore {
                         format!("target bot not found: {raw_target}"),
                     )
                 })?;
-            target_role = Some(bot.role);
-            new_item.target_bot_id = Some(bot.id);
-            if new_item.project_id.is_none() {
-                new_item.project_id = Some(bot.project_id);
-            }
+            new_item.target_bot_id = Some(bot.id.clone());
+            // Always file Bot Inbox items under the target Bot's canonical project.
+            new_item.project_id = Some(bot.project_id.clone());
+            target_bot_info = Some(bot);
         }
+        let target_role = target_bot_info.as_ref().map(|b| b.role);
         let item = InboxItem {
             id: format!("inb-{}", Uuid::new_v4().simple()),
             scope: new_item.scope,
@@ -1838,16 +1992,45 @@ impl DaemonCore {
             && let Some(target_id) = item.target_bot_id.clone()
         {
             self.ensure_bot_awake(&target_id).await;
-            let mut wake_text = match item.pow_evidence_json.as_deref() {
-                Some(pow) if !pow.trim().is_empty() => format!(
-                    "[Inbox {:?} id={}] {} | PoW: {}",
-                    item.category, item.id, item.payload_json, pow
-                ),
-                _ => format!(
-                    "[Inbox {:?} id={}] {}",
-                    item.category, item.id, item.payload_json
-                ),
+            let sender_bot = sender_bot_id
+                .as_deref()
+                .and_then(|s| self.store.get_bot(s).ok().flatten());
+            let cross_sender = sender_bot
+                .as_ref()
+                .zip(target_bot_info.as_ref())
+                .filter(|(sb, tb)| sb.project_id != tb.project_id)
+                .map(|(sb, _)| sb);
+            let header = if let Some(sb) = cross_sender {
+                format!(
+                    "[Cross-Project Inbox {:?} id={} from {}:{} ({})]",
+                    item.category, item.id, sb.project_id, sb.nickname, sb.id
+                )
+            } else if let Some(sb) = sender_bot.as_ref() {
+                format!("[Inbox {:?} id={} from {}]", item.category, item.id, sb.nickname)
+            } else {
+                format!("[Inbox {:?} id={}]", item.category, item.id)
             };
+            let mut wake_text = match item.pow_evidence_json.as_deref() {
+                Some(pow) if !pow.trim().is_empty() => {
+                    format!("{header} {} | PoW: {}", item.payload_json, pow)
+                }
+                _ => format!("{header} {}", item.payload_json),
+            };
+            if let Some(sb) = cross_sender {
+                let reply_addr = format!("{}:{}", sb.project_id, sb.nickname);
+                let reply_hint = if self.bot_effective_mcp(&target_id) {
+                    format!(
+                        "\n(To reply cross-project: call MCP inbox_send with scope=\"bot\", target_bot_id=\"{reply_addr}\", or MCP chat_post with project_id=\"{}\".)",
+                        sb.project_id
+                    )
+                } else {
+                    format!(
+                        "\n(To reply cross-project: run `swarmoo inbox send --scope bot --target-bot \"{reply_addr}\" --category request --payload '<json>'` or `swarmoo chat post --project \"{}\" --content \"<reply>\"`.)",
+                        sb.project_id
+                    )
+                };
+                wake_text.push_str(&reply_hint);
+            }
             if item.category == InboxCategory::Deliverable {
                 let already_approved = item.payload_json.contains("\"status\":\"approved\"");
                 let mcp = self.bot_effective_mcp(&target_id);
@@ -2363,6 +2546,7 @@ impl DaemonCore {
                 scope: InboxScope::Bot,
                 target_bot_id: Some(reviewer_id),
                 project_id: Some(task.project_id.clone()),
+                sender_bot_id: None,
                 category: InboxCategory::Request,
                 payload_json: json!({
                     "task_id": task.id,
@@ -2449,6 +2633,7 @@ impl DaemonCore {
                     scope: InboxScope::User,
                     target_bot_id: None,
                     project_id: Some(task.project_id.clone()),
+                    sender_bot_id: None,
                     category: InboxCategory::Deliverable,
                     payload_json: json!({ "task_id": task.id, "title": task.title }).to_string(),
                     pow_evidence_json: task.pow_evidence_json.clone(),
@@ -2466,6 +2651,7 @@ impl DaemonCore {
                         scope: InboxScope::Bot,
                         target_bot_id: Some(admin.id),
                         project_id: Some(task.project_id.clone()),
+                        sender_bot_id: None,
                         category: InboxCategory::Deliverable,
                         payload_json: json!({
                             "task_id": task.id,
@@ -2508,6 +2694,7 @@ impl DaemonCore {
                     scope: InboxScope::Bot,
                     target_bot_id: task.assignee_bot_id.clone(),
                     project_id: Some(task.project_id.clone()),
+                    sender_bot_id: None,
                     category: InboxCategory::Request,
                     payload_json: json!({ "task_id": task.id, "findings": findings }).to_string(),
                     pow_evidence_json: None,
@@ -2523,6 +2710,7 @@ impl DaemonCore {
                     scope: InboxScope::User,
                     target_bot_id: None,
                     project_id: Some(task.project_id.clone()),
+                    sender_bot_id: None,
                     category: InboxCategory::Blocker,
                     payload_json: json!({
                         "task_id": task.id,
@@ -2597,6 +2785,7 @@ impl DaemonCore {
                 scope: InboxScope::User,
                 target_bot_id: None,
                 project_id: Some(bot.project_id),
+                sender_bot_id: None,
                 category: InboxCategory::Blocker,
                 payload_json: json!({ "bot_id": bot.id, "reason": reason }).to_string(),
                 pow_evidence_json: None,
@@ -2677,6 +2866,7 @@ impl DaemonCore {
                         scope: InboxScope::User,
                         target_bot_id: Some(bot_id.to_string()),
                         project_id: Some(project.id),
+                        sender_bot_id: None,
                         category: InboxCategory::Approval,
                         payload_json: json!({
                             "bot_id": bot_id,
@@ -2918,6 +3108,7 @@ impl DaemonCore {
                 scope: InboxScope::User,
                 target_bot_id: None,
                 project_id: Some(project.id),
+                sender_bot_id: None,
                 category: InboxCategory::Deliverable,
                 payload_json: json!({
                     "bot_id": worker.id,
@@ -3227,6 +3418,103 @@ fn format_reply_hint(channel_id: &str, effective_mcp: bool) -> String {
     }
 }
 
+fn format_cross_project_chat_reply_hint(
+    target_project_id: &str,
+    channel_id: &str,
+    reply_bot_addr: Option<&str>,
+    mcp_enabled: bool,
+) -> String {
+    let mention_prefix = reply_bot_addr
+        .and_then(|addr| addr.split_once(':').map(|(_, nick)| nick).or(Some(addr)))
+        .map(|nick| format!("@{nick} "))
+        .unwrap_or_default();
+    if mcp_enabled {
+        if let Some(addr) = reply_bot_addr {
+            format!(
+                "(To reply cross-project: call MCP chat_post with project_id=\"{target_project_id}\", channel_id=\"{channel_id}\", content=\"{mention_prefix}<reply>\", or MCP inbox_send with scope=\"bot\", target_bot_id=\"{addr}\".)"
+            )
+        } else {
+            format!(
+                "(To reply cross-project: call MCP chat_post with project_id=\"{target_project_id}\", channel_id=\"{channel_id}\".)"
+            )
+        }
+    } else if let Some(addr) = reply_bot_addr {
+        format!(
+            "(To reply cross-project: run `swarmoo chat post --project \"{target_project_id}\" --channel \"{channel_id}\" --content \"{mention_prefix}<reply>\"` or `swarmoo inbox send --scope bot --target-bot \"{addr}\" --category request --payload '<json>'`.)"
+        )
+    } else {
+        format!(
+            "(To reply cross-project: run `swarmoo chat post --project \"{target_project_id}\" --channel \"{channel_id}\" --content \"<reply>\"`.)"
+        )
+    }
+}
+
+fn mention_boundary_allows_prefix(content: &str, at_idx: usize) -> bool {
+    let prev = content[..at_idx].chars().next_back();
+    !prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn mention_matches_at(after_at: &str, pat: &str) -> bool {
+    after_at.is_char_boundary(pat.len())
+        && after_at[..pat.len()].eq_ignore_ascii_case(pat)
+        && after_at[pat.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+}
+
+fn parse_qualified_mentions(
+    content: &str,
+    projects: &[Project],
+    all_bots: &[Bot],
+) -> Vec<Bot> {
+    if projects.is_empty() || all_bots.is_empty() || !content.contains('@') {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(String, &Bot)> = Vec::new();
+    for proj in projects {
+        let mut proj_refs = vec![proj.id.as_str()];
+        if !proj.name.is_empty()
+            && !proj.name.contains(char::is_whitespace)
+            && !proj.name.eq_ignore_ascii_case(&proj.id)
+        {
+            proj_refs.push(proj.name.as_str());
+        }
+        for bot in all_bots.iter().filter(|b| b.project_id == proj.id) {
+            let mut bot_refs = vec![bot.id.as_str()];
+            if !bot.nickname.is_empty() && !bot.nickname.eq_ignore_ascii_case(&bot.id) {
+                bot_refs.push(bot.nickname.as_str());
+            }
+            for pref in &proj_refs {
+                for bref in &bot_refs {
+                    for sep in [':', '/'] {
+                        candidates.push((format!("{pref}{sep}{bref}"), bot));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut out: Vec<Bot> = Vec::new();
+    for (at_idx, _) in content.match_indices('@') {
+        if !mention_boundary_allows_prefix(content, at_idx) {
+            continue;
+        }
+        let after_at = &content[at_idx + 1..];
+        let Some((_, bot)) = candidates
+            .iter()
+            .find(|(pat, _)| mention_matches_at(after_at, pat))
+        else {
+            continue;
+        };
+        if !out.iter().any(|existing| existing.id == bot.id) {
+            out.push((*bot).clone());
+        }
+    }
+    out
+}
+
 fn parse_mentions(content: &str, bots: &[Bot]) -> Vec<String> {
     if bots.is_empty() || !content.contains('@') {
         return Vec::new();
@@ -3264,19 +3552,14 @@ fn parse_mentions(content: &str, bots: &[Bot]) -> Vec<String> {
 
     let mut out = Vec::new();
     for (at_idx, _) in content.match_indices('@') {
-        let prev = content[..at_idx].chars().next_back();
-        if prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        if !mention_boundary_allows_prefix(content, at_idx) {
             continue;
         }
         let after_at = &content[at_idx + 1..];
-        let Some((_, targets, _)) = candidates.iter().find(|(pat, _, _)| {
-            after_at.is_char_boundary(pat.len())
-                && after_at[..pat.len()].eq_ignore_ascii_case(pat)
-                && after_at[pat.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-        }) else {
+        let Some((_, targets, _)) = candidates
+            .iter()
+            .find(|(pat, _, _)| mention_matches_at(after_at, pat))
+        else {
             continue;
         };
         for id in targets {
@@ -3370,5 +3653,55 @@ mod mention_tests {
         assert_eq!(parse_mentions("@Cod", &bots), Vec::<String>::new());
         assert_eq!(parse_mentions("@Cody2", &bots), Vec::<String>::new());
         assert_eq!(parse_mentions("@Cody-2", &bots), vec!["b-cody2"]);
+
+        let projects = vec![
+            Project {
+                id: "proj-a".into(),
+                name: "Alpha".into(),
+                primary_repo_path: "/tmp/a".into(),
+                readonly_repos: vec![],
+                safety_mode: SafetyMode::Tiered,
+                jrpg_theme: swarmoo_core::JrpgTheme::Office,
+                template_source: None,
+                config_json: "{}".into(),
+            },
+            Project {
+                id: "proj-b".into(),
+                name: "tmp-test".into(),
+                primary_repo_path: "/tmp/b".into(),
+                readonly_repos: vec![],
+                safety_mode: SafetyMode::Tiered,
+                jrpg_theme: swarmoo_core::JrpgTheme::Office,
+                template_source: None,
+                config_json: "{}".into(),
+            },
+            Project {
+                id: "proj-c".into(),
+                name: "Gamma".into(),
+                primary_repo_path: "/tmp/c".into(),
+                readonly_repos: vec![],
+                safety_mode: SafetyMode::Tiered,
+                jrpg_theme: swarmoo_core::JrpgTheme::Office,
+                template_source: None,
+                config_json: "{}".into(),
+            },
+        ];
+        let mut all_bots = vec![
+            mk_bot("b-local-admin", "Admin", EngineKind::ClaudeCode),
+            mk_bot("b-remote-cody", "Cody", EngineKind::Codex),
+            mk_bot("b-remote-p3", "p3-worker", EngineKind::Agy),
+        ];
+        all_bots[0].project_id = "proj-c".into();
+        all_bots[1].project_id = "proj-a".into();
+        all_bots[2].project_id = "proj-b".into();
+        let matched: Vec<String> = parse_qualified_mentions(
+            "@proj-c:Admin、@proj-a:Cody、@tmp-test:p3-worker：请汇报 https://x@y:80",
+            &projects,
+            &all_bots,
+        )
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+        assert_eq!(matched, vec!["b-local-admin", "b-remote-cody", "b-remote-p3"]);
     }
 }

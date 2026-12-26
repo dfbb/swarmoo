@@ -181,12 +181,16 @@ fn cwd_root_cli_auto_spawn_bb_cas_chat_inbox_msg_and_status_hook() {
     assert!(!conflict.status.success(), "stale CAS must exit non-zero");
     assert!(String::from_utf8_lossy(&conflict.stdout).contains("CasConflict"));
 
-    let get = swarmoo_cmd(&home, &["bb", "get", "--namespace", "project:p1", "--key", "k1"])
+    let get = swarmoo_cmd(&home, &["bb", "get", "--project", "p1", "--key", "k1"])
         .output()
         .unwrap();
     assert!(get.status.success());
     let get_out = String::from_utf8_lossy(&get.stdout);
     assert!(get_out.contains("step") && get_out.contains('1'), "get={get_out}");
+
+    let plist = swarmoo_cmd(&home, &["project", "list"]).output().unwrap();
+    assert!(plist.status.success(), "project list stderr={}", String::from_utf8_lossy(&plist.stderr));
+    assert_eq!(String::from_utf8_lossy(&plist.stdout).trim(), "[]");
 
     assert!(
         swarmoo_cmd(&home, &["chat", "post", "--project", "p1", "--content", "hello"])
@@ -290,6 +294,7 @@ fn cwd_root_inbox_ack_accepts_positional_and_flag_id_and_approves_pending_item()
                         scope: swarmoo_core::InboxScope::Bot,
                         target_bot_id: Some("admin-p1".into()),
                         project_id: Some("p1".into()),
+                        sender_bot_id: None,
                         category: InboxCategory::Request,
                         payload_json: payload,
                         pow_evidence_json: None,
@@ -323,6 +328,9 @@ fn cwd_root_inbox_ack_accepts_positional_and_flag_id_and_approves_pending_item()
         String::from_utf8_lossy(&ack_flag.stdout),
         String::from_utf8_lossy(&ack_flag.stderr)
     );
+    let plist = swarmoo_cmd(&home, &["project", "list"]).output().unwrap();
+    assert!(plist.status.success(), "project list stderr={}", String::from_utf8_lossy(&plist.stderr));
+    assert!(String::from_utf8_lossy(&plist.stdout).contains("\"id\":\"p1\"") || String::from_utf8_lossy(&plist.stdout).contains("\"id\": \"p1\""), "plist={}", String::from_utf8_lossy(&plist.stdout));
 
     rt.block_on(async {
         let items = match IpcClient::request(
@@ -438,6 +446,7 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
             "task_create",
             "task_list",
             "task_review",
+            "project_list",
         ],
         "got tools: {names:?}"
     );
