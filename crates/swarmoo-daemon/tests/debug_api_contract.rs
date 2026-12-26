@@ -2569,3 +2569,68 @@ async fn busy_turn_defers_delivery_human_overtakes_with_grace_and_worker_events_
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn agy_worker_request_wake_includes_imperative_bootstrap_and_headless_pow_directive() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-agy", "AgyProj", &repo).await;
+
+    let agy_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-agy",
+            "nickname": "AgyWorker",
+            "engine": "agy",
+            "role": "worker"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    harness
+        .pty()
+        .emit_output(&agy_id, PtyOutputMsg::Data(b"? for shortcuts\r\n".to_vec()));
+    harness.tick().await;
+
+    let send = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "target_bot_id": agy_id,
+            "project_id": "proj-agy",
+            "category": "request",
+            "payload_json": "{\"task_id\":\"t-1\",\"brief\":\"build run.sh\"}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(send.status, StatusCode::OK, "{}", send.text());
+    harness.tick().await;
+
+    let delivered = String::from_utf8_lossy(&harness.pty().sent_bytes(&agy_id)).to_string();
+    assert!(
+        delivered.contains("Headless session rule: read Context file first"),
+        "non-native turn-1 bootstrap must be imperative: {delivered}"
+    );
+    assert!(
+        delivered.contains("Headless Worker") && delivered.contains("swarmoo task pow"),
+        "CLI worker Request wake must include Headless Worker + swarmoo task pow directive: {delivered}"
+    );
+
+    harness.shutdown().await;
+}

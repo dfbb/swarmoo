@@ -1,5 +1,9 @@
+use std::time::{Duration, Instant};
+
 use swarmoo_core::BotState;
 use swarmoo_vt::Terminal;
+
+pub const RESOLVE_FLICKER_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptTransition {
@@ -19,6 +23,10 @@ pub enum PromptTracker {
     Resolving {
         anchor: Vec<String>,
     },
+    RecentlyResolved {
+        anchor: Vec<String>,
+        expires_at: Instant,
+    },
 }
 
 impl PromptTracker {
@@ -27,12 +35,35 @@ impl PromptTracker {
     }
 
     pub fn observe(&mut self, state: BotState, term: &Terminal) -> PromptTransition {
+        self.observe_at(state, term, Instant::now())
+    }
+
+    pub fn observe_at(
+        &mut self,
+        state: BotState,
+        term: &Terminal,
+        now: Instant,
+    ) -> PromptTransition {
         if state != BotState::WaitingHuman {
             return match self {
                 Self::Idle => PromptTransition::NoChange,
-                Self::Open { .. } | Self::Resolving { .. } => {
+                Self::Open { .. } => {
                     *self = Self::Idle;
                     PromptTransition::Cleared
+                }
+                Self::Resolving { anchor } => {
+                    let anchor = std::mem::take(anchor);
+                    *self = Self::RecentlyResolved {
+                        anchor,
+                        expires_at: now + RESOLVE_FLICKER_COOLDOWN,
+                    };
+                    PromptTransition::Cleared
+                }
+                Self::RecentlyResolved { expires_at, .. } => {
+                    if now >= *expires_at {
+                        *self = Self::Idle;
+                    }
+                    PromptTransition::NoChange
                 }
             };
         }
@@ -67,6 +98,24 @@ impl PromptTracker {
                     || anchors_overlap(&anchor, resolving_anchor)
                 {
                     // Suppress scrollback shifts, timer ticks, selector flips, and partial teardown frames.
+                    PromptTransition::NoChange
+                } else {
+                    *self = Self::Open {
+                        anchor,
+                        last_tail: tail.clone(),
+                    };
+                    PromptTransition::Opened { screen_tail: tail }
+                }
+            }
+            Self::RecentlyResolved {
+                anchor: prev_anchor,
+                expires_at,
+            } => {
+                if now < *expires_at
+                    && (!has_active_choice_chrome(&tail)
+                        || anchor.is_empty()
+                        || anchors_overlap(&anchor, prev_anchor))
+                {
                     PromptTransition::NoChange
                 } else {
                     *self = Self::Open {

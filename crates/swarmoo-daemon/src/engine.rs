@@ -1791,6 +1791,7 @@ impl DaemonCore {
         self: &Arc<Self>,
         mut new_item: InboxNew,
     ) -> Result<InboxItem, (String, String)> {
+        let mut target_role = None;
         if new_item.scope == InboxScope::Bot {
             let raw_target = new_item
                 .target_bot_id
@@ -1811,6 +1812,7 @@ impl DaemonCore {
                         format!("target bot not found: {raw_target}"),
                     )
                 })?;
+            target_role = Some(bot.role);
             new_item.target_bot_id = Some(bot.id);
             if new_item.project_id.is_none() {
                 new_item.project_id = Some(bot.project_id);
@@ -1871,6 +1873,14 @@ impl DaemonCore {
                     "\n(Headless Reviewer: audit files and PoW now, then MUST call MCP task_review(task_id, approved, findings) before ending your turn — never wait for TTY confirmation.)"
                 } else {
                     "\n(Headless Reviewer: audit files and PoW now, then MUST run `swarmoo task review --task \"<task_id>\" --approve|--reject --findings \"<msg>\"` before ending your turn — never wait for TTY confirmation.)"
+                };
+                wake_text.push_str(hint);
+            } else if item.category == InboxCategory::Request && target_role == Some(BotRole::Worker)
+            {
+                let hint = if self.bot_effective_mcp(&target_id) {
+                    "\n(Headless Worker: terminal stdout is invisible to peers — verify scripts work from any CWD, then if a task_id applies MUST call MCP task_submit_pow (or reply via MCP inbox_send / chat_post) before ending your turn.)"
+                } else {
+                    "\n(Headless Worker: terminal stdout is invisible to peers — verify scripts work from any CWD, then if a task_id applies MUST run `swarmoo task pow --task \"<task_id>\" --command \"<verify_cmd>\" --exit-code 0 --summary \"<out>\" --diff-stat \"<files>\"` (or reply via `swarmoo inbox send` / `swarmoo msg`) before ending your turn.)"
                 };
                 wake_text.push_str(hint);
             }
@@ -2153,7 +2163,7 @@ impl DaemonCore {
                     "swarmoo msg/chat/bb/inbox/task/bot"
                 };
                 format!(
-                    "[Swarmoo {role_label} | Context: {} | Tools: {tools_hint}]\n{raw_text}",
+                    "[Swarmoo {role_label} | Context: {} | Tools: {tools_hint}]\n(Headless session rule: read Context file first for role constraints; terminal stdout is invisible to peers — always report deliverables/PoW/replies via {tools_hint} before ending your turn.)\n{raw_text}",
                     hot_path.display()
                 )
             } else {

@@ -14,7 +14,7 @@ state = "waiting_human"
 priority = 1000
 source = "bottom"
 regex = ['(?i)(trust this folder\?|enter to confirm|enter to select|tab to amend|esc to cancel|\[y/n\]|\(y/n\)|(?:^|\n)\s*[❯>›]\s*(?:yes|no|\d+[.)])\b)']
-not_regex = ['(?i)(esc to interrupt)|(?m)^\s*[✳✢✶✻✽]\s+\S+']
+not_regex = ['(?i)(esc to interrupt|\(\d+s\s*·\s*[↓↑])|(?m)^\s*(?:[✳✢✶✻✽]\s+\S+|·\s+\S+(?:…|\.\.\.))']
 
 [[rules]]
 id = "yn_blocker"
@@ -22,7 +22,7 @@ state = "waiting_human"
 priority = 950
 source = "bottom"
 regex = ['(?i)(\[y/n\]|waiting for permission|allow this connection\?)']
-not_regex = ['(?i)(esc to interrupt)|(?m)^\s*[✳✢✶✻✽]\s+\S+']
+not_regex = ['(?i)(esc to interrupt|\(\d+s\s*·\s*[↓↑])|(?m)^\s*(?:[✳✢✶✻✽]\s+\S+|·\s+\S+(?:…|\.\.\.))']
 
 [[rules]]
 id = "idle_prompt"

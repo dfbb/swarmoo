@@ -477,3 +477,92 @@ fn claude_active_spinner_overrides_lingering_footer_and_anchor_guards_short_subs
         PromptTransition::Opened { screen_tail } if screen_tail.contains("ls -la /etc")
     ));
 }
+
+#[test]
+fn claude_middle_dot_spinner_overrides_lingering_footer_and_resolve_flicker_cooldown_works() {
+    use std::time::{Duration, Instant};
+    use swarmoo_cli_adapter::{PromptTracker, PromptTransition};
+
+    // 1. Claude middle-dot (`· Flowing… (2s · ↓ 311 tokens)`) overrides lingering `tab to amend · esc to cancel`.
+    let claude_det = StateDetector::new(EngineKind::ClaudeCode);
+    let mut dot_spinner = Terminal::new(120, 36, 100);
+    dot_spinner.feed(
+        "\u{00b7} Flowing\u{2026} (2s \u{00b7} \u{2193} 311 tokens)\r\n\
+           Yes\r\n\
+         tab to amend \u{00b7} esc to cancel\r\n"
+            .as_bytes(),
+    );
+    assert_ne!(
+        claude_det.detect_from_terminal(&dot_spinner, &[]),
+        BotState::WaitingHuman
+    );
+    assert_eq!(
+        claude_det.detect_from_terminal(&dot_spinner, &["\u{280b} Flowing".into()]),
+        BotState::Thinking
+    );
+
+    // Active modal containing mid-line `·` in footer still detects WaitingHuman.
+    let mut active_modal = Terminal::new(120, 36, 100);
+    active_modal.feed(
+        "Do you want to proceed?\r\n\
+         \u{276f} No\r\n  Yes\r\n\
+         tab to amend \u{00b7} esc to cancel\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        claude_det.detect_from_terminal(&active_modal, &[]),
+        BotState::WaitingHuman
+    );
+
+    // 2. Deterministic observe_at cooldown suppresses 1-frame Running -> WaitingHuman flicker
+    //    while opening distinct chained modals immediately and repeat modals after cooldown.
+    let t0 = Instant::now();
+    let mut term = Terminal::new(120, 36, 100);
+    term.feed(
+        "Requesting permission for:\r\n  swarmoo task list\r\n\
+         > 1. Yes, run command\r\n  2. No\r\n"
+            .as_bytes(),
+    );
+    let mut pt = PromptTracker::default();
+    assert!(matches!(
+        pt.observe_at(BotState::WaitingHuman, &term, t0),
+        PromptTransition::Opened { .. }
+    ));
+    let _ = pt.begin_resolve(&term, "", true);
+    assert_eq!(
+        pt.observe_at(BotState::Running, &term, t0),
+        PromptTransition::Cleared
+    );
+    // Same resolved modal flickers back within cooldown -> suppressed.
+    assert_eq!(
+        pt.observe_at(BotState::WaitingHuman, &term, t0 + Duration::from_millis(100)),
+        PromptTransition::NoChange
+    );
+    // Genuine distinct chained modal during cooldown -> Opened immediately.
+    let mut modal_b = Terminal::new(120, 36, 100);
+    modal_b.feed(
+        "Allow access to this file?\r\n  /tmp/secret_note.md\r\n\
+         > 1. Yes\r\n  2. No\r\n"
+            .as_bytes(),
+    );
+    assert!(matches!(
+        pt.observe_at(BotState::WaitingHuman, &modal_b, t0 + Duration::from_millis(150)),
+        PromptTransition::Opened { screen_tail } if screen_tail.contains("/tmp/secret_note.md")
+    ));
+
+    // Separate cooldown run: same modal appearing after cooldown (t0 + 3s) -> Opened.
+    let mut pt2 = PromptTracker::default();
+    assert!(matches!(
+        pt2.observe_at(BotState::WaitingHuman, &term, t0),
+        PromptTransition::Opened { .. }
+    ));
+    let _ = pt2.begin_resolve(&term, "", true);
+    assert_eq!(
+        pt2.observe_at(BotState::Running, &term, t0),
+        PromptTransition::Cleared
+    );
+    assert!(matches!(
+        pt2.observe_at(BotState::WaitingHuman, &term, t0 + Duration::from_secs(3)),
+        PromptTransition::Opened { .. }
+    ));
+}

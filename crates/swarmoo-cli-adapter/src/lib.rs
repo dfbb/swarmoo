@@ -14,6 +14,6 @@ pub use profile::{
     is_bare_profile_default,
 };
 pub use prompt::{
-    PromptTracker, PromptTransition, capture_waiting_human_tail, has_active_choice_chrome,
-    has_yn_prompt, modal_anchor, selector_on_no,
+    PromptTracker, PromptTransition, RESOLVE_FLICKER_COOLDOWN, capture_waiting_human_tail,
+    has_active_choice_chrome, has_yn_prompt, modal_anchor, selector_on_no,
 };
