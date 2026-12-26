@@ -19,7 +19,7 @@ fn model_tiering_locks_summarizer_to_cheap_models_unless_explicitly_allowed() {
     validate_tiering(&default_cfg).expect("default tiering must be valid");
 
     let summarizer = resolve_slot(&default_cfg, ModelSlot::AutomationSummarizer).unwrap();
-    assert_eq!(summarizer.model, "cheap-summarizer");
+    assert!(summarizer.model.is_empty());
     assert!(!summarizer.is_flagship);
 
     // Flagship overrides rejected on AutomationSummarizer by default.
@@ -57,11 +57,43 @@ fn model_tiering_locks_summarizer_to_cheap_models_unless_explicitly_allowed() {
     override_cfg.automation_summarizer = SlotModelConfig {
         model: "claude-opus-4-6".into(),
         allow_flagship: true,
+        ..Default::default()
     };
     let merged = merge_project_tiering(&default_cfg, Some(&override_cfg));
     let allowed = resolve_slot(&merged, ModelSlot::AutomationSummarizer).unwrap();
     assert!(allowed.is_flagship);
     assert_eq!(allowed.model, "claude-opus-4-6");
+
+    // Engine-specific models + effort resolve safely per engine within one slot.
+    let mut eng_cfg = default_cfg.clone();
+    eng_cfg.coder = SlotModelConfig {
+        model: String::new(),
+        allow_flagship: true,
+        effort: Some("low".into()),
+        engine_models: [
+            (EngineKind::ClaudeCode, "claude-haiku-4-5".into()),
+            (EngineKind::Codex, "gpt-5-mini".into()),
+            (EngineKind::Agy, "gemini-3.1-flash-lite".into()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let claude = swarmoo_quota::resolve_slot_for_engine(&eng_cfg, ModelSlot::Coder, EngineKind::ClaudeCode).unwrap();
+    assert_eq!(claude.model, "claude-haiku-4-5");
+    assert_eq!(claude.effort.as_deref(), Some("low"));
+    let codex = swarmoo_quota::resolve_slot_for_engine(&eng_cfg, ModelSlot::Coder, EngineKind::Codex).unwrap();
+    assert_eq!(codex.model, "gpt-5-mini");
+    assert_eq!(codex.effort.as_deref(), Some("low"));
+    let agy = swarmoo_quota::resolve_slot_for_engine(&eng_cfg, ModelSlot::Coder, EngineKind::Agy).unwrap();
+    assert_eq!(agy.model, "gemini-3.1-flash-lite");
+    assert_eq!(agy.effort.as_deref(), Some("low"));
+
+    // Unapproved flagship inside engine_models is rejected by validate_tiering.
+    eng_cfg.automation_summarizer.engine_models.insert(EngineKind::ClaudeCode, "claude-opus-4-6".into());
+    assert!(matches!(
+        swarmoo_quota::validate_tiering(&eng_cfg),
+        Err(TieringError::FlagshipDenied { slot: ModelSlot::AutomationSummarizer, .. })
+    ));
 }
 
 #[test]

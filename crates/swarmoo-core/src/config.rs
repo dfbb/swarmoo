@@ -53,6 +53,8 @@ impl Default for Config {
 pub struct SlotModelConfig {
     pub model: String,
     pub allow_flagship: bool,
+    pub effort: Option<String>,
+    pub engine_models: BTreeMap<EngineKind, String>,
 }
 
 impl Default for SlotModelConfig {
@@ -60,6 +62,8 @@ impl Default for SlotModelConfig {
         Self {
             model: "default".into(),
             allow_flagship: false,
+            effort: None,
+            engine_models: BTreeMap::new(),
         }
     }
 }
@@ -77,20 +81,28 @@ impl Default for ModelTieringConfig {
     fn default() -> Self {
         Self {
             planner: SlotModelConfig {
-                model: "default-planner".into(),
+                model: String::new(),
                 allow_flagship: true,
+                effort: None,
+                engine_models: BTreeMap::new(),
             },
             coder: SlotModelConfig {
-                model: "default-coder".into(),
+                model: String::new(),
                 allow_flagship: true,
+                effort: None,
+                engine_models: BTreeMap::new(),
             },
             reviewer: SlotModelConfig {
-                model: "default-reviewer".into(),
+                model: String::new(),
                 allow_flagship: true,
+                effort: None,
+                engine_models: BTreeMap::new(),
             },
             automation_summarizer: SlotModelConfig {
-                model: "cheap-summarizer".into(),
+                model: String::new(),
                 allow_flagship: false,
+                effort: None,
+                engine_models: BTreeMap::new(),
             },
         }
     }
@@ -186,9 +198,29 @@ pub struct ConfigPatch {
 impl Config {
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
         match fs::read_to_string(path) {
-            Ok(raw) => Ok(toml::from_str(&raw)?),
+            Ok(raw) => {
+                let mut cfg: Self = toml::from_str(&raw)?;
+                cfg.normalize_legacy_models();
+                Ok(cfg)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(ConfigError::Io(err)),
+        }
+    }
+
+    fn normalize_legacy_models(&mut self) {
+        for slot in [
+            &mut self.model_tiering.planner,
+            &mut self.model_tiering.coder,
+            &mut self.model_tiering.reviewer,
+            &mut self.model_tiering.automation_summarizer,
+        ] {
+            if matches!(
+                slot.model.trim(),
+                "default-planner" | "default-coder" | "default-reviewer" | "cheap-summarizer"
+            ) {
+                slot.model.clear();
+            }
         }
     }
 

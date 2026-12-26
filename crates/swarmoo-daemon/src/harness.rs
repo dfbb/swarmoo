@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,13 +7,17 @@ use swarmoo_core::{IpcRequest, IpcResponse, SwarmooPaths};
 use swarmoo_quota::{OsProbeEnv, ProbeEnv};
 use swarmoo_tunnel::{DefaultTunnelBackend, TunnelBackend};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
+use crate::debug_api::{DebugApiConfig, bind_debug_api_listener, run_debug_api_server};
 use crate::engine::{DaemonCore, DaemonDeps, DaemonOptions};
 use crate::pty_backend::ScriptedPtyBackend;
 
 pub struct DaemonHarness {
     core: Arc<DaemonCore>,
     pty: ScriptedPtyBackend,
+    shutdown_tx: watch::Sender<bool>,
+    debug_task: Option<JoinHandle<()>>,
 }
 
 impl DaemonHarness {
@@ -43,6 +48,7 @@ impl DaemonHarness {
             DaemonOptions {
                 submit_delay: Duration::ZERO,
                 enable_os_inhibit: false,
+                debug_api: DebugApiConfig::disabled(),
                 ..Default::default()
             },
         )
@@ -66,11 +72,59 @@ impl DaemonHarness {
                 remote_bind_addr: Some("127.0.0.1:0".into()),
                 options,
             },
-            shutdown_tx,
+            shutdown_tx.clone(),
         )
         .await
         .expect("DaemonHarness failed to initialize");
-        Self { core, pty }
+        Self {
+            core,
+            pty,
+            shutdown_tx,
+            debug_task: None,
+        }
+    }
+
+    pub async fn start_with_debug_api(home: PathBuf, config: DebugApiConfig) -> (Self, SocketAddr) {
+        let pty = ScriptedPtyBackend::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (listener, addr) = bind_debug_api_listener(0)
+            .await
+            .expect("failed to bind debug api listener on 127.0.0.1:0");
+        let mut effective_cfg = config;
+        effective_cfg.port = addr.port();
+        let core = DaemonCore::init(
+            SwarmooPaths::from_home(home),
+            DaemonDeps {
+                pty_backend: Arc::new(pty.clone()),
+                probe_env: Arc::new(OsProbeEnv),
+                tunnel_backend: Arc::new(DefaultTunnelBackend),
+                remote_bind_addr: Some("127.0.0.1:0".into()),
+                options: DaemonOptions {
+                    submit_delay: Duration::ZERO,
+                    enable_os_inhibit: false,
+                    debug_api: effective_cfg.clone(),
+                    ..Default::default()
+                },
+            },
+            shutdown_tx.clone(),
+        )
+        .await
+        .expect("DaemonHarness failed to initialize");
+        let debug_task = tokio::spawn(run_debug_api_server(
+            listener,
+            Arc::clone(&core),
+            effective_cfg,
+            shutdown_rx,
+        ));
+        (
+            Self {
+                core,
+                pty,
+                shutdown_tx,
+                debug_task: Some(debug_task),
+            },
+            addr,
+        )
     }
 
     pub async fn tick(&self) {
@@ -99,7 +153,11 @@ impl DaemonHarness {
         })
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.debug_task.take() {
+            let _ = task.await;
+        }
         self.core.shutdown().await;
     }
 }

@@ -106,6 +106,15 @@ impl SwarmooStore {
             .await
     }
 
+    pub async fn delete_project(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| writer::delete_project(tx, &id))
+            .await?;
+        Ok(changed > 0)
+    }
+
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
         let conn = self.reader();
         conn.query_row(
@@ -142,6 +151,15 @@ impl SwarmooStore {
         self.writer
             .write(move |tx| writer::update_bot_state(tx, &bot_id, state))
             .await
+    }
+
+    pub async fn delete_bot(&self, bot_id: &str) -> Result<bool> {
+        let bot_id = bot_id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| writer::delete_bot(tx, &bot_id))
+            .await?;
+        Ok(changed > 0)
     }
 
     pub fn get_bot(&self, id: &str) -> Result<Option<Bot>> {
@@ -198,10 +216,14 @@ impl SwarmooStore {
         let conn = self.reader();
         let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, channel_id, sender_bot_id, priority, content, created_at
-             FROM chat_messages
-             WHERE project_id = ?1 AND channel_id = ?2
-             ORDER BY created_at ASC, id ASC
-             LIMIT ?3",
+             FROM (
+                 SELECT rowid AS rid, id, project_id, channel_id, sender_bot_id, priority, content, created_at
+                 FROM chat_messages
+                 WHERE project_id = ?1 AND channel_id = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?3
+             )
+             ORDER BY created_at ASC, rid ASC",
         )?;
         let rows = stmt.query_map(params![project_id, channel_id, limit as i64], |r| {
             Ok(ChatMessage {
@@ -502,6 +524,29 @@ impl SwarmooStore {
         self.writer
             .write(move |tx| writer::enqueue_event(tx, &event))
             .await
+    }
+
+    pub fn peek_dispatchable_events(&self, now: i64, limit: usize) -> Result<Vec<ScheduledEvent>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, dedup_key, kind, target_bot_id, priority,
+                    payload_json, attempts, next_retry_at, status, created_at
+             FROM event_queue
+             WHERE status = 'pending' AND next_retry_at <= ?1
+             ORDER BY priority DESC, created_at ASC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit as i64], row_to_event)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub async fn claim_event(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| writer::claim_event(tx, &id))
+            .await?;
+        Ok(changed > 0)
     }
 
     pub async fn dequeue_next_event(&self, now: i64) -> Result<Option<ScheduledEvent>> {

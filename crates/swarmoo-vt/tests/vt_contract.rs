@@ -169,3 +169,44 @@ fn client_terminal_rebuilds_cleanly_on_snapshot_and_syncs_key_encoder() {
     );
     assert_eq!(client.encode_paste("abc"), b"\x1b[200~abc\x1b[201~");
 }
+
+#[test]
+fn vertical_shrink_trims_trailing_blank_rows_before_scrolling_top_content() {
+    let mut term = Terminal::new(80, 30, 100);
+    term.feed(b"TOP_BANNER_LINE\r\nSECOND_LINE\r\n> ");
+    term.resize(80, 20);
+    let plain = term.format_plain_active_screen();
+    assert!(
+        plain.contains("TOP_BANNER_LINE"),
+        "shrinking with blank trailing rows must preserve top banner: {plain:?}"
+    );
+    assert_eq!(term.scrollback_len(), 0);
+}
+
+#[test]
+fn committed_scrollback_chars_ignore_spinner_churn_and_count_ansi_scrolled_text_past_cap() {
+    let mut term = Terminal::new(80, 4, 2);
+
+    // 60Hz bottom-row ANSI spinner churn never scrolls off row 0 -> 0 committed chars.
+    for i in 0..200 {
+        let frame = format!("\r\x1b[2K\u{280B} Working ({i}s)");
+        term.feed(frame.as_bytes());
+    }
+    assert_eq!(term.drain_committed_scrollback_chars(), 0);
+
+    // ANSI-styled lines scrolling off row 0 count visible trimmed chars only (even past max_scrollback=2).
+    for i in 0..5 {
+        let line = format!("\x1b[32mline-{i}\x1b[0m   \r\n");
+        term.feed(line.as_bytes());
+    }
+    // 4-row screen: row 0 ("⠋ Working (199s)", 16 chars) + "line-0" (6) + "line-1" (6) = 28 visible trimmed chars (no ANSI).
+    assert_eq!(term.drain_committed_scrollback_chars(), 28);
+    assert_eq!(term.drain_committed_scrollback_chars(), 0);
+
+    // Feeding more lines past max_scrollback=2 still drains newly committed lines.
+    for i in 5..9 {
+        term.feed(format!("x{i}\r\n").as_bytes());
+    }
+    // Feeding 4 more lines past max_scrollback=2 pushes "line-2" (6) + "line-3" (6) + "line-4" (6) + "x5" (2) = 20 chars.
+    assert_eq!(term.drain_committed_scrollback_chars(), 20);
+}

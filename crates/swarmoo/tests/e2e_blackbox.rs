@@ -325,7 +325,24 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 7, "got tools: {names:?}");
+    assert_eq!(
+        names,
+        [
+            "bb_get",
+            "bb_cas_set",
+            "bb_search",
+            "inbox_send",
+            "inbox_ack",
+            "chat_post",
+            "task_submit_pow",
+            "bot_list",
+            "bot_spawn",
+            "task_create",
+            "task_list",
+            "task_review",
+        ],
+        "got tools: {names:?}"
+    );
 
     assert_ne!(
         rpc(json!({

@@ -206,10 +206,20 @@ pub fn render_terminal_canvas(
     }
     state.has_focus = response.has_focus();
 
-    let cell_w = (font_size * 0.62).max(6.0);
-    let cell_h = (font_size * 1.32).max(10.0);
-    let target_cols = ((rect.width() / cell_w).floor() as u16).max(20);
-    let target_rows = ((rect.height() / cell_h).floor() as u16).max(4);
+    let mono_regular = FontId::new(font_size, FontFamily::Monospace);
+    let mono_bold = FontId::new(font_size, FontFamily::Name("jetbrains_bold".into()));
+    let measured_w = ui.fonts_mut(|f| f.glyph_width(&mono_regular, 'M'));
+    let cell_w = if measured_w > 3.0 {
+        measured_w
+    } else {
+        (font_size * 0.60).max(6.0)
+    };
+    let cell_h = (font_size * 1.35).max(10.0);
+    let pad_x = if rect.width() > 32.0 { 8.0 } else { 0.0 };
+    let pad_y = if rect.height() > 24.0 { 4.0 } else { 0.0 };
+    let inner = rect.shrink2(Vec2::new(pad_x, pad_y));
+    let target_cols = ((inner.width() / cell_w).floor() as u16).max(20);
+    let target_rows = ((inner.height() / cell_h).floor() as u16).max(4);
     if target_cols != state.cols() || target_rows != state.rows() {
         state.resize(target_cols, target_rows);
         output.resized = Some((target_cols, target_rows));
@@ -230,15 +240,15 @@ pub fn render_terminal_canvas(
     if response.drag_started()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let col = (((pos.x - rect.min.x) / cell_w).floor() as i32).max(0) as u16;
-        let row = (((pos.y - rect.min.y) / cell_h).floor() as i32).max(0) as usize;
+        let col = (((pos.x - inner.min.x) / cell_w).floor() as i32).max(0) as u16;
+        let row = (((pos.y - inner.min.y) / cell_h).floor() as i32).max(0) as usize;
         state.begin_selection(col.min(state.cols().saturating_sub(1)), row);
     }
     if response.dragged()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let col = (((pos.x - rect.min.x) / cell_w).floor() as i32).max(0) as u16;
-        let row = (((pos.y - rect.min.y) / cell_h).floor() as i32).max(0) as usize;
+        let col = (((pos.x - inner.min.x) / cell_w).floor() as i32).max(0) as u16;
+        let row = (((pos.y - inner.min.y) / cell_h).floor() as i32).max(0) as usize;
         state.update_selection(col.min(state.cols().saturating_sub(1)), row);
     }
 
@@ -266,6 +276,17 @@ pub fn render_terminal_canvas(
                     repeat,
                     ..
                 } => {
+                    // Cmd+C copies selected terminal text on macOS without interrupting PTY.
+                    if modifiers.command && key == Key::C {
+                        if let Some(sel) = state.selected_text() {
+                            ui.ctx().copy_text(sel);
+                        }
+                        continue;
+                    }
+                    // Let macOS Cmd shortcuts (Cmd+V paste, Cmd+Q quit, etc.) pass through.
+                    if modifiers.command {
+                        continue;
+                    }
                     // Direct Ctrl+C hard interrupt bypasses queuing.
                     if modifiers.ctrl && !modifiers.shift && key == Key::C {
                         output.bytes_to_send.extend_from_slice(&state.encode_ctrl_c());
@@ -283,9 +304,6 @@ pub fn render_terminal_canvas(
                     }
                     if modifiers.alt {
                         mods |= Mods::ALT;
-                    }
-                    if modifiers.command {
-                        mods |= Mods::SUPER;
                     }
                     let should_encode = modifiers.ctrl
                         || modifiers.alt
@@ -318,21 +336,25 @@ pub fn render_terminal_canvas(
         painter.rect_stroke(
             rect,
             4.0,
-            Stroke::new(1.0, Color32::from_rgb(76, 178, 240)),
+            Stroke::new(1.5, Color32::from_rgb(59, 130, 246)),
+            StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgb(43, 53, 72)),
             StrokeKind::Inside,
         );
     }
 
-    let mono_regular = FontId::new(font_size, FontFamily::Monospace);
-    let mono_bold = FontId::new(font_size, FontFamily::Name("jetbrains_bold".into()));
-
     for row in &frame.rows_data {
-        let y = rect.min.y + row.y as f32 * cell_h;
+        let y = inner.min.y + row.y as f32 * cell_h;
         for (col_idx, cell) in row.cells.iter().enumerate() {
             if cell.cell_span == 0 {
                 continue;
             }
-            let x = rect.min.x + col_idx as f32 * cell_w;
+            let x = inner.min.x + col_idx as f32 * cell_w;
             let span_w = cell_w * cell.cell_span as f32;
             let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(span_w, cell_h));
 
@@ -391,8 +413,8 @@ pub fn render_terminal_canvas(
     }
 
     // Cursor + IME composition preview overlay.
-    let cursor_x = rect.min.x + frame.cursor.col as f32 * cell_w;
-    let cursor_y = rect.min.y + frame.cursor.row as f32 * cell_h;
+    let cursor_x = inner.min.x + frame.cursor.col as f32 * cell_w;
+    let cursor_y = inner.min.y + frame.cursor.row as f32 * cell_h;
     let cursor_rect = Rect::from_min_size(Pos2::new(cursor_x, cursor_y), Vec2::new(cell_w, cell_h));
     if frame.cursor.visible && frame.cursor.viewport_visible {
         let cursor_col = frame.cursor_color.map(to_color32).unwrap_or(default_fg);
@@ -447,7 +469,7 @@ pub fn render_terminal_canvas(
         ui.ctx().output_mut(|o| {
             o.ime = Some(IMEOutput {
                 purpose: IMEPurpose::Normal,
-                rect,
+                rect: inner,
                 cursor_rect,
                 should_interrupt_composition: false,
             });

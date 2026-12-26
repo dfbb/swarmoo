@@ -1,0 +1,2136 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http::{HeaderMap, Method, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use swarmoo_core::{BotState, IpcClient, IpcEvent, IpcRequest, SwarmooPaths};
+use swarmoo_daemon::{
+    DaemonCore, DaemonDeps, DaemonHarness, DaemonOptions, DebugApiConfig, run_server_loop,
+};
+use swarmoo_pty::PtyOutputMsg;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+struct HttpResp {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl HttpResp {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", self.text()))
+    }
+}
+
+async fn http_req(
+    addr: SocketAddr,
+    method: Method,
+    path_and_query: &str,
+    auth_bearer: Option<&str>,
+    body: Option<Value>,
+) -> HttpResp {
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect debug api");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path_and_query)
+        .header(header::HOST, addr.to_string());
+    if let Some(tok) = auth_bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let payload = match body {
+        Some(v) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Bytes::new(),
+    };
+    let req = builder.body(Full::new(payload)).unwrap();
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    HttpResp {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+async fn create_project(addr: SocketAddr, id: &str, name: &str, repo: &Path) -> Value {
+    let resp = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/projects",
+        None,
+        Some(json!({
+            "id": id,
+            "name": name,
+            "primary_repo_path": repo,
+            "jrpg_theme": "office",
+            "safety_mode": "tiered"
+        })),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    resp.json()
+}
+
+#[tokio::test]
+async fn discovery_health_snapshot_ipc_and_events_sse() {
+    let dir = TempDir::new().unwrap();
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+
+    let doc = http_req(addr, Method::GET, "/api.md", None, None).await;
+    assert_eq!(doc.status, StatusCode::OK);
+    assert!(
+        doc.headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/markdown"))
+    );
+    assert!(doc.text().contains("Swarmoo Local Web Debug API"));
+
+    let health = http_req(addr, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(health.status, StatusCode::OK);
+    let hj = health.json();
+    assert_eq!(hj["ok"], true);
+    assert_eq!(hj["debug_api_port"], addr.port());
+    assert!(hj["pid"].as_u64().unwrap() > 0);
+
+    let snap = http_req(addr, Method::GET, "/api/v1/snapshot", None, None).await;
+    assert_eq!(snap.status, StatusCode::OK);
+    let sj = snap.json();
+    assert!(sj["projects"].is_array());
+    assert!(sj["bots"].is_array());
+
+    let ipc = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/ipc",
+        None,
+        Some(serde_json::to_value(IpcRequest::Ping).unwrap()),
+    )
+    .await;
+    assert_eq!(ipc.status, StatusCode::OK);
+    assert_eq!(ipc.json()["Ack"]["message"], "pong");
+
+    let mut sse = TcpStream::connect(addr).await.unwrap();
+    sse.write_all(
+        format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    harness.core().emit_event(IpcEvent::BotStateChanged {
+        bot_id: "bot-sse".into(),
+        state: BotState::Thinking,
+    });
+
+    let polled = http_req(addr, Method::GET, "/api/v1/events?since=0&limit=10", None, None).await;
+    assert_eq!(polled.status, StatusCode::OK);
+    let pj = polled.json();
+    assert!(pj["latest_seq"].as_u64().unwrap() >= 1);
+    assert!(
+        pj["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["event"]["BotStateChanged"]["bot_id"] == "bot-sse")
+    );
+
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut buf))
+        .await
+        .expect("sse timed out")
+        .expect("sse read");
+    let mut full = String::from_utf8_lossy(&buf[..n]).into_owned();
+    if !full.contains("bot-sse") {
+        let n2 = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut buf))
+            .await
+            .expect("sse event timed out")
+            .expect("sse read 2");
+        full.push_str(&String::from_utf8_lossy(&buf[..n2]));
+    }
+    assert!(full.contains("text/event-stream"), "sse headers: {full}");
+    assert!(full.contains("bot-sse"), "sse payload: {full}");
+
+    let miss = http_req(addr, Method::GET, "/api/v1/nope", None, None).await;
+    assert_eq!(miss.status, StatusCode::NOT_FOUND);
+    assert_eq!(miss.json()["error"]["code"], "not_found");
+
+    // Verify ring buffer caps at 512 records with monotonic seq.
+    for i in 0..520 {
+        harness.core().emit_event(IpcEvent::BotStateChanged {
+            bot_id: format!("ring-{i}"),
+            state: BotState::Idle,
+        });
+    }
+    let ring = http_req(addr, Method::GET, "/api/v1/events?since=0&limit=512", None, None).await;
+    assert_eq!(ring.status, StatusCode::OK);
+    let rj = ring.json();
+    let events = rj["events"].as_array().unwrap();
+    assert_eq!(events.len(), 512);
+    let latest = rj["latest_seq"].as_u64().unwrap();
+    assert!(latest >= 521);
+    assert_eq!(events.last().unwrap()["seq"].as_u64().unwrap(), latest);
+    assert_eq!(events.first().unwrap()["seq"].as_u64().unwrap(), latest - 511);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn projects_and_templates_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo-a");
+    let imported_repo = dir.path().join("repo-b");
+    let tpl_zip = dir.path().join("proj-template.zip");
+    init_git_repo(&repo);
+    init_git_repo(&imported_repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+
+    let created = create_project(addr, "proj-alpha", "Alpha", &repo).await;
+    assert_eq!(created["id"], "proj-alpha");
+
+    let list = http_req(addr, Method::GET, "/api/v1/projects", None, None).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(
+        list.json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "proj-alpha")
+    );
+
+    let export = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/projects/proj-alpha/template/export",
+        None,
+        Some(json!({ "dest": tpl_zip })),
+    )
+    .await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text());
+    assert!(tpl_zip.exists());
+
+    let import = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/templates/import",
+        None,
+        Some(json!({ "src": tpl_zip, "repo_path": imported_repo })),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::OK, "{}", import.text());
+    let imported_id = import.json()["id"].as_str().unwrap().to_string();
+    assert_ne!(imported_id, "proj-alpha");
+
+    let del = http_req(
+        addr,
+        Method::DELETE,
+        "/api/v1/projects/proj-alpha",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del.status, StatusCode::OK, "{}", del.text());
+
+    let list_after = http_req(addr, Method::GET, "/api/v1/projects", None, None).await;
+    let projects = list_after.json();
+    assert!(
+        !projects
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "proj-alpha")
+    );
+    assert!(
+        projects
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == imported_id)
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn bots_terminal_input_resize_wait_and_lifecycle() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-bot", "BotProj", &repo).await;
+
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-bot",
+            "nickname": "Alice",
+            "engine": "codex",
+            "role": "worker",
+            "model_slot": "coder",
+            "mcp_enabled": true,
+            "bare_profile": false
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let bot_id = spawn.json()["id"].as_str().unwrap().to_string();
+
+    // Omitting model_slot / bare_profile applies role defaults across Planner / Worker / Reviewer.
+    let planner_spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-bot",
+            "nickname": "Plan",
+            "engine": "claude_code",
+            "role": "planner"
+        })),
+    )
+    .await;
+    assert_eq!(planner_spawn.status, StatusCode::OK, "{}", planner_spawn.text());
+    let pj = planner_spawn.json();
+    assert_eq!(pj["role"], "planner");
+    assert_eq!(pj["model_slot"], "planner");
+    assert_eq!(pj["bare_profile"], false);
+    assert!(pj["worktree_path"].is_null());
+
+    let default_worker = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-bot",
+            "nickname": "DefaultW",
+            "engine": "codex",
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(default_worker.status, StatusCode::OK, "{}", default_worker.text());
+    let dwj = default_worker.json();
+    assert_eq!(dwj["model_slot"], "coder");
+    assert_eq!(dwj["bare_profile"], true);
+
+    let default_reviewer = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-bot",
+            "nickname": "DefaultR",
+            "engine": "agy",
+            "role": "reviewer"
+        })),
+    )
+    .await;
+    assert_eq!(default_reviewer.status, StatusCode::OK, "{}", default_reviewer.text());
+    let drj = default_reviewer.json();
+    assert_eq!(drj["model_slot"], "reviewer");
+    assert_eq!(drj["bare_profile"], true);
+    assert!(drj["worktree_path"].is_null());
+
+    let list = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/bots?project_id=proj-bot",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(
+        list.json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["id"] == bot_id && b["nickname"] == "Alice")
+    );
+
+    harness.pty().emit_output(
+        &bot_id,
+        PtyOutputMsg::Data(b"line-one\r\nREADY> prompt\r\n".to_vec()),
+    );
+
+    // Terminal formats: json, text, lines, ansi.
+    let term_json = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=json&tail=20"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(term_json.status, StatusCode::OK);
+    let tj = term_json.json();
+    assert_eq!(tj["bot_id"], bot_id);
+    assert_eq!(tj["nickname"], "Alice");
+    assert_eq!(tj["engine"], "codex");
+    assert_eq!(tj["running"], true);
+    assert!(tj["screen"].as_str().unwrap().contains("READY> prompt"));
+    assert!(tj["ansi_replay"].as_str().unwrap().contains("READY> prompt"));
+    assert!(tj["cols"].as_u64().unwrap() > 0);
+    assert!(tj["rows"].as_u64().unwrap() > 0);
+
+    let term_text = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=text&tail=20"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(term_text.status, StatusCode::OK);
+    assert!(term_text.text().contains("line-one"));
+    assert!(term_text.text().contains("READY> prompt"));
+
+    let term_lines = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=lines&tail=20"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(term_lines.status, StatusCode::OK);
+    assert!(
+        term_lines.json()["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("READY> prompt"))
+    );
+
+    let term_ansi = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=ansi&tail=20"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(term_ansi.status, StatusCode::OK);
+    assert!(term_ansi.text().contains("\x1b[2J"));
+
+    // Input: raw_base64 + text + enter + keys.
+    let raw = base64::engine::general_purpose::STANDARD.encode(b"RAW:");
+    let input_resp = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/input"),
+        None,
+        Some(json!({
+            "raw_base64": raw,
+            "text": "hello world",
+            "enter": true,
+            "keys": ["Down", "Ctrl+C"]
+        })),
+    )
+    .await;
+    assert_eq!(input_resp.status, StatusCode::OK, "{}", input_resp.text());
+    let sent = harness.pty().sent_bytes(&bot_id);
+    assert!(sent.starts_with(b"RAW:hello world"), "sent={sent:?}");
+    assert!(sent.contains(&b'\r'), "sent={sent:?}");
+    assert!(sent.contains(&0x03), "expected Ctrl+C byte in sent={sent:?}");
+
+    let bad_key = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/input"),
+        None,
+        Some(json!({ "keys": ["NotARealKey"] })),
+    )
+    .await;
+    assert_eq!(bad_key.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_key.json()["error"]["code"], "unknown_key");
+
+    let bad_b64 = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/input"),
+        None,
+        Some(json!({ "raw_base64": "!!!not-base64!!!" })),
+    )
+    .await;
+    assert_eq!(bad_b64.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_b64.json()["error"]["code"], "invalid_base64");
+
+    // Resize updates terminal dimensions and PTY size.
+    let resize = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/resize"),
+        None,
+        Some(json!({ "cols": 100, "rows": 28 })),
+    )
+    .await;
+    assert_eq!(resize.status, StatusCode::OK, "{}", resize.text());
+    let resized = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=json"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resized.json()["cols"], 100);
+    assert_eq!(resized.json()["rows"], 28);
+    assert_eq!(harness.pty().last_size(&bot_id), Some((100, 28)));
+
+    // Wait matches existing text immediately.
+    let wait_ok = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/wait"),
+        None,
+        Some(json!({
+            "contains_text": "READY> prompt",
+            "not_contains_text": "ERROR_BOOM",
+            "timeout_ms": 1000,
+            "poll_ms": 50
+        })),
+    )
+    .await;
+    assert_eq!(wait_ok.status, StatusCode::OK);
+    assert_eq!(wait_ok.json()["matched"], true);
+
+    // Wait times out cleanly when text never arrives.
+    let wait_miss = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/wait"),
+        None,
+        Some(json!({
+            "contains_text": "NEVER_APPEARS",
+            "timeout_ms": 150,
+            "poll_ms": 50
+        })),
+    )
+    .await;
+    assert_eq!(wait_miss.status, StatusCode::OK);
+    assert_eq!(wait_miss.json()["matched"], false);
+
+    // Teardown -> running: false terminal view + 409 on input.
+    let teardown = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/teardown"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(teardown.status, StatusCode::OK, "{}", teardown.text());
+    let stopped_view = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=json"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(stopped_view.status, StatusCode::OK);
+    assert_eq!(stopped_view.json()["running"], false);
+
+    let stopped_input = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/input"),
+        None,
+        Some(json!({ "text": "ping" })),
+    )
+    .await;
+    assert_eq!(stopped_input.status, StatusCode::CONFLICT);
+    assert_eq!(stopped_input.json()["error"]["code"], "session_stopped");
+
+    // Restart -> running: true again.
+    let restart = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/restart"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(restart.status, StatusCode::OK, "{}", restart.text());
+    let restarted_view = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal?format=json"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(restarted_view.json()["running"], true);
+
+    // Delete -> terminal returns 404.
+    let del = http_req(
+        addr,
+        Method::DELETE,
+        &format!("/api/v1/bots/{bot_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del.status, StatusCode::OK, "{}", del.text());
+    let gone = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/terminal"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_inbox_tasks_and_blackboard_routes() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-collab", "Collab", &repo).await;
+
+    // Chat
+    let missing_pid = http_req(addr, Method::GET, "/api/v1/chat", None, None).await;
+    assert_eq!(missing_pid.status, StatusCode::BAD_REQUEST);
+
+    let chat_post = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-collab",
+            "content": "hello swarm"
+        })),
+    )
+    .await;
+    assert_eq!(chat_post.status, StatusCode::OK, "{}", chat_post.text());
+    let msg_id = chat_post.json()["id"].as_str().unwrap().to_string();
+
+    let chat_list = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/chat?project_id=proj-collab&channel_id=main&limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(chat_list.status, StatusCode::OK);
+    assert!(
+        chat_list
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == msg_id && m["content"] == "hello swarm")
+    );
+
+    // Inbox
+    let inbox_post = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "user",
+            "project_id": "proj-collab",
+            "category": "approval",
+            "payload_json": "{\"action\":\"deploy\"}",
+            "priority": 50
+        })),
+    )
+    .await;
+    assert_eq!(inbox_post.status, StatusCode::OK, "{}", inbox_post.text());
+    let item_id = inbox_post.json()["id"].as_str().unwrap().to_string();
+
+    let inbox_list = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=proj-collab",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(inbox_list.status, StatusCode::OK);
+    assert!(
+        inbox_list
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == item_id)
+    );
+
+    let inbox_resolve = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{item_id}/resolve"),
+        None,
+        Some(json!({ "approved": true, "note": "ok" })),
+    )
+    .await;
+    assert_eq!(inbox_resolve.status, StatusCode::OK, "{}", inbox_resolve.text());
+    assert_eq!(inbox_resolve.json()["status"], "approved");
+
+    // Tasks, PoW & Review
+    let task_post = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "project_id": "proj-collab",
+            "title": "Build editor",
+            "status": "pending",
+            "deps": []
+        })),
+    )
+    .await;
+    assert_eq!(task_post.status, StatusCode::OK, "{}", task_post.text());
+    let task_id = task_post.json()["id"].as_str().unwrap().to_string();
+
+    let task_list = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/tasks?project_id=proj-collab",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(task_list.status, StatusCode::OK);
+    assert!(
+        task_list
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == task_id)
+    );
+
+    let pow = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/pow"),
+        None,
+        Some(json!({
+            "commands": [{ "command": "cargo test", "exit_code": 0, "summary": "ok" }],
+            "diff_stat": "1 file changed",
+            "notes": "done"
+        })),
+    )
+    .await;
+    assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
+    assert_eq!(pow.json()["status"], "ready_for_review");
+
+    let review_no_evidence = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": false, "findings": "needs docs" })),
+    )
+    .await;
+    assert_eq!(review_no_evidence.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        review_no_evidence.json()["error"]["code"],
+        "review_evidence_missing"
+    );
+
+    let review_reject = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": false, "findings": "src/lib.rs:1 needs docs" })),
+    )
+    .await;
+    assert_eq!(review_reject.status, StatusCode::OK, "{}", review_reject.text());
+    assert_eq!(review_reject.json()["status"], "rework");
+
+    let review_approve = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": true, "findings": "lgtm" })),
+    )
+    .await;
+    assert_eq!(review_approve.status, StatusCode::OK, "{}", review_approve.text());
+    assert_eq!(review_approve.json()["status"], "done");
+
+    // Blackboard CAS set + conflict + get + list + search
+    let bb_set = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/blackboard/set",
+        None,
+        Some(json!({
+            "namespace": "project:proj-collab",
+            "key": "architecture",
+            "expected_version": 0,
+            "value_json": "{\"stack\":\"SwiftPM+AppKit\"}",
+            "updated_by": "human"
+        })),
+    )
+    .await;
+    assert_eq!(bb_set.status, StatusCode::OK, "{}", bb_set.text());
+    assert_eq!(bb_set.json()["version"], 1);
+
+    let bb_conflict = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/blackboard/set",
+        None,
+        Some(json!({
+            "namespace": "project:proj-collab",
+            "key": "architecture",
+            "expected_version": 0,
+            "value_json": "{\"stack\":\"stale\"}"
+        })),
+    )
+    .await;
+    assert_eq!(bb_conflict.status, StatusCode::CONFLICT);
+    let cj = bb_conflict.json();
+    assert_eq!(cj["error"]["code"], "cas_conflict");
+    assert_eq!(cj["error"]["current_version"], 1);
+
+    let bb_get = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/blackboard/get?namespace=project:proj-collab&key=architecture",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bb_get.status, StatusCode::OK);
+    assert_eq!(bb_get.json()["version"], 1);
+
+    let bb_list = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/blackboard?namespace=project:proj-collab",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bb_list.status, StatusCode::OK);
+    assert!(
+        bb_list
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["key"] == "architecture")
+    );
+
+    let bb_search = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/blackboard/search?project_id=proj-collab&q=SwiftPM&limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bb_search.status, StatusCode::OK, "{}", bb_search.text());
+    assert!(bb_search.json().is_array());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_llm_prompts_quota_sleepytoken_and_remote_routes() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let prompts_zip = dir.path().join("prompts.zip");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-cfg", "Cfg", &repo).await;
+
+    let cfg_get = http_req(addr, Method::GET, "/api/v1/config", None, None).await;
+    assert_eq!(cfg_get.status, StatusCode::OK);
+
+    let cfg_set = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/config",
+        None,
+        Some(json!({ "locale": "zh", "reserve_percent": 15.0 })),
+    )
+    .await;
+    assert_eq!(cfg_set.status, StatusCode::OK, "{}", cfg_set.text());
+    assert_eq!(cfg_set.json()["locale"], "zh");
+
+    // Unconfigured custom_llm_api -> 400 bad_request without leaking secrets.
+    let llm = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/llm/test",
+        None,
+        Some(json!({ "prompt": "Reply OK" })),
+    )
+    .await;
+    assert_eq!(llm.status, StatusCode::BAD_REQUEST, "{}", llm.text());
+    assert_eq!(llm.json()["error"]["code"], "bad_request");
+
+    // Prompts: list, save, export, reset, import (captures backup), rollback.
+    let prompts_list = http_req(addr, Method::GET, "/api/v1/prompts", None, None).await;
+    assert_eq!(prompts_list.status, StatusCode::OK);
+    let plist = prompts_list.json();
+    let plist_arr = plist.as_array().unwrap();
+    assert!(plist_arr.len() >= 6);
+    let worker_prompt = plist_arr
+        .iter()
+        .find(|p| p["role"] == "worker")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let edited_prompt = format!("{worker_prompt}\n\n# custom override\n");
+
+    let save_override = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/prompts/worker",
+        None,
+        Some(json!({ "content": edited_prompt })),
+    )
+    .await;
+    assert_eq!(save_override.status, StatusCode::OK, "{}", save_override.text());
+    assert_eq!(save_override.json()["is_override"], true);
+
+    let export = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/prompts/export",
+        None,
+        Some(json!({ "dest": prompts_zip })),
+    )
+    .await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text());
+    assert!(prompts_zip.exists());
+
+    let reset = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/prompts/worker/reset",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(reset.status, StatusCode::OK, "{}", reset.text());
+    assert_eq!(reset.json()["is_override"], false);
+
+    let import = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/prompts/import",
+        None,
+        Some(json!({ "src": prompts_zip })),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::OK, "{}", import.text());
+    let backup = import.json()["backup"].as_str().unwrap().to_string();
+    assert!(!backup.is_empty());
+
+    let rollback = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/prompts/rollback",
+        None,
+        Some(json!({ "backup_name": backup })),
+    )
+    .await;
+    assert_eq!(rollback.status, StatusCode::OK, "{}", rollback.text());
+    assert!(rollback.json().is_array());
+
+    // Quota, Sleepytoken & Remote
+    let quota_get = http_req(addr, Method::GET, "/api/v1/quota", None, None).await;
+    assert_eq!(quota_get.status, StatusCode::OK);
+
+    let quota_probe = http_req(addr, Method::POST, "/api/v1/quota/probe", None, None).await;
+    assert_eq!(quota_probe.status, StatusCode::OK, "{}", quota_probe.text());
+
+    let st_tick = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/sleepytoken/tick",
+        None,
+        Some(json!({ "project_id": "proj-cfg" })),
+    )
+    .await;
+    assert_eq!(st_tick.status, StatusCode::OK, "{}", st_tick.text());
+    assert!(st_tick.json().get("ran").is_some());
+
+    let remote_off = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/remote/toggle",
+        None,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(remote_off.status, StatusCode::OK, "{}", remote_off.text());
+    assert_eq!(remote_off.json()["enabled"], false);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cors_disabled_by_default_and_enabled_when_configured() {
+    let dir1 = TempDir::new().unwrap();
+    let (h1, addr1) =
+        DaemonHarness::start_with_debug_api(dir1.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+
+    let r1 = http_req(addr1, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert!(r1.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    let opt1 = http_req(addr1, Method::OPTIONS, "/api/v1/health", None, None).await;
+    assert_eq!(opt1.status, StatusCode::NO_CONTENT);
+    assert!(opt1.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    h1.shutdown().await;
+
+    let dir2 = TempDir::new().unwrap();
+    let (h2, addr2) = DaemonHarness::start_with_debug_api(
+        dir2.path().to_path_buf(),
+        DebugApiConfig {
+            port: 0,
+            allow_cors: true,
+            bearer_token: None,
+        },
+    )
+    .await;
+
+    let r2 = http_req(addr2, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert_eq!(
+        r2.headers
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
+    let opt2 = http_req(addr2, Method::OPTIONS, "/api/v1/health", None, None).await;
+    assert_eq!(opt2.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        opt2.headers
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    h2.shutdown().await;
+}
+
+#[tokio::test]
+async fn bearer_token_guards_api_and_sse_while_api_md_stays_public() {
+    let dir = TempDir::new().unwrap();
+    let (harness, addr) = DaemonHarness::start_with_debug_api(
+        dir.path().to_path_buf(),
+        DebugApiConfig {
+            port: 0,
+            allow_cors: false,
+            bearer_token: Some("secret-tok".into()),
+        },
+    )
+    .await;
+
+    let doc = http_req(addr, Method::GET, "/api.md", None, None).await;
+    assert_eq!(doc.status, StatusCode::OK);
+
+    let unauth = http_req(addr, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let wrong = http_req(addr, Method::GET, "/api/v1/health", Some("wrong"), None).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+
+    let ok = http_req(addr, Method::GET, "/api/v1/health", Some("secret-tok"), None).await;
+    assert_eq!(ok.status, StatusCode::OK);
+
+    // SSE rejects unauthenticated request cleanly (and Content-Length matches body exactly).
+    let mut sse = TcpStream::connect(addr).await.unwrap();
+    sse.write_all(
+        format!("GET /api/v1/events/stream HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut raw))
+        .await
+        .expect("sse 401 should close cleanly")
+        .expect("read_to_end");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 401 Unauthorized"), "got: {text}");
+    let (_, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        text.contains(&format!("Content-Length: {}", body.len())),
+        "mismatched content-length in: {text}"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_loop_writes_and_cleans_debug_api_port_file() {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let dir = TempDir::new().unwrap();
+    let paths = SwarmooPaths::from_home(dir.path().to_path_buf());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let deps = DaemonDeps {
+        options: DaemonOptions {
+            submit_delay: Duration::ZERO,
+            enable_os_inhibit: false,
+            debug_api: DebugApiConfig {
+                port,
+                allow_cors: false,
+                bearer_token: None,
+            },
+            ..Default::default()
+        },
+        remote_bind_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let core = DaemonCore::init(paths.clone(), deps, shutdown_tx)
+        .await
+        .unwrap();
+    let server_task = tokio::spawn(run_server_loop(Arc::clone(&core), shutdown_rx));
+
+    let port_file = paths.home().join("debug-api.port");
+    let mut ready = false;
+    for _ in 0..40 {
+        if port_file.exists() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "debug-api.port was not created");
+    let recorded = std::fs::read_to_string(&port_file).unwrap();
+    assert_eq!(recorded.trim(), port.to_string());
+
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let health = http_req(addr, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert_eq!(health.json()["debug_api_port"], port);
+
+    let stop = IpcClient::request(&paths.ipc_socket(), &IpcRequest::DaemonStop)
+        .await
+        .unwrap();
+    assert!(stop.is_ok());
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server_loop timed out")
+        .expect("server_loop panicked")
+        .expect("server_loop error");
+    assert!(!port_file.exists(), "debug-api.port should be removed on shutdown");
+}
+
+#[tokio::test]
+async fn worker_auto_worktree_pow_review_merges_branch_and_waiting_human_escalates_inbox() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-wt", "WorktreeFlow", &repo).await;
+
+    // 1. Spawning a Worker without explicit worktree_slug auto-allocates an isolated git worktree.
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-wt",
+            "nickname": "Alice",
+            "engine": "codex",
+            "role": "worker",
+            "model_slot": "coder",
+            "mcp_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let sj = spawn.json();
+    let bot_id = sj["id"].as_str().unwrap().to_string();
+    let wt_path = Path::new(
+        sj["worktree_path"]
+            .as_str()
+            .expect("worker must auto-allocate git worktree"),
+    )
+    .to_path_buf();
+    assert!(wt_path.exists());
+    assert_ne!(wt_path, repo);
+
+    // 2. Bracketed-paste input reports total sent_bytes across all chunks and wraps paste.
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[?2004h".to_vec()));
+    let inp = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/input"),
+        None,
+        Some(json!({
+            "text": "hello",
+            "enter": true,
+            "keys": ["Down", "Enter"]
+        })),
+    )
+    .await;
+    assert_eq!(inp.status, StatusCode::OK, "{}", inp.text());
+    // \x1b[200~ (6) + hello (5) + \x1b[201~ (6) + \r (1) + Down (3) + Enter (1) = 22 bytes
+    assert!(
+        inp.json()["sent_bytes"].as_u64().unwrap() >= 20,
+        "sent_bytes must accumulate all writes: {}",
+        inp.text()
+    );
+    let sent = harness.pty().sent_bytes(&bot_id);
+    assert!(
+        sent.windows(6).any(|w| w == b"\x1b[200~"),
+        "bracketed paste start missing: {sent:?}"
+    );
+
+    // 3. WaitingHuman screen output escalates a Global User Inbox approval item.
+    harness.pty().emit_output(
+        &bot_id,
+        PtyOutputMsg::Data(
+            b"Trust this folder?\r\n> 1. Trust and continue\r\nenter continue \xc2\xb7 esc back\r\n"
+                .to_vec(),
+        ),
+    );
+    let mut found_cli_approval = false;
+    for _ in 0..30 {
+        let inbox = http_req(
+            addr,
+            Method::GET,
+            "/api/v1/inbox?scope=user&project_id=proj-wt",
+            None,
+            None,
+        )
+        .await;
+        if inbox
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["category"] == "approval" && i["payload_json"].as_str().unwrap().contains("cli_prompt"))
+        {
+            found_cli_approval = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(found_cli_approval, "WaitingHuman must surface in Global User Inbox");
+
+    // Leaving WaitingHuman back to Idle auto-resolves pending cli_prompt Inbox items.
+    harness.pty().emit_output(
+        &bot_id,
+        PtyOutputMsg::Data(b"\x1b[2J\x1b[H\xe2\x80\xba Ask Codex to do anything\r\n? for shortcuts\r\n".to_vec()),
+    );
+    let mut cleared = false;
+    for _ in 0..30 {
+        let inbox = http_req(
+            addr,
+            Method::GET,
+            "/api/v1/inbox?scope=user&project_id=proj-wt",
+            None,
+            None,
+        )
+        .await;
+        let still_pending = inbox
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["status"] == "pending" && i["payload_json"].as_str().unwrap().contains("cli_prompt"));
+        if !still_pending {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleared, "cli_prompt Inbox item must auto-resolve when bot leaves WaitingHuman");
+
+    // Teardown (which removes worktree on disk) followed by Restart recreates the worktree cleanly.
+    let td = http_req(addr, Method::POST, &format!("/api/v1/bots/{bot_id}/teardown"), None, None).await;
+    assert_eq!(td.status, StatusCode::OK, "{}", td.text());
+    assert!(!wt_path.exists(), "teardown removes worktree");
+    let rs = http_req(addr, Method::POST, &format!("/api/v1/bots/{bot_id}/restart"), None, None).await;
+    assert_eq!(rs.status, StatusCode::OK, "{}", rs.text());
+    assert!(wt_path.is_dir(), "restart must recreate missing worktree dir");
+
+    // 4. Worker commits a file in its worktree, submits PoW, and approved review merges into main.
+    std::fs::write(wt_path.join("src/note.rs"), "pub fn note() -> &'static str { \"ok\" }\n")
+        .unwrap();
+    for args in [
+        &["add", "src/note.rs"][..],
+        &["commit", "-m", "feat: add note module"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&wt_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let task = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "project_id": "proj-wt",
+            "title": "Add note module",
+            "assignee_bot_id": bot_id,
+            "reviewer_bot_id": "admin-proj-wt",
+            "status": "in_progress"
+        })),
+    )
+    .await;
+    assert_eq!(task.status, StatusCode::OK, "{}", task.text());
+    let task_id = task.json()["id"].as_str().unwrap().to_string();
+
+    let pow = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/pow"),
+        None,
+        Some(json!({
+            "commands": [{ "command": "cargo test", "exit_code": 0, "summary": "1 passed" }],
+            "diff_stat": "src/note.rs | 1 +"
+        })),
+    )
+    .await;
+    assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
+    assert_eq!(pow.json()["reviewer_bot_id"], "admin-proj-wt");
+
+    // Reviewer receives Bot Inbox wake carrying both Inbox item id and PoW evidence.
+    let now = harness.core().now_utc_ts() + 5;
+    let dispatched = harness.core().dispatch_next_event(now).await.unwrap();
+    assert!(dispatched.is_some());
+    let rev_sent = String::from_utf8_lossy(&harness.pty().sent_bytes("admin-proj-wt")).into_owned();
+    assert!(
+        rev_sent.contains("id=inb-") && rev_sent.contains("PoW:") && rev_sent.contains("1 passed"),
+        "reviewer wake missing inbox id or PoW: {rev_sent}"
+    );
+
+    let review = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": true, "findings": "clean merge" })),
+    )
+    .await;
+    assert_eq!(review.status, StatusCode::OK, "{}", review.text());
+    assert_eq!(review.json()["status"], "done");
+    assert!(
+        repo.join("src/note.rs").is_file(),
+        "approved review must merge worker branch into primary repo"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolve_inbox_forwards_cli_prompt_approval_and_cancel_without_double_send() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-prompt", "PromptProj", &repo).await;
+
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-prompt",
+            "nickname": "CodexWait",
+            "engine": "codex",
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let bot_id = spawn.json()["id"].as_str().unwrap().to_string();
+
+    // 1. Trigger a [y/n] prompt and approve via Global User Inbox.
+    harness.pty().emit_output(
+        &bot_id,
+        PtyOutputMsg::Data(b"Run command? [y/n]\r\n".to_vec()),
+    );
+    let mut item_id = None;
+    for _ in 0..40 {
+        let inbox = http_req(
+            addr,
+            Method::GET,
+            "/api/v1/inbox?scope=user&project_id=proj-prompt",
+            None,
+            None,
+        )
+        .await;
+        if let Some(id) = inbox.json().as_array().unwrap().iter().find_map(|i| {
+            let p: Value = serde_json::from_str(i["payload_json"].as_str()?).ok()?;
+            (i["status"] == "pending" && p["kind"] == "cli_prompt" && p["bot_id"] == bot_id)
+                .then(|| i["id"].as_str().unwrap().to_string())
+        }) {
+            item_id = Some(id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let approve_id = item_id.expect("expected pending cli_prompt inbox item");
+    let before_approve = harness.pty().sent_bytes(&bot_id).len();
+
+    let resolved = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{approve_id}/resolve"),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(resolved.status, StatusCode::OK, "{}", resolved.text());
+    assert_eq!(&harness.pty().sent_bytes(&bot_id)[before_approve..], b"y\r");
+
+    // Re-resolving an already resolved item must not send duplicate keystrokes.
+    let len_after_first = harness.pty().sent_bytes(&bot_id).len();
+    let second = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{approve_id}/resolve"),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(harness.pty().sent_bytes(&bot_id).len(), len_after_first);
+
+    // 2. Rejecting a selector prompt sends Escape.
+    harness.pty().emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[2J\x1b[Hok\r\n".to_vec()));
+    harness.pty().emit_output(
+        &bot_id,
+        PtyOutputMsg::Data(b"Trust this folder?\r\n> Yes\r\n  No\r\n".to_vec()),
+    );
+    let mut reject_id = None;
+    for _ in 0..40 {
+        let inbox = http_req(
+            addr,
+            Method::GET,
+            "/api/v1/inbox?scope=user&project_id=proj-prompt",
+            None,
+            None,
+        )
+        .await;
+        if let Some(id) = inbox.json().as_array().unwrap().iter().find_map(|i| {
+            let p: Value = serde_json::from_str(i["payload_json"].as_str()?).ok()?;
+            (i["status"] == "pending" && p["kind"] == "cli_prompt" && p["bot_id"] == bot_id)
+                .then(|| i["id"].as_str().unwrap().to_string())
+        }) {
+            reject_id = Some(id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let reject_item_id = reject_id.expect("expected second pending cli_prompt inbox item");
+    let before_reject = harness.pty().sent_bytes(&bot_id).len();
+    let rejected = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{reject_item_id}/resolve"),
+        None,
+        Some(json!({ "approved": false })),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.text());
+    assert_eq!(&harness.pty().sent_bytes(&bot_id)[before_reject..], b"\x1b");
+
+    // 3. Approving when selector cursor rests on `No` sends Down + Enter (`\x1b[B\r`).
+    let no_item = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "user",
+            "target_bot_id": bot_id,
+            "project_id": "proj-prompt",
+            "category": "approval",
+            "payload_json": serde_json::to_string(&json!({
+                "bot_id": bot_id,
+                "kind": "cli_prompt",
+                "screen_tail": "Trust this folder?\n  Yes\n❯ No"
+            })).unwrap(),
+            "priority": 100
+        })),
+    )
+    .await;
+    assert_eq!(no_item.status, StatusCode::OK, "{}", no_item.text());
+    let no_item_id = no_item.json()["id"].as_str().unwrap().to_string();
+    let before_down = harness.pty().sent_bytes(&bot_id).len();
+    let approved_no = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{no_item_id}/resolve"),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(approved_no.status, StatusCode::OK, "{}", approved_no.text());
+    assert_eq!(&harness.pty().sent_bytes(&bot_id)[before_down..], b"\x1b[B\r");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_chat_after_id_derives_project_and_never_false_matches_unknown_id() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-wait", "WaitProj", &repo).await;
+
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-wait",
+            "nickname": "WaitBot",
+            "engine": "codex",
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let bot_id = spawn.json()["id"].as_str().unwrap().to_string();
+
+    let first = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({ "project_id": "proj-wait", "content": "first message" })),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let first_id = first.json()["id"].as_str().unwrap().to_string();
+
+    // Unknown chat_after_id (without project_id) must NOT false-match pre-existing history.
+    let miss = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/wait"),
+        None,
+        Some(json!({
+            "chat_after_id": "msg-does-not-exist",
+            "timeout_ms": 150,
+            "poll_ms": 50
+        })),
+    )
+    .await;
+    assert_eq!(miss.status, StatusCode::OK, "{}", miss.text());
+    assert_eq!(miss.json()["matched"], false);
+    assert_eq!(miss.json()["new_chat_messages"].as_array().unwrap().len(), 0);
+
+    // Known chat_after_id (still omitting project_id) matches strictly newer messages.
+    let second = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({ "project_id": "proj-wait", "content": "second reply" })),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    let second_id = second.json()["id"].as_str().unwrap().to_string();
+
+    let hit = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/wait"),
+        None,
+        Some(json!({
+            "chat_after_id": first_id,
+            "timeout_ms": 500,
+            "poll_ms": 50
+        })),
+    )
+    .await;
+    assert_eq!(hit.status, StatusCode::OK, "{}", hit.text());
+    let hj = hit.json();
+    assert_eq!(hj["matched"], true);
+    let msgs = hj["new_chat_messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["id"], second_id);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_round_trips_effort_and_engine_models() {
+    let dir = TempDir::new().unwrap();
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+
+    let patched = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/config",
+        None,
+        Some(json!({
+            "model_tiering": {
+                "planner": {
+                    "model": "",
+                    "allow_flagship": true,
+                    "effort": "low",
+                    "engine_models": { "claude_code": "claude-haiku-4-5" }
+                },
+                "coder": {
+                    "model": "",
+                    "allow_flagship": true,
+                    "effort": "low",
+                    "engine_models": {
+                        "codex": "gpt-5-mini",
+                        "agy": "gemini-3.1-flash-lite"
+                    }
+                },
+                "reviewer": {
+                    "model": "",
+                    "allow_flagship": true,
+                    "effort": "low",
+                    "engine_models": {}
+                },
+                "automation_summarizer": {
+                    "model": "",
+                    "allow_flagship": false,
+                    "effort": "low",
+                    "engine_models": {}
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    let body = patched.json();
+    assert_eq!(body["model_tiering"]["planner"]["effort"], "low");
+    assert_eq!(
+        body["model_tiering"]["coder"]["engine_models"]["agy"],
+        "gemini-3.1-flash-lite"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn divider_heavy_and_chained_waiting_human_prompts_preserve_selector_and_emit_fresh_inbox() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-chain", "ChainProj", &repo).await;
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-chain",
+            "nickname": "ClaudeChain",
+            "engine": "claude_code",
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let bot_id = spawn.json()["id"].as_str().unwrap().to_string();
+
+    let divider = "─".repeat(135);
+    let prompt1 = format!(
+        "{divider}\r\nAuto mode couldn't check this action\r\n{divider}\r\n{divider}\r\n{divider}\r\n{divider}\r\n❯ No\r\n  Yes\r\n"
+    );
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(prompt1.into_bytes()));
+
+    let mut first_id = None;
+    for _ in 0..40 {
+        let inbox = http_req(
+            addr,
+            Method::GET,
+            "/api/v1/inbox?scope=user&project_id=proj-chain",
+            None,
+            None,
+        )
+        .await;
+        if let Some(item) = inbox.json().as_array().unwrap().iter().find(|i| {
+            let p: Value = serde_json::from_str(i["payload_json"].as_str().unwrap_or("{}")).unwrap_or_default();
+            i["status"] == "pending" && p["kind"] == "cli_prompt" && p["bot_id"] == bot_id
+        }) {
+            let p: Value = serde_json::from_str(item["payload_json"].as_str().unwrap()).unwrap();
+            assert!(
+                p["screen_tail"].as_str().unwrap().contains("❯ No"),
+                "divider lines must not truncate selector: {p}"
+            );
+            first_id = Some(item["id"].as_str().unwrap().to_string());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let first_id = first_id.expect("expected first cli_prompt inbox item");
+    let before = harness.pty().sent_bytes(&bot_id).len();
+    let approved = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{first_id}/resolve"),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text());
+    assert_eq!(
+        &harness.pty().sent_bytes(&bot_id)[before..],
+        b"\x1b[B\r",
+        "approving prompt with selector on No must send Down + Enter"
+    );
+
+    // Emit a second prompt WITHOUT leaving WaitingHuman (chained prompt case).
+    harness.pty().emit_output(
+        &bot_id,
+        PtyOutputMsg::Data(
+            b"\x1b[2J\x1b[HFile access: hot_context.md\r\nDo you want to proceed?\r\n> Yes\r\n  No\r\n"
+                .to_vec(),
+        ),
+    );
+    let mut second_id = None;
+    for _ in 0..40 {
+        let inbox = http_req(
+            addr,
+            Method::GET,
+            "/api/v1/inbox?scope=user&project_id=proj-chain",
+            None,
+            None,
+        )
+        .await;
+        if let Some(id) = inbox.json().as_array().unwrap().iter().find_map(|i| {
+            let p: Value = serde_json::from_str(i["payload_json"].as_str()?).ok()?;
+            (i["status"] == "pending"
+                && p["kind"] == "cli_prompt"
+                && p["bot_id"] == bot_id
+                && p["screen_tail"].as_str().unwrap_or("").contains("hot_context.md"))
+                .then(|| i["id"].as_str().unwrap().to_string())
+        }) {
+            second_id = Some(id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        second_id.is_some(),
+        "chained WaitingHuman prompt must emit a fresh pending cli_prompt inbox item"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn ansi_spinner_redraws_do_not_trigger_rotation_and_waiting_human_deduplicates_redraws() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-dedup", "DedupProj", &repo).await;
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-dedup",
+            "nickname": "CodexDedup",
+            "engine": "codex",
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let bot_id = spawn.json()["id"].as_str().unwrap().to_string();
+
+    // 1. Heavy ANSI/CSI/CR spinner redraw spam must NOT trigger premature context rotation.
+    let spinner_frame = "\r\x1b[2K⠋ Working (12s · esc to interrupt) — thinking...\x1b[?2026h\x1b[?2026l";
+    let spam = spinner_frame.repeat(5_000);
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(spam.into_bytes()));
+    harness.tick().await;
+    assert_eq!(
+        harness.pty().kills(&bot_id),
+        0,
+        "ANSI spinner redraw frames must not trigger context rotation"
+    );
+
+    // 2. Multiple redraw frames of one WaitingHuman modal emit exactly ONE pending cli_prompt item.
+    for i in 0..5 {
+        let frame = format!(
+            "\x1b[2J\x1b[HAllow command? ({i}s)\r\n> Yes\r\n  No\r\n"
+        );
+        harness
+            .pty()
+            .emit_output(&bot_id, PtyOutputMsg::Data(frame.into_bytes()));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let inbox = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=proj-dedup",
+        None,
+        None,
+    )
+    .await;
+    let pending_prompts: Vec<_> = inbox
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| {
+            let p: Value =
+                serde_json::from_str(i["payload_json"].as_str().unwrap_or("{}")).unwrap_or_default();
+            i["status"] == "pending" && p["kind"] == "cli_prompt" && p["bot_id"] == bot_id
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        pending_prompts.len(),
+        1,
+        "modal redraw frames must deduplicate to 1 pending cli_prompt item: {pending_prompts:?}"
+    );
+
+    // 3. Deliverable wakeup sent to bot inbox includes #main completion reply hint.
+    let resolve = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{}/resolve", pending_prompts[0]["id"].as_str().unwrap()),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(resolve.status, StatusCode::OK, "{}", resolve.text());
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\x1b[2J\x1b[H? for shortcuts\r\n".to_vec()));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let before_deliv = harness.pty().sent_bytes(&bot_id).len();
+    let deliv = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "target_bot_id": bot_id,
+            "project_id": "proj-dedup",
+            "category": "deliverable",
+            "payload_json": "{\"task\":\"t1\"}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(deliv.status, StatusCode::OK, "{}", deliv.text());
+    harness.tick().await;
+    let wake_bytes = String::from_utf8_lossy(&harness.pty().sent_bytes(&bot_id)[before_deliv..]).to_string();
+    assert!(
+        wake_bytes.contains("#main") && wake_bytes.contains("chat_post"),
+        "deliverable wakeup must remind bot to notify #main: {wake_bytes}"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_inbox_resolves_project_local_nickname_wakes_done_bot_and_uses_real_mcp_capability() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-nick", "NickProj", &repo).await;
+    let agy_spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-nick",
+            "nickname": "Allen",
+            "engine": "agy",
+            "role": "worker",
+            "mcp_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(agy_spawn.status, StatusCode::OK, "{}", agy_spawn.text());
+    let agy_id = agy_spawn.json()["id"].as_str().unwrap().to_string();
+
+    // Stop the AGY bot (Exited(0) -> Done).
+    harness.pty().emit_output(
+        &agy_id,
+        PtyOutputMsg::Exited(swarmoo_pty::PtyExitStatus {
+            code: 0,
+            signal: None,
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Address by case-insensitive project-local nickname "allen": must resolve canonical bot_id
+    // AND wake the Done bot automatically.
+    let inbox = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "target_bot_id": "allen",
+            "project_id": "proj-nick",
+            "category": "deliverable",
+            "payload_json": "{\"msg\":\"wake\"}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(inbox.status, StatusCode::OK, "{}", inbox.text());
+    assert_eq!(inbox.json()["target_bot_id"], agy_id);
+
+    // Tick dispatches the wakeup; AGY has effective_mcp=false so hints must NOT tell it to call MCP chat_post.
+    harness.tick().await;
+    let sent = String::from_utf8_lossy(&harness.pty().sent_bytes(&agy_id)).to_string();
+    assert!(sent.contains("wake"), "expected Done bot to wake and receive inbox item: {sent}");
+    assert!(
+        !sent.contains("MCP chat_post"),
+        "AGY (effective_mcp=false) must not receive misleading MCP chat_post hint: {sent}"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_rotation_tracks_ansi_scrollback_and_short_alt_screen_turn_completion() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let harness = DaemonHarness::start_with_options(
+        dir.path().to_path_buf(),
+        Arc::new(swarmoo_quota::OsProbeEnv),
+        Arc::new(swarmoo_tunnel::DefaultTunnelBackend),
+        swarmoo_daemon::DaemonOptions {
+            submit_delay: Duration::ZERO,
+            enable_os_inhibit: false,
+            context_budget_tokens: 400,
+            debug_api: DebugApiConfig::disabled(),
+            ..Default::default()
+        },
+    )
+    .await;
+    match harness
+        .request(IpcRequest::ProjectUpsert(swarmoo_core::ProjectSpec {
+            id: Some("proj-rot".into()),
+            name: "RotProj".into(),
+            primary_repo_path: repo,
+            readonly_repos: vec![],
+            safety_mode: swarmoo_core::SafetyMode::Tiered,
+            jrpg_theme: swarmoo_core::JrpgTheme::Office,
+            template_source: None,
+            config_json: None,
+        }))
+        .await
+    {
+        swarmoo_core::IpcResponse::Project(_) => {}
+        other => panic!("unexpected project response: {other:?}"),
+    }
+    let bot_id = match harness
+        .request(IpcRequest::BotSpawn(swarmoo_core::BotSpawnSpec {
+            id: None,
+            project_id: "proj-rot".into(),
+            nickname: Some("AnsiRot".into()),
+            avatar_id: None,
+            engine: swarmoo_core::EngineKind::ClaudeCode,
+            role: swarmoo_core::BotRole::Worker,
+            model_slot: swarmoo_core::ModelSlot::Coder,
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: true,
+            worktree_slug: None,
+            branch: None,
+        }))
+        .await
+    {
+        swarmoo_core::IpcResponse::Bot(b) => b.id,
+        other => panic!("unexpected bot response: {other:?}"),
+    };
+
+    // ANSI-styled lines scrolling off row 0 MUST accumulate semantic tokens and trigger rotation at >=60%.
+    let mut chunk = String::new();
+    for i in 0..80 {
+        chunk.push_str(&format!("\x1b[32msemantic output line {i:02}\x1b[0m\r\n"));
+    }
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(chunk.into_bytes()));
+    harness.tick().await;
+    assert!(
+        harness.pty().kills(&bot_id) >= 1,
+        "ANSI-styled scrolled output must trigger context rotation"
+    );
+
+    // Alt-screen short turn completion (Active -> Idle) accumulates tokens once without looping.
+    let bot2 = match harness
+        .request(IpcRequest::BotSpawn(swarmoo_core::BotSpawnSpec {
+            id: None,
+            project_id: "proj-rot".into(),
+            nickname: Some("AltRot".into()),
+            avatar_id: None,
+            engine: swarmoo_core::EngineKind::ClaudeCode,
+            role: swarmoo_core::BotRole::Worker,
+            model_slot: swarmoo_core::ModelSlot::Coder,
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: true,
+            worktree_slug: None,
+            branch: None,
+        }))
+        .await
+    {
+        swarmoo_core::IpcResponse::Bot(b) => b.id,
+        other => panic!("unexpected bot2 response: {other:?}"),
+    };
+    let active_alt = format!("\x1b[?1049h\x1b[H{}\r\nesc to interrupt", "z".repeat(1200));
+    harness
+        .pty()
+        .emit_output(&bot2, PtyOutputMsg::Data(active_alt.into_bytes()));
+    // While actively working, rotation must wait.
+    harness.tick().await;
+    assert_eq!(harness.pty().kills(&bot2), 0);
+    // Transitioning Active -> Idle settles active-screen chars once and rotates on tick.
+    harness
+        .pty()
+        .emit_output(&bot2, PtyOutputMsg::Data(b"\x1b[2J\x1b[H".to_vec()));
+    let done_alt = format!("{}\r\nshift+tab to cycle", "z".repeat(1200));
+    harness
+        .pty()
+        .emit_output(&bot2, PtyOutputMsg::Data(done_alt.into_bytes()));
+    harness.tick().await;
+    assert!(
+        harness.pty().kills(&bot2) >= 1,
+        "alt-screen Active -> Idle transition must account active-screen tokens once and rotate"
+    );
+
+    harness.shutdown().await;
+}

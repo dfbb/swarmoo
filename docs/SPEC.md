@@ -50,7 +50,7 @@ Developers running multiple local Coding CLIs (Claude Code, Codex, AGY, OpenCode
 20. As a Bot running inside any of the 6 CLIs, I want zero-intrusion `swarmoo` CLI subcommands (`inbox`, `bb`, `chat`, `status`, and `msg` shorthand) that auto-read `SWARMOO_BOT_ID` and `SWARMOO_PROJECT_ID`, so that I can coordinate without heavy prompt or tool overhead.
 21. As a Bot running in Bare Profile mode, I want an optional minimal stdio `swarmoo mcp` server exposing only 5–8 core collaboration tools, so that I get structured tool calls when needed without bloating context with dozens of schemas.
 22. As a developer, I want all Bot wakes and messages to travel through a single persistent, deduplicated, retry-capable `event_queue` that survives Daemon restarts and injects into PTYs via bracketed paste with a 300ms submit delay while refusing to type over `WaitingHuman` prompts, so that notifications are never lost or mangled.
-23. As a developer, I want three built-in Paseo orchestration templates (`Plan & Delegate`, `Lead + Sidekick`, `Executor + Advisor`) driven uniformly over Blackboard and Inbox across same-engine or mixed-engine teams, so that common delegation patterns work out of the box.
+23. As a developer, I want multi-role Bot creation (`Admin`, `Planner`, `Worker`, `Reviewer`) with automatic role defaults (`model_slot`, `bare_profile`, read-only permissions, and worktree isolation) driven uniformly over Blackboard and Inbox across same-engine or mixed-engine teams, so that Plan & Delegate, Lead + Sidekick, and Executor + Advisor workflows work naturally through standard Bot spawning.
 24. As a Bot or Admin, I want Blackboard entries namespaced by `Project`, `Swarm`, and `Bot` with server-issued canonical keys and atomic version-checked CAS updates that return the latest version on conflict, so that concurrent Bots never silently overwrite shared decisions.
 25. As a developer, I want a Kanban view backed directly by the Blackboard task table tracking task DAG dependencies, assignees, branches, PoW status, and review rounds, so that I can inspect execution progress without a separate task system.
 26. As a developer, I want each Worker task to execute in an isolated Git Worktree and branch while the primary repository remains clean/read-only for Admin viewing, so that parallel Workers never race on the working tree.
@@ -116,6 +116,8 @@ Developers running multiple local Coding CLIs (Claude Code, Codex, AGY, OpenCode
 ```rust
 pub enum BotRole { Human, Admin, Worker, Reviewer }
 
+pub enum BotRole { Human, Admin, Planner, Worker, Reviewer }
+
 pub enum BotState {
     Idle, Thinking, Coding, Running, Communicating,
     Reviewing, WaitingHuman, Done, Error, Sleeping,
@@ -124,8 +126,6 @@ pub enum BotState {
 pub enum SafetyMode { Tiered, Yolo }
 
 pub enum ModelSlot { Planner, Coder, Reviewer, AutomationSummarizer }
-
-pub enum PaseoMode { PlanAndDelegate, LeadSidekick, ExecutorAdvisor }
 
 pub const PRIORITY_HUMAN: i32 = 100;
 pub const PRIORITY_ADMIN: i32 = 50;
@@ -137,9 +137,9 @@ pub const PRIORITY_WORKER: i32 = 10;
   - **Soft-Preempt**: The Scheduler pauses lower-priority event dispatch to the targeted Bot and injects the Human instruction as soon as the Bot leaves transient atomic execution or becomes input-ready.
   - **Hard Interrupt**: Direct PTY input (`0x03` / `Ctrl+C`) bypasses the event queue and writes immediately to the Bot's PTY handle.
   - **Chat Routing**: Un-mentioned Human messages in Project Chat target the Project's resident Admin Bot; explicit `@<bot>` mentions route directly to the named Bot at `PRIORITY_HUMAN`.
-- **Anti-Theater Topology & Paseo Orchestration**:
-  - Default Project topology is **1 resident Admin Bot + ephemeral task-scoped Worker Bots** torn down upon acceptance.
-  - Built-in Paseo orchestration templates (`Plan & Delegate`, `Lead + Sidekick`, `Executor + Advisor`) are implemented purely as Scheduler + Blackboard + Inbox workflows regardless of whether participating Bots share an engine or span heterogeneous engines.
+- **Anti-Theater Topology & Unified 4-Role Bot Creation**:
+  - Default Project topology is **1 resident Admin Bot + role-specialized Bots (`Planner`, `Worker`, `Reviewer`)**, with ephemeral task-scoped `Worker` Bots torn down upon acceptance.
+  - Multi-role collaboration patterns (Plan & Delegate, Lead + Sidekick, Executor + Advisor) emerge directly from standard Bot creation defaults (`Admin`/`Planner` -> `ModelSlot::Planner`, full profile, primary repo; `Planner`/`Reviewer` -> read-only; `Worker` -> `ModelSlot::Coder`, bare profile, isolated worktree; `Reviewer` -> `ModelSlot::Reviewer`, bare profile) coordinated uniformly over Scheduler + Blackboard + Inbox.
 
 ### 3. Storage Module, Atomic CAS Blackboard & Durable Event Queue
 
@@ -263,7 +263,7 @@ write_allowlist: ["src/**", "tests/**", "docs/**"]
 To minimize seam proliferation, Swarmoo concentrates verification at **three high-level boundaries** — preferring one primary end-to-end daemon seam and reusing `3rd/dorat`'s existing tunnel seam:
 
 1. **Primary Seam — Daemon IPC Harness (`DaemonHarness` over Local IPC + Real SQLite WAL + Real Temp Git Repo)**:
-   - Drives the full Daemon (Scheduler, `group_commit` store, Blackboard CAS, Chat/Inbox routing, Paseo orchestrator, PoW/review gate, circuit breaker, 3-tier memory, prompt/template manager, cost ledger, Hot Handoff, Sleepytoken) through its real IPC command/event protocol.
+   - Drives the full Daemon (Scheduler, `group_commit` store, Blackboard CAS, Chat/Inbox routing, unified 4-role Bot creation, PoW/review gate, circuit breaker, 3-tier memory, prompt/template manager, cost ledger, Hot Handoff, Sleepytoken) through its real IPC command/event protocol.
    - Replaces only **three narrow external edges** at the bottom of the Daemon for deterministic speed:
      - *Fake CLI / Scripted PTY Edge*: lightweight deterministic script or fake transport emitting controlled OSC/screen output, tool commands, and error patterns.
      - *Clock & Quota Fixture Edge*: injectable clock + synthetic `.jsonl`/`.zst` rate-limit files, fake `agy usage --json` output, and local fixture stop/reset-card scripts.
@@ -282,7 +282,7 @@ To minimize seam proliferation, Swarmoo concentrates verification at **three hig
 ### Modules Tested & Required Behavioral Verification
 
 - **Storage & Blackboard (`swarmoo-store`) via Primary Seam**: Concurrent CAS writes verifying version increment on winner and conflict + latest snapshot on loser; `group_commit` durability under burst writes; FTS5 Warm memory recall; `event_queue` `dedup_key` idempotency, backoff retry, and seamless recovery across Daemon restart.
-- **Scheduler, Human Preemption & Anti-Theater (`swarmoo-daemon`) via Primary Seam**: Priority ordering (`Human 100 > Admin 50 > Worker 10`); Human soft-preemption delaying lower-priority dispatch; un-mentioned Chat -> Admin vs. `@Bot` direct routing; ephemeral Worker creation/teardown; Paseo 3-mode task execution.
+- **Scheduler, Human Preemption & Anti-Theater (`swarmoo-daemon`) via Primary Seam**: Priority ordering (`Human 100 > Admin 50 > Worker 10`); Human soft-preemption delaying lower-priority dispatch; un-mentioned Chat -> Admin vs. `@Bot` direct routing; unified 4-role (`Admin`/`Planner`/`Worker`/`Reviewer`) Bot defaults and ephemeral Worker teardown on acceptance.
 - **PoW Gate, Cross-Review & Circuit Breaker (`swarmoo-daemon`) via Primary Seam**: Rejection of `Done`/`Ready for Review` lacking PoW evidence; heterogeneous read-only reviewer rejecting findings without `file:line`; strict cap of 1 auto-rework round before Global User Inbox escalation; 3 consecutive identical errors / turn cap / timeout freezing Bot to `Error` with snapshot + Inbox `blocker`.
 - **CLI Adapter, Bare Profile & Worktree Gate (`swarmoo-cli-adapter`, `swarmoo-worktree`) via Black-Box Seam**: Exact Bare Profile argv/env disabling native multi-agent and user extensions for Tier-1/Tier-2 while keeping auth paths untouched; `workspace.yaml` `.env`/cache-link/allowlist enforcement; `-c core.fsmonitor=false -c core.hooksPath=/dev/null` hook blocking; `Tiered` vs. `Yolo` `PATH`/git shim pause/approve/reject; orphan background child process killed on Worktree teardown.
 - **Quota, Hot Handoff, Reset Hook & Sleepytoken (`swarmoo-quota`) via Primary Seam**: Fixture probing for Codex/Claude/AGY/Tier-2 + fail-closed stop hook; 4-slot tiering rejecting unapproved flagship automation; Hot Handoff checkpoint commit + `handoff.md` continuity onto same Worktree branch; reset-card hook trigger & cooldown; Sleepytoken OFF-by-default, `ideas::redact` scrubbing secrets, `<=2h` & `>=20%` trigger boundary, Tier-1 default filter, `sleepytoken/<date>-<idea>` branch delivery with PoW and no auto-push.

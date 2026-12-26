@@ -7,5 +7,6 @@ pub use detect::{
     EngineManifest, ManifestRule, RuleSource, StateDetector, load_embedded_manifest,
 };
 pub use profile::{
-    AdapterError, LaunchPlan, ProfileSpec, build_launch_plan, is_bare_profile_default,
+    AdapterError, CliCapabilities, LaunchPlan, ProfileSpec, build_launch_plan,
+    is_bare_profile_default,
 };

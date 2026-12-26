@@ -126,3 +126,132 @@ fn delivery_plan_guards_waiting_human_and_brackets_paste_with_300ms_enter() {
         }
     );
 }
+
+#[test]
+fn codex_startup_help_banner_is_detected_as_idle_not_thinking() {
+    let mut term = Terminal::new(100, 24, 100);
+    term.feed(
+        b">_ OpenAI Codex (v0.180.0)\r\n\
+          /model - choose what model and reasoning effort to use\r\n\
+          \xe2\x80\xba Ask Codex to do anything\r\n",
+    );
+    let detector = StateDetector::new(EngineKind::Codex);
+    assert_eq!(detector.detect_from_terminal(&term, &[]), BotState::Idle);
+}
+
+#[test]
+fn real_cli_screens_transition_cleanly_between_waiting_human_running_and_idle() {
+    // 1. Codex 0.180.0 folder trust dialog must be WaitingHuman, NOT Idle.
+    let mut codex_trust = Terminal::new(120, 36, 100);
+    codex_trust.feed(
+        "  Folder access\r\n  /tmp/proj\r\n  Trust this folder? Codex can read, edit, and run files here.\r\n\
+         \u{203a} 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n\
+         enter continue \u{00b7} esc back \u{00b7} \u{2303}c quit\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::Codex).detect_from_terminal(&codex_trust, &[]),
+        BotState::WaitingHuman
+    );
+
+    // 2. Claude after chat prompt containing `swarmoo msg` and returning to idle prompt -> Idle (not Communicating).
+    let mut claude_idle = Terminal::new(120, 36, 100);
+    claude_idle.feed(
+        "\u{276f} [Swarmoo Chat #main from Human]: @all hello\r\n\
+         (To reply in Project Chat, run: swarmoo msg \"<your reply>\")\r\n\
+         \u{23fa} Done!\r\n\
+         \u{276f}\r\n\
+         Sonnet 5.6 medium\r\n\
+         \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::ClaudeCode).detect_from_terminal(&claude_idle, &[]),
+        BotState::Idle
+    );
+
+    // 3. Claude active bash approval dialog -> WaitingHuman.
+    let mut claude_perm = Terminal::new(120, 36, 100);
+    claude_perm.feed(
+        "Auto mode couldn't check this action, so it needs your approval\r\n\
+         Do you want to proceed?\r\n\
+         \u{276f} No\r\n  Yes\r\n\
+         tab to amend \u{00b7} esc to cancel\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::ClaudeCode).detect_from_terminal(&claude_perm, &[]),
+        BotState::WaitingHuman
+    );
+
+    // 4. Codex idle after chat prompt containing `swarmoo msg` -> Idle (not Communicating).
+    let mut codex_idle = Terminal::new(120, 36, 100);
+    codex_idle.feed(
+        "\u{203a} [Swarmoo Chat #main from Human]: @all hi\r\n\
+         (To reply in Project Chat, run: swarmoo msg \"<your reply>\")\r\n\
+         \u{25b8} Worked for 5s\r\n\
+         \u{203a} Ask Codex to do anything\r\n\
+         \u{2190} for agents \u{00b7} ? for shortcuts\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::Codex).detect_from_terminal(&codex_idle, &[]),
+        BotState::Idle
+    );
+
+    // 5. Agy permission prompt -> WaitingHuman; running command -> Running; idle -> Idle.
+    let agy_det = StateDetector::new(EngineKind::Agy);
+    let mut agy_perm = Terminal::new(120, 36, 100);
+    agy_perm.feed(
+        "(To reply in Project Chat, run: swarmoo msg \"<your reply>\")\r\n\
+         Requesting permission for:\r\n  echo hi\r\n\
+         Run this command?\r\n> 1. Yes, run command\r\n\
+         esc to cancel  accept-edits \u{00b7} \u{2691} 1 needs you\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(agy_det.detect_from_terminal(&agy_perm, &[]), BotState::WaitingHuman);
+
+    let mut agy_run = Terminal::new(120, 36, 100);
+    agy_run.feed(
+        "(To reply in Project Chat, run: swarmoo msg \"<your reply>\")\r\n\
+         \u{28ff} Running command...\r\n\
+         esc to cancel   accept-edits\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(agy_det.detect_from_terminal(&agy_run, &[]), BotState::Running);
+
+    let mut agy_idle = Terminal::new(120, 36, 100);
+    agy_idle.feed(
+        "(To reply in Project Chat, run: swarmoo msg \"<your reply>\")\r\n\
+         > \r\n\
+         ? for shortcuts   accept-edits\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(agy_det.detect_from_terminal(&agy_idle, &[]), BotState::Idle);
+
+    // 6. Active running CLI whose command output prints `error:` must stay Running, not flip to Error.
+    let mut claude_running_with_err = Terminal::new(120, 36, 100);
+    claude_running_with_err.feed(
+        "  swift test output: error: expected 1 got 2\r\n\
+         \u{25cf} Zigzagging... (15s)\r\n\
+         \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle) \u{00b7} esc to interrupt\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::ClaudeCode)
+            .detect_from_terminal(&claude_running_with_err, &[]),
+        BotState::Running
+    );
+
+    // 7. Codex MCP approval prompt (`enter to submit | esc to cancel`) -> WaitingHuman.
+    let mut codex_mcp_perm = Terminal::new(120, 36, 100);
+    codex_mcp_perm.feed(
+        "\u{203a} 1. Allow   Run the tool and continue\r\n\
+         enter to submit | esc to cancel\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::Codex).detect_from_terminal(&codex_mcp_perm, &[]),
+        BotState::WaitingHuman
+    );
+}

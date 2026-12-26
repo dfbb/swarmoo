@@ -13,7 +13,15 @@ id = "permission_or_question"
 state = "waiting_human"
 priority = 1000
 source = "bottom"
-regex = ['(?i)(tab amend|esc skip|enter confirm|do you trust the contents of this project\?|\[y/n\])']
+regex = ['(?i)(requesting permission for:|run this command\?|allow access to this file\?|tab amend|esc skip|enter confirm|do you trust the contents of this project\?|⚑\s*\d+\s+needs you|\[y/n\])']
+
+[[rules]]
+id = "idle_prompt"
+state = "idle"
+priority = 920
+source = "bottom"
+regex = ['(?i)\? for shortcuts']
+not_regex = ['(?i)(esc to cancel|requesting permission for:|run this command\?|allow access to this file\?|do you trust the contents of this project\?|tab amend|needs you|\[y/n\])']
 
 [[rules]]
 id = "error_state"
@@ -21,6 +29,7 @@ state = "error"
 priority = 900
 source = "bottom"
 regex = ['(?i)(error:|rate limit|quota exceeded|fatal:)']
+not_regex = ['(?i)(esc to cancel)']
 
 [[rules]]
 id = "sleeping_state"
@@ -40,15 +49,15 @@ regex = ['(?i)(\[done\]|task complete)']
 id = "reviewing_state"
 state = "reviewing"
 priority = 700
-source = "screen"
-regex = ['(?i)(reviewing diff|file:line)']
+source = "bottom"
+regex = ['(?i)(reviewing diff)']
 
 [[rules]]
 id = "communicating_state"
 state = "communicating"
 priority = 650
-source = "screen"
-regex = ['(?i)(\[communicating\]|posted to inbox|swarmoo (inbox|chat|msg))']
+source = "bottom"
+regex = ['(?i)(\[communicating\]|posted to inbox)']
 
 [[rules]]
 id = "coding_state"
@@ -62,7 +71,7 @@ id = "running_state"
 state = "running"
 priority = 550
 source = "bottom"
-regex = ['(?i)(esc to cancel|running cargo|running tests)']
+regex = ['(?i)(esc to cancel|running command|running cargo|running tests|running swift)']
 
 [[rules]]
 id = "thinking_spinner"

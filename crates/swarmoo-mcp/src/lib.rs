@@ -3,14 +3,15 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swarmoo_core::{
-    InboxCategory, InboxNew, InboxScope, IpcClient, IpcRequest, IpcResponse, PRIORITY_WORKER,
-    PowEvidence, SwarmooPaths,
+    BotRole, BotSpawnSpec, EngineKind, InboxCategory, InboxNew, InboxScope, IpcClient, IpcRequest,
+    IpcResponse, ModelSlot, PRIORITY_WORKER, PowEvidence, SafetyMode, SwarmooPaths, TaskSpec,
+    TaskStatus,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-pub const TOOL_NAMES: [&str; 7] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "bb_get",
     "bb_cas_set",
     "bb_search",
@@ -18,6 +19,11 @@ pub const TOOL_NAMES: [&str; 7] = [
     "inbox_ack",
     "chat_post",
     "task_submit_pow",
+    "bot_list",
+    "bot_spawn",
+    "task_create",
+    "task_list",
+    "task_review",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +188,78 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["task_id", "pow"]
             }
+        },
+        {
+            "name": "bot_list",
+            "description": "List bots in the current or specified project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "bot_spawn",
+            "description": "Spawn a new bot in the current or specified project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "engine": { "type": "string" },
+                    "role": { "type": "string" },
+                    "nickname": { "type": "string" },
+                    "model_slot": { "type": "string" },
+                    "safety_mode": { "type": "string" },
+                    "mcp_enabled": { "type": "boolean" },
+                    "bare_profile": { "type": "boolean" },
+                    "worktree_slug": { "type": "string" },
+                    "branch": { "type": "string" }
+                },
+                "required": ["engine"]
+            }
+        },
+        {
+            "name": "task_create",
+            "description": "Create or update a Blackboard task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "swarm_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "deps": { "type": "array", "items": { "type": "string" } },
+                    "assignee_bot_id": { "type": "string" },
+                    "reviewer_bot_id": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "status": { "type": "string" }
+                },
+                "required": ["title"]
+            }
+        },
+        {
+            "name": "task_list",
+            "description": "List Blackboard tasks in the current or specified project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "task_review",
+            "description": "Submit a review verdict for a Blackboard task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "approved": { "type": "boolean" },
+                    "findings": { "type": "string" }
+                },
+                "required": ["task_id", "approved", "findings"]
+            }
         }
     ])
 }
@@ -260,12 +338,43 @@ async fn handle_tool_call(id: Value, params: Value, ctx: &McpContext) -> Value {
     };
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+    let filter_project = match name {
+        "bot_list" | "task_list" => {
+            let a: ProjectFilterArgs = match parse_args(args.clone()) {
+                Ok(v) => v,
+                Err(msg) => return rpc_error(id, -32602, msg),
+            };
+            Some(a.project_id.or_else(|| ctx.project_id.clone()))
+        }
+        _ => None,
+    };
+
     let ipc_req = match build_ipc_request(name, args, ctx) {
         Ok(req) => req,
         Err(msg) => return rpc_error(id, -32602, msg),
     };
 
     let result = match IpcClient::request(&ctx.socket_path, &ipc_req).await {
+        Ok(IpcResponse::Snapshot(snap)) if filter_project.is_some() => {
+            let pid = filter_project.flatten();
+            let val = if name == "bot_list" {
+                let bots: Vec<_> = snap
+                    .bots
+                    .into_iter()
+                    .filter(|b| pid.as_deref().is_none_or(|p| b.project_id == p))
+                    .collect();
+                serde_json::to_value(bots).unwrap_or(Value::Array(vec![]))
+            } else {
+                let tasks: Vec<_> = snap
+                    .tasks
+                    .into_iter()
+                    .filter(|t| pid.as_deref().is_none_or(|p| t.project_id == p))
+                    .collect();
+                serde_json::to_value(tasks).unwrap_or(Value::Array(vec![]))
+            };
+            let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+            tool_result(text, false)
+        }
         Ok(IpcResponse::CasConflict {
             current_version,
             current_value_json,
@@ -399,6 +508,56 @@ fn build_ipc_request(tool: &str, args: Value, ctx: &McpContext) -> Result<IpcReq
                 pow: a.pow,
             })
         }
+        "bot_list" | "task_list" => Ok(IpcRequest::GetSnapshot),
+        "bot_spawn" => {
+            let a: BotSpawnArgs = parse_args(args)?;
+            let project_id = a
+                .project_id
+                .or_else(|| ctx.project_id.clone())
+                .ok_or_else(|| "missing project_id and SWARMOO_PROJECT_ID is unset".to_string())?;
+            let role = a.role.unwrap_or(BotRole::Worker);
+            Ok(IpcRequest::BotSpawn(BotSpawnSpec {
+                id: None,
+                project_id,
+                nickname: a.nickname,
+                avatar_id: None,
+                engine: a.engine,
+                role,
+                model_slot: a.model_slot.unwrap_or_else(|| role.default_model_slot()),
+                safety_mode: a.safety_mode,
+                account_profile: None,
+                mcp_enabled: a.mcp_enabled.unwrap_or(true),
+                bare_profile: a.bare_profile.unwrap_or_else(|| role.default_bare_profile()),
+                worktree_slug: a.worktree_slug,
+                branch: a.branch,
+            }))
+        }
+        "task_create" => {
+            let a: TaskCreateArgs = parse_args(args)?;
+            let project_id = a
+                .project_id
+                .or_else(|| ctx.project_id.clone())
+                .ok_or_else(|| "missing project_id and SWARMOO_PROJECT_ID is unset".to_string())?;
+            Ok(IpcRequest::TaskUpsert(TaskSpec {
+                id: a.id,
+                project_id,
+                swarm_id: a.swarm_id,
+                title: a.title,
+                deps: a.deps.unwrap_or_default(),
+                assignee_bot_id: a.assignee_bot_id,
+                reviewer_bot_id: a.reviewer_bot_id,
+                branch: a.branch,
+                status: a.status,
+            }))
+        }
+        "task_review" => {
+            let a: TaskReviewArgs = parse_args(args)?;
+            Ok(IpcRequest::TaskReviewVerdict {
+                task_id: a.task_id,
+                approved: a.approved,
+                findings: a.findings,
+            })
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -486,4 +645,43 @@ struct ChatPostArgs {
 struct TaskSubmitPowArgs {
     task_id: String,
     pow: PowEvidence,
+}
+
+#[derive(Deserialize)]
+struct ProjectFilterArgs {
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BotSpawnArgs {
+    project_id: Option<String>,
+    engine: EngineKind,
+    role: Option<BotRole>,
+    nickname: Option<String>,
+    model_slot: Option<ModelSlot>,
+    safety_mode: Option<SafetyMode>,
+    mcp_enabled: Option<bool>,
+    bare_profile: Option<bool>,
+    worktree_slug: Option<String>,
+    branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TaskCreateArgs {
+    id: Option<String>,
+    project_id: Option<String>,
+    swarm_id: Option<String>,
+    title: String,
+    deps: Option<Vec<String>>,
+    assignee_bot_id: Option<String>,
+    reviewer_bot_id: Option<String>,
+    branch: Option<String>,
+    status: Option<TaskStatus>,
+}
+
+#[derive(Deserialize)]
+struct TaskReviewArgs {
+    task_id: String,
+    approved: bool,
+    findings: String,
 }

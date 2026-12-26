@@ -175,8 +175,14 @@ fn parse_git_invocation(args: &[String]) -> GitInvocation<'_> {
 }
 
 fn is_blocked_git_config(kv: &str) -> bool {
-    let key = kv.split('=').next().unwrap_or(kv).trim().to_ascii_lowercase();
-    matches!(key.as_str(), "core.fsmonitor" | "core.hookspath")
+    let mut parts = kv.splitn(2, '=');
+    let key = parts.next().unwrap_or(kv).trim().to_ascii_lowercase();
+    let val = parts.next().map(|v| v.trim().to_ascii_lowercase());
+    match key.as_str() {
+        "core.hookspath" => !matches!(val.as_deref(), Some("" | "/dev/null" | "nul")),
+        "core.fsmonitor" => !matches!(val.as_deref(), Some("" | "false" | "0" | "no")),
+        _ => false,
+    }
 }
 
 fn evaluate_git_readonly(parsed: &GitInvocation<'_>, extra_args: Vec<String>) -> CommandVerdict {
@@ -366,6 +372,10 @@ fn evaluate_non_git_tiered(ctx: &CommandContext<'_>, tool: &str, args: &[String]
     }
     if matches!(tool, "rm" | "rmdir" | "unlink") {
         let mut after_double_dash = false;
+        let is_recursive = args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+            a == "--recursive"
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))
+        });
         for arg in args {
             if !after_double_dash && arg == "--" {
                 after_double_dash = true;
@@ -374,7 +384,8 @@ fn evaluate_non_git_tiered(ctx: &CommandContext<'_>, tool: &str, args: &[String]
             if !after_double_dash && arg.starts_with('-') {
                 continue;
             }
-            if !is_path_inside_worktree(ctx.worktree_root, ctx.cwd, arg) {
+            let allow_temp = !is_recursive && is_path_inside_temp_dir(ctx.cwd, arg);
+            if !is_path_inside_worktree(ctx.worktree_root, ctx.cwd, arg) && !allow_temp {
                 return CommandVerdict::ApprovalRequired {
                     reason: format!(
                         "{tool} target '{arg}' escapes worktree root '{}'",
@@ -422,6 +433,22 @@ fn is_primary_branch(branch: &str, configured: Option<&str>) -> bool {
         return true;
     }
     configured.is_some_and(|p| p == normalized)
+}
+
+fn is_path_inside_temp_dir(cwd: &Path, raw_target: &str) -> bool {
+    let tmp = std::env::temp_dir();
+    if is_path_inside_worktree(&tmp, cwd, raw_target) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if is_path_inside_worktree(Path::new("/tmp"), cwd, raw_target)
+            || is_path_inside_worktree(Path::new("/private/tmp"), cwd, raw_target)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_path_inside_worktree(worktree_root: &Path, cwd: &Path, raw_target: &str) -> bool {

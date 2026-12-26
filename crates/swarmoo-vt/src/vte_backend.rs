@@ -76,6 +76,7 @@ struct GridState {
     rows: usize,
     max_scrollback: usize,
     scrollback: VecDeque<Line>,
+    committed_scrollback_chars: usize,
     active: Vec<Line>,
     alt: Option<Vec<Line>>,
     saved_primary_cursor: Option<SavedCursor>,
@@ -98,6 +99,7 @@ struct GridState {
     mouse_sgr: bool,
     title: String,
     osc_events: Vec<OscEvent>,
+    responses: Vec<Vec<u8>>,
     dirty_full: bool,
     dirty_rows: Vec<bool>,
 }
@@ -119,6 +121,7 @@ impl GridState {
             rows: rows_n,
             max_scrollback,
             scrollback: VecDeque::new(),
+            committed_scrollback_chars: 0,
             active: (0..rows_n).map(|_| Line::blank(cols_n)).collect(),
             alt: None,
             saved_primary_cursor: None,
@@ -141,6 +144,7 @@ impl GridState {
             mouse_sgr: false,
             title: String::new(),
             osc_events: Vec::new(),
+            responses: Vec::new(),
             dirty_full: true,
             dirty_rows: vec![true; rows_n],
         }
@@ -186,7 +190,20 @@ impl GridState {
     }
 
     fn push_scrollback(&mut self, line: Line) {
-        if self.alt.is_some() || self.max_scrollback == 0 {
+        if self.alt.is_some() {
+            return;
+        }
+        let end = line
+            .cells
+            .iter()
+            .rposition(|c| c.ch != ' ')
+            .map_or(0, |i| i + 1);
+        let chars = line.cells[..end]
+            .iter()
+            .filter(|c| c.span > 0)
+            .count();
+        self.committed_scrollback_chars = self.committed_scrollback_chars.saturating_add(chars);
+        if self.max_scrollback == 0 {
             return;
         }
         if self.scrollback.len() == self.max_scrollback {
@@ -522,7 +539,57 @@ impl Perform for GridState {
                         self.set_private_mode(mode, enabled);
                     }
                 }
+            } else if action == 'u' {
+                // Kitty keyboard protocol query (`CSI ? u`) -> report level 0.
+                self.responses.push(b"\x1b[?0u".to_vec());
+            } else if action == 'n' {
+                let code = nth(0, 0);
+                if code == 6 {
+                    self.responses
+                        .push(format!("\x1b[?{};{}R", self.row + 1, self.col + 1).into_bytes());
+                }
             }
+            return;
+        }
+
+        if intermediates == b"?$" && action == 'p' {
+            // DECRQM private mode query (`CSI ? Pm $ p`).
+            let mode = nth(0, 0);
+            let status = match mode {
+                1 => if self.app_cursor { 1 } else { 2 },
+                25 => if self.cursor_visible { 1 } else { 2 },
+                1000 | 1002 | 1003 => if self.mouse_tracking { 1 } else { 2 },
+                1006 => if self.mouse_sgr { 1 } else { 2 },
+                1049 => if self.alt.is_some() { 1 } else { 2 },
+                2004 => if self.bracketed_paste { 1 } else { 2 },
+                2026 => 2,
+                _ => 0,
+            };
+            self.responses
+                .push(format!("\x1b[?{mode};{status}$y").into_bytes());
+            return;
+        }
+
+        if intermediates == b"$" && action == 'p' {
+            // DECRQM ANSI mode query (`CSI Pm $ p`).
+            let mode = nth(0, 0);
+            self.responses
+                .push(format!("\x1b[{mode};2$y").into_bytes());
+            return;
+        }
+
+        if intermediates == b">" {
+            if action == 'c' {
+                // Secondary DA (`CSI > c`).
+                self.responses.push(b"\x1b[>1;10;0c".to_vec());
+            }
+            // Ignore Kitty keyboard push (`CSI > ... u`) and XTMODKEYS (`CSI > ... m`)
+            // so they never fall through into cursor restore (`CSI u`) or SGR (`CSI m`).
+            return;
+        }
+
+        if intermediates == b"<" || intermediates == b"=" {
+            // Ignore Kitty keyboard pop (`CSI < u`) and tertiary DA (`CSI = c`).
             return;
         }
 
@@ -633,6 +700,20 @@ impl Perform for GridState {
                     self.mark_row_dirty(row);
                 }
             }
+            'c' => {
+                // Primary Device Attributes (`CSI c` / `CSI 0 c`).
+                if nth(0, 0) == 0 {
+                    self.responses.push(b"\x1b[?62;22c".to_vec());
+                }
+            }
+            'n' => {
+                match nth(0, 0) {
+                    5 => self.responses.push(b"\x1b[0n".to_vec()),
+                    6 => self.responses
+                        .push(format!("\x1b[{};{}R", self.row + 1, self.col + 1).into_bytes()),
+                    _ => {}
+                }
+            }
             'm' => self.apply_sgr(params),
             'r' => {
                 let top = nth(0, 1).saturating_sub(1).min(self.rows.saturating_sub(1));
@@ -673,6 +754,14 @@ impl Perform for GridState {
             }
             "7" => self.osc_events.push(OscEvent::Cwd(payload)),
             "9" | "777" => self.osc_events.push(OscEvent::Notification(payload)),
+            "10" if payload == "?" => {
+                self.responses
+                    .push(b"\x1b]10;rgb:e6e6/eded/f3f3\x07".to_vec());
+            }
+            "11" if payload == "?" => {
+                self.responses
+                    .push(b"\x1b]11;rgb:1111/1414/1b1b\x07".to_vec());
+            }
             "133" => self.osc_events.push(OscEvent::SemanticPrompt(payload)),
             _ => {}
         }
@@ -770,8 +859,18 @@ impl Terminal {
         }
         while self.state.active.len() > rows_n {
             if self.state.alt.is_none() {
-                let removed = self.state.active.remove(0);
-                self.state.push_scrollback(removed);
+                let last_is_blank = self.state.active.last().is_some_and(|line| {
+                    line.cells
+                        .iter()
+                        .all(|c| c.ch == ' ' && c.bg.is_none() && c.flags == CellFlags::default())
+                });
+                if last_is_blank && self.state.active.len() > self.state.row + 1 {
+                    self.state.active.pop();
+                } else {
+                    let removed = self.state.active.remove(0);
+                    self.state.push_scrollback(removed);
+                    self.state.row = self.state.row.saturating_sub(1);
+                }
             } else {
                 self.state.active.pop();
             }
@@ -819,6 +918,10 @@ impl Terminal {
         std::mem::take(&mut self.state.osc_events)
     }
 
+    pub fn drain_responses(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.state.responses)
+    }
+
     pub fn application_cursor_keys(&self) -> bool {
         self.state.app_cursor
     }
@@ -837,6 +940,10 @@ impl Terminal {
 
     pub fn is_alt_screen(&self) -> bool {
         self.state.alt.is_some()
+    }
+
+    pub fn drain_committed_scrollback_chars(&mut self) -> usize {
+        std::mem::take(&mut self.state.committed_scrollback_chars)
     }
 
     fn viewport_top_abs(&self) -> usize {
@@ -960,6 +1067,10 @@ impl Terminal {
         }
     }
 
+    pub fn cursor_pos(&self) -> (u16, u16) {
+        (self.state.col as u16, self.state.row as u16)
+    }
+
     pub fn format_plain_active_screen(&self) -> String {
         let mut out = Vec::with_capacity(self.state.rows);
         for line in &self.state.active {
@@ -972,6 +1083,28 @@ impl Terminal {
             out.push(s.trim_end().to_string());
         }
         out.join("\n")
+    }
+
+    pub fn format_plain_tail(&self, tail_lines: usize) -> Vec<String> {
+        let total = self.state.total_lines();
+        let count = tail_lines.min(total);
+        let start = total.saturating_sub(count);
+        let mut out = Vec::with_capacity(count);
+        for abs_row in start..total {
+            if let Some(line) = self.state.line_at(abs_row) {
+                let mut s = String::with_capacity(self.state.cols);
+                for cell in &line.cells {
+                    if cell.span > 0 {
+                        s.push(cell.ch);
+                    }
+                }
+                out.push(s.trim_end().to_string());
+            }
+        }
+        while out.last().is_some_and(|l| l.is_empty()) && out.len() > 1 {
+            out.pop();
+        }
+        out
     }
 
     pub fn format_vt_replay(&self) -> Vec<u8> {

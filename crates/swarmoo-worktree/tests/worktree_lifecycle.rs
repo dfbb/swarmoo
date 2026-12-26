@@ -192,3 +192,70 @@ fn safe_git_command_neutralizes_malicious_pre_commit_hook() {
     assert!(!status.success());
     assert!(marker.exists());
 }
+
+#[test]
+fn merge_branch_merges_worker_commits_and_aborts_cleanly_on_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let paths = SwarmooPaths::from_home(tmp.path().join("swarmoo"));
+    let mgr = WorktreeManager::new(paths);
+
+    // 1. Worker branch with a clean commit merges into main.
+    let wt = mgr
+        .create(&WorktreeCreateOptions {
+            project_id: "proj-merge".into(),
+            slug: "feat-clean".into(),
+            primary_repo: repo.clone(),
+            branch: Some("swarm/feat-clean".into()),
+            base_ref: "HEAD".into(),
+        })
+        .unwrap();
+    fs::write(wt.path.join("feature.txt"), "hello from worker\n").unwrap();
+    git(&wt.path, &["add", "feature.txt"]);
+    git(&wt.path, &["commit", "-m", "feat: add feature.txt"]);
+
+    let merged = mgr
+        .merge_branch(&repo, "swarm/feat-clean", "Merge feat-clean")
+        .unwrap();
+    assert!(merged);
+    assert_eq!(
+        fs::read_to_string(repo.join("feature.txt")).unwrap(),
+        "hello from worker\n"
+    );
+
+    // Re-merging already merged branch is a no-op (Ok(false)).
+    assert!(!mgr.merge_branch(&repo, "swarm/feat-clean", "Merge again").unwrap());
+    mgr.teardown(&repo, &wt.path, true).unwrap();
+
+    // 2. Conflicting branch returns MergeConflict and leaves primary repo clean.
+    let wt2 = mgr
+        .create(&WorktreeCreateOptions {
+            project_id: "proj-merge".into(),
+            slug: "feat-conflict".into(),
+            primary_repo: repo.clone(),
+            branch: Some("swarm/feat-conflict".into()),
+            base_ref: "HEAD".into(),
+        })
+        .unwrap();
+    fs::write(wt2.path.join("feature.txt"), "worker version\n").unwrap();
+    git(&wt2.path, &["add", "feature.txt"]);
+    git(&wt2.path, &["commit", "-m", "worker edit"]);
+
+    fs::write(repo.join("feature.txt"), "main version\n").unwrap();
+    git(&repo, &["add", "feature.txt"]);
+    git(&repo, &["commit", "-m", "main edit"]);
+
+    let err = mgr
+        .merge_branch(&repo, "swarm/feat-conflict", "Merge conflict")
+        .unwrap_err();
+    assert!(matches!(err, WorktreeError::MergeConflict(_)), "got {err:?}");
+    // Primary repo must remain clean (merge aborted).
+    assert_eq!(
+        fs::read_to_string(repo.join("feature.txt")).unwrap(),
+        "main version\n"
+    );
+    assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
+    mgr.teardown(&repo, &wt2.path, true).unwrap();
+}

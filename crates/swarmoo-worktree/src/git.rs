@@ -135,6 +135,51 @@ impl WorktreeManager {
         Ok(())
     }
 
+    /// Merges a worker branch into the primary repository's current HEAD.
+    /// Returns `Ok(true)` if new commits were merged, `Ok(false)` if the branch
+    /// had no commits ahead of HEAD, or `Err(WorktreeError::MergeConflict)` after
+    /// aborting cleanly on conflict.
+    pub fn merge_branch(
+        &self,
+        primary_repo: &Path,
+        branch: &str,
+        commit_msg: &str,
+    ) -> Result<bool, WorktreeError> {
+        let branch = branch.trim();
+        if branch.is_empty() || branch == "HEAD" {
+            return Ok(false);
+        }
+        if !local_branch_exists(primary_repo, branch)? {
+            return Ok(false);
+        }
+        let head_branch = run_git(Some(primary_repo), &["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if head_branch.as_deref() == Some(branch) {
+            return Ok(false);
+        }
+        let range = format!("HEAD..{branch}");
+        let ahead = run_git(Some(primary_repo), &["rev-list", "--count", &range])?;
+        let count: usize = String::from_utf8_lossy(&ahead.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if count == 0 {
+            return Ok(false);
+        }
+        match run_git(
+            Some(primary_repo),
+            &["merge", "--no-ff", "--no-edit", "-m", commit_msg, branch],
+        ) {
+            Ok(_) => Ok(true),
+            Err(WorktreeError::Git(msg)) => {
+                let _ = run_git(Some(primary_repo), &["merge", "--abort"]);
+                Err(WorktreeError::MergeConflict(msg))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub fn teardown(
         &self,
         primary_repo: &Path,

@@ -4,16 +4,17 @@ use std::time::{Duration, Instant};
 use swarmoo_core::{
     BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, ConfigPatch,
     CustomLlmApiConfig, EngineKind, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent,
-    IpcFrame, IpcListener, IpcRequest, IpcResponse, JrpgTheme, Locale, ModelSlot, PaseoMode,
+    IpcFrame, IpcListener, IpcRequest, IpcResponse, JrpgTheme, Locale, ModelSlot,
     PowCommandResult, PowEvidence, Project, ProjectSpec, ResetCardHookConfig, SafetyMode,
     SleepytokenConfig, SleepytokenSourcesConfig, TaskSpec, TaskStatus, WorkspaceSnapshot,
     read_frame, write_frame,
 };
 use swarmoo_gui::assets::{
-    BOT_SPRITE_H, BOT_SPRITE_W, BUBBLE_H, BUBBLE_W, BubbleKind, HUMAN_SPRITE_H, HUMAN_SPRITE_W,
-    JETBRAINS_MONO_BOLD, JETBRAINS_MONO_REGULAR, SpriteAtlas, THEME_BG_H, THEME_BG_W,
+    BOT_SPRITE_H, BOT_SPRITE_W, BUBBLE_H, BUBBLE_W, BubbleKind, EXPRESSION_ICON_H,
+    EXPRESSION_ICON_W, HUMAN_SPRITE_H, HUMAN_SPRITE_W, JETBRAINS_MONO_BOLD,
+    JETBRAINS_MONO_REGULAR, SpriteAtlas, THEME_BG_H, THEME_BG_W,
 };
-use swarmoo_gui::controller::{CloseAction, GuiController, NavTab};
+use swarmoo_gui::controller::{CloseAction, GuiController, NavTab, SettingsSubTab};
 use swarmoo_gui::ipc_bridge::{BridgeMessage, IpcBridge};
 use swarmoo_gui::jrpg::{BubbleMessage, MapHit, MapRect, build_map_layout, hit_test_map};
 use swarmoo_gui::terminal::{DEFAULT_MAX_SCROLLBACK, TerminalCanvasState};
@@ -96,6 +97,16 @@ fn embedded_fonts_and_zlib_bgra8_atlas_decode_deterministically() {
         }
     }
 
+    // Every BotState has a distinct, non-empty Dragon Quest expression icon.
+    let mut seen_expressions = Vec::new();
+    for state in ALL_STATES {
+        let e = atlas.region_bgra(atlas.expression_icon(state));
+        assert_eq!(e.len(), (EXPRESSION_ICON_W * EXPRESSION_ICON_H * 4) as usize);
+        assert!(e.iter().any(|&v| v != 0));
+        assert!(!seen_expressions.contains(&e));
+        seen_expressions.push(e);
+    }
+
     // Every flying message bubble kind is distinct and non-empty.
     let mut seen_bubbles = Vec::new();
     for kind in ALL_BUBBLES {
@@ -165,6 +176,7 @@ fn jrpg_map_binds_all_states_and_themes_and_hit_tests_bots_and_bubbles() {
         let mut regions = Vec::new();
         for (i, placed) in layout_f0.bots.iter().enumerate() {
             assert_eq!(placed.sprite, atlas.bot_sprite(theme, ALL_STATES[i], 0));
+            assert_eq!(placed.expression, atlas.expression_icon(ALL_STATES[i]));
             assert_eq!(
                 layout_f1.bots[i].sprite,
                 atlas.bot_sprite(theme, ALL_STATES[i], 1)
@@ -196,6 +208,11 @@ fn jrpg_map_binds_all_states_and_themes_and_hit_tests_bots_and_bubbles() {
 
         // Clicking empty top-left corner returns None.
         assert_eq!(hit_test_map(&layout_f0, 1.0, 1.0), None);
+
+        // Active bots animate position across ticks while stopped bots stay still.
+        let layout_f5 = build_map_layout(theme, viewport, &bots, &bubbles, Some("bot-2"), 5);
+        assert_ne!(layout_f0.bots[2].rect.x, layout_f5.bots[2].rect.x);
+        assert_eq!(layout_f0.bots[7].rect.x, layout_f5.bots[7].rect.x);
     }
 }
 
@@ -395,7 +412,7 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
     assert_eq!(columns.ready_for_review.len(), 1);
     assert_eq!(columns.ready_for_review[0].id, "t-2");
 
-    // Project / Paseo / Template actions emit exact locked variants.
+    // Project / Template actions emit exact locked variants; Prompts/Quota/Remote live inside Settings.
     let proj_spec = ProjectSpec {
         id: Some("proj-2".into()),
         name: "Demo".into(),
@@ -407,7 +424,9 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
         config_json: None,
     };
     ctrl.upsert_project(proj_spec.clone());
-    ctrl.start_paseo("proj-1", PaseoMode::PlanAndDelegate, "ship v1");
+    ctrl.on_tab_selected(NavTab::Settings);
+    ctrl.on_settings_subtab(SettingsSubTab::Prompts);
+    assert_eq!(ctrl.settings_subtab, SettingsSubTab::Prompts);
     ctrl.export_template("proj-1", PathBuf::from("/tmp/tpl.zip"));
     ctrl.import_template(PathBuf::from("/tmp/tpl.zip"), PathBuf::from("/tmp/repo2"));
 
@@ -540,11 +559,6 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
     let sent = ctrl.drain_requests();
     assert!(!sent.iter().any(|r| matches!(r, IpcRequest::DaemonStop)));
     assert!(sent.contains(&IpcRequest::ProjectUpsert(proj_spec)));
-    assert!(sent.contains(&IpcRequest::PaseoStart {
-        project_id: "proj-1".into(),
-        mode: PaseoMode::PlanAndDelegate,
-        goal: "ship v1".into(),
-    }));
     assert!(sent.contains(&IpcRequest::TemplateExport {
         project_id: "proj-1".into(),
         dest: PathBuf::from("/tmp/tpl.zip"),
@@ -960,4 +974,22 @@ fn headless_gui_controller_handles_typed_responses_drafts_cascades_and_terminal_
         },
     );
     assert_eq!(ctrl.drafts.prompt_backup_name, "prompts-123.zip");
+}
+
+#[test]
+fn quick_spawn_bot_inherits_project_safety_mode_and_enables_mcp() {
+    let mut ctrl = GuiController::new();
+    assert!(ctrl.drafts.bot_mcp);
+    let _ = ctrl.drain_requests();
+    ctrl.quick_spawn_bot("proj-yolo", EngineKind::Codex, BotRole::Worker, ModelSlot::Coder);
+    let reqs = ctrl.drain_requests();
+    let spawn = reqs
+        .into_iter()
+        .find_map(|r| match r {
+            IpcRequest::BotSpawn(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("expected BotSpawn request");
+    assert_eq!(spawn.safety_mode, None);
+    assert!(spawn.mcp_enabled);
 }

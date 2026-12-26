@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use swarmoo_core::{
     BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage,
-    ConfigPatch, EngineKind, InboxCategory, InboxItem, InboxScope, IpcEvent, IpcRequest,
-    IpcResponse, JrpgTheme, Locale, ModelSlot, PaseoMode, PowEvidence, Project, ProjectSpec,
+    ConfigPatch, EngineKind, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent,
+    IpcRequest, IpcResponse, JrpgTheme, Locale, ModelSlot, PowEvidence, Project, ProjectSpec,
     PromptRecord, SafetyMode, SearchHit, TaskSpec, TaskStatus, WorkspaceSnapshot, i18n,
 };
 
@@ -17,38 +17,44 @@ pub enum NavTab {
     Projects,
     Bots,
     Chat,
-    Inbox,
     Kanban,
-    Prompts,
-    Quota,
-    Remote,
+    Inbox,
     Settings,
 }
 
 impl NavTab {
-    pub const ALL: [Self; 9] = [
-        Self::Projects,
-        Self::Bots,
-        Self::Chat,
-        Self::Inbox,
-        Self::Kanban,
-        Self::Prompts,
-        Self::Quota,
-        Self::Remote,
-        Self::Settings,
-    ];
+    pub const PROJECT_TABS: [Self; 3] = [Self::Bots, Self::Chat, Self::Kanban];
+    pub const GLOBAL_TABS: [Self; 2] = [Self::Inbox, Self::Settings];
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::Projects => "nav.projects",
             Self::Bots => "nav.bots",
             Self::Chat => "nav.chat",
-            Self::Inbox => "nav.inbox",
             Self::Kanban => "nav.kanban",
+            Self::Inbox => "nav.inbox",
+            Self::Settings => "nav.settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsSubTab {
+    General,
+    Prompts,
+    Quota,
+    Remote,
+}
+
+impl SettingsSubTab {
+    pub const ALL: [Self; 4] = [Self::General, Self::Prompts, Self::Quota, Self::Remote];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::General => "settings.general",
             Self::Prompts => "nav.prompts",
             Self::Quota => "nav.quota",
             Self::Remote => "nav.remote",
-            Self::Settings => "nav.settings",
         }
     }
 }
@@ -76,13 +82,15 @@ pub struct FormDrafts {
     pub proj_repo: String,
     pub proj_theme: Option<JrpgTheme>,
     pub proj_safety: Option<SafetyMode>,
-    pub paseo_goal: String,
-    pub paseo_mode: Option<PaseoMode>,
     pub template_path: String,
     pub template_repo: String,
+    pub bot_nickname: String,
     pub bot_engine: Option<EngineKind>,
     pub bot_role: Option<BotRole>,
     pub bot_slot: Option<ModelSlot>,
+    pub bot_bare_profile: bool,
+    pub bot_mcp: bool,
+    pub bot_show_advanced: bool,
     pub chat_input: String,
     pub channel_input: String,
     pub inbox_note: String,
@@ -90,6 +98,8 @@ pub struct FormDrafts {
     pub pow_cmd: String,
     pub pow_summary: String,
     pub pow_diff: String,
+    pub review_findings: String,
+    pub bb_subtab: u8,
     pub bb_namespace: String,
     pub bb_key: String,
     pub bb_version: String,
@@ -117,13 +127,15 @@ impl Default for FormDrafts {
             proj_repo: String::new(),
             proj_theme: None,
             proj_safety: None,
-            paseo_goal: String::new(),
-            paseo_mode: None,
             template_path: String::new(),
             template_repo: String::new(),
+            bot_nickname: String::new(),
             bot_engine: None,
             bot_role: None,
             bot_slot: None,
+            bot_bare_profile: BotRole::Worker.default_bare_profile(),
+            bot_mcp: true,
+            bot_show_advanced: false,
             chat_input: String::new(),
             channel_input: String::new(),
             inbox_note: String::new(),
@@ -131,6 +143,8 @@ impl Default for FormDrafts {
             pow_cmd: "cargo test".into(),
             pow_summary: String::new(),
             pow_diff: String::new(),
+            review_findings: String::new(),
+            bb_subtab: 0,
             bb_namespace: "project:default".into(),
             bb_key: String::new(),
             bb_version: "0".into(),
@@ -157,14 +171,18 @@ pub struct GuiController {
     pub snapshot: WorkspaceSnapshot,
     pub locale: Locale,
     pub active_tab: NavTab,
+    pub settings_subtab: SettingsSubTab,
     pub selected_project_id: Option<String>,
     pub selected_bot_id: Option<String>,
     pub selected_channel_id: String,
     pub selected_inbox_id: Option<String>,
+    pub selected_task_id: Option<String>,
+    pub show_scene: bool,
     pub chat_messages: Vec<ChatMessage>,
     pub prompts: Vec<PromptRecord>,
     pub prompt_backups: Vec<String>,
     pub search_hits: Vec<SearchHit>,
+    pub bb_entries: Vec<BlackboardEntry>,
     pub last_bb_entry: Option<BlackboardEntry>,
     pub keep_daemon_resident_on_close: bool,
     pub status_banner: Option<String>,
@@ -187,14 +205,18 @@ impl GuiController {
             snapshot: WorkspaceSnapshot::default(),
             locale: Locale::En,
             active_tab: NavTab::Bots,
+            settings_subtab: SettingsSubTab::General,
             selected_project_id: None,
             selected_bot_id: None,
             selected_channel_id: "main".into(),
             selected_inbox_id: None,
+            selected_task_id: None,
+            show_scene: true,
             chat_messages: Vec::new(),
             prompts: Vec::new(),
             prompt_backups: Vec::new(),
             search_hits: Vec::new(),
+            bb_entries: Vec::new(),
             last_bb_entry: None,
             keep_daemon_resident_on_close: true,
             status_banner: None,
@@ -287,29 +309,109 @@ impl GuiController {
                 if let Some(entry) = entry {
                     self.drafts.bb_version = entry.version.to_string();
                     self.drafts.bb_value = entry.value_json.clone();
+                    let ns = entry.namespace.clone();
+                    let key = entry.key.clone();
+                    let ver = entry.version;
                     self.last_bb_entry = Some(entry);
+                    if matches!(request, IpcRequest::BbCasSet { .. }) {
+                        self.status_banner = Some(format!("Saved {ns}/{key} (v{ver})"));
+                        self.list_bb(ns);
+                    }
                 } else {
                     self.last_bb_entry = None;
-                    self.status_banner = Some("bb_get: not found".into());
+                    self.status_banner = Some("Key not found in Blackboard".into());
                 }
             }
+            IpcResponse::BlackboardEntries(entries) => {
+                self.bb_entries = entries;
+            }
             IpcResponse::SearchHits(hits) => {
+                self.status_banner = Some(format!("Found {} search hit(s)", hits.len()));
                 self.search_hits = hits;
             }
-            IpcResponse::Project(_)
-            | IpcResponse::Bot(_)
-            | IpcResponse::InboxItem(_)
-            | IpcResponse::Task(_)
-            | IpcResponse::PaseoStarted(_)
-            | IpcResponse::Config(_)
-            | IpcResponse::RemoteStatus(_)
-            | IpcResponse::Quota(_)
-            | IpcResponse::Sleepytoken(_) => {
-                self.status_banner = Some(format!("ok: {}", response.to_payload_json()));
+            IpcResponse::Project(proj) => {
+                self.status_banner = Some(format!("Project '{}' ready", proj.name));
+                self.selected_project_id = Some(proj.id.clone());
+                self.selected_bot_id = None;
+                self.drafts.bb_namespace = format!("project:{}", proj.id);
+                self.refresh_snapshot();
+                self.select_chat_channel("main");
+            }
+            IpcResponse::Bot(bot) => {
+                let verb = if matches!(request, IpcRequest::BotRestart { .. }) {
+                    "restarted"
+                } else {
+                    "spawned"
+                };
+                self.status_banner = Some(format!("Bot '{}' ({:?}) {verb}", bot.nickname, bot.engine));
+                self.selected_bot_id = Some(bot.id.clone());
+                self.refresh_snapshot();
+                self.enqueue(IpcRequest::PtyAttach {
+                    bot_id: bot.id,
+                    cols: 100,
+                    rows: 30,
+                });
+            }
+            IpcResponse::InboxItem(item) => {
+                self.status_banner = Some(format!("Inbox item {:?}: {:?}", item.category, item.status));
+                self.refresh_snapshot();
+            }
+            IpcResponse::Task(task) => {
+                self.status_banner = Some(format!("Task '{}' ({:?})", task.title, task.status));
+                self.selected_task_id = Some(task.id);
+                self.refresh_snapshot();
+            }
+            IpcResponse::Config(_) => {
+                self.status_banner = Some("Configuration saved".into());
+                self.refresh_snapshot();
+            }
+            IpcResponse::RemoteStatus(st) => {
+                self.status_banner = Some(if st.enabled {
+                    format!(
+                        "Remote access enabled ({})",
+                        st.lan_url.as_deref().unwrap_or("listening")
+                    )
+                } else {
+                    "Remote access disabled".into()
+                });
+                self.refresh_snapshot();
+            }
+            IpcResponse::Quota(q) => {
+                self.status_banner = Some(format!("Quota probed ({} window(s))", q.windows.len()));
+                self.refresh_snapshot();
+            }
+            IpcResponse::Sleepytoken(res) => {
+                self.status_banner = Some(if res.ran {
+                    format!(
+                        "Sleepytoken dispatched: {}",
+                        res.candidate_text.as_deref().unwrap_or("task")
+                    )
+                } else {
+                    format!(
+                        "Sleepytoken skipped: {}",
+                        res.reason.as_deref().unwrap_or("no eligible quota")
+                    )
+                });
                 self.refresh_snapshot();
             }
             IpcResponse::Ack { message } => {
-                if matches!(request, IpcRequest::BotTeardown { .. }) {
+                if matches!(
+                    request,
+                    IpcRequest::BotTeardown { .. }
+                        | IpcRequest::BotDelete { .. }
+                        | IpcRequest::ProjectDelete { .. }
+                ) {
+                    if let IpcRequest::BotDelete { ref bot_id } = request
+                        && self.selected_bot_id.as_deref() == Some(bot_id.as_str())
+                    {
+                        self.selected_bot_id = None;
+                    }
+                    if let IpcRequest::ProjectDelete { ref project_id } = request
+                        && self.selected_project_id.as_deref() == Some(project_id.as_str())
+                    {
+                        self.selected_project_id = None;
+                        self.selected_bot_id = None;
+                    }
                     self.refresh_snapshot();
                 }
                 if !matches!(
@@ -320,7 +422,7 @@ impl GuiController {
                         | IpcRequest::Ping
                         | IpcRequest::SubscribeEvents
                 ) {
-                    self.status_banner = Some(format!("ok: {message}"));
+                    self.status_banner = Some(message);
                 }
             }
             IpcResponse::PathResult { path } => {
@@ -346,20 +448,117 @@ impl GuiController {
 
     pub fn apply_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
         self.locale = snapshot.config.locale;
-        if self.selected_project_id.is_none() {
+        let prev_project = self.selected_project_id.clone();
+        if self
+            .selected_project_id
+            .as_deref()
+            .is_none_or(|pid| !snapshot.projects.iter().any(|p| p.id == pid))
+        {
             self.selected_project_id = snapshot.projects.first().map(|p| p.id.clone());
         }
-        if self.selected_bot_id.is_none()
-            && let Some(bot_id) = snapshot.bots.first().map(|b| b.id.clone())
+        let active_pid = self.selected_project_id.clone();
+        let project_changed = active_pid != prev_project;
+        if let Some(pid) = &active_pid
+            && (project_changed || self.drafts.bb_namespace == "project:default")
         {
-            self.selected_bot_id = Some(bot_id.clone());
-            self.enqueue(IpcRequest::PtyAttach {
-                bot_id,
-                cols: 80,
-                rows: 24,
+            self.drafts.bb_namespace = format!("project:{pid}");
+        }
+        let selected_valid = self.selected_bot_id.as_deref().is_some_and(|bid| {
+            snapshot.bots.iter().any(|b| {
+                b.id == bid && active_pid.as_deref().is_none_or(|pid| b.project_id == pid)
+            })
+        });
+        if !selected_valid {
+            self.selected_bot_id = snapshot
+                .bots
+                .iter()
+                .find(|b| active_pid.as_deref().is_none_or(|pid| b.project_id == pid))
+                .map(|b| b.id.clone());
+            if let Some(bot_id) = self.selected_bot_id.clone() {
+                self.enqueue(IpcRequest::PtyAttach {
+                    bot_id,
+                    cols: 100,
+                    rows: 30,
+                });
+            }
+        }
+        if project_changed
+            && let Some(pid) = active_pid
+        {
+            self.enqueue(IpcRequest::ChatList {
+                project_id: pid.clone(),
+                channel_id: self.selected_channel_id.clone(),
+                limit: 200,
+            });
+            self.enqueue(IpcRequest::BbList {
+                namespace: format!("project:{pid}"),
             });
         }
         self.snapshot = snapshot;
+    }
+
+    pub fn select_project(&mut self, project_id: String) {
+        if self.selected_project_id.as_deref() == Some(project_id.as_str()) {
+            return;
+        }
+        self.selected_project_id = Some(project_id.clone());
+        self.selected_channel_id = "main".into();
+        self.drafts.bb_namespace = format!("project:{project_id}");
+        self.selected_bot_id = self
+            .snapshot
+            .bots
+            .iter()
+            .find(|b| b.project_id == project_id)
+            .map(|b| b.id.clone());
+        if let Some(bot_id) = self.selected_bot_id.clone() {
+            self.enqueue(IpcRequest::PtyAttach {
+                bot_id,
+                cols: 100,
+                rows: 30,
+            });
+        }
+        self.enqueue(IpcRequest::ChatList {
+            project_id: project_id.clone(),
+            channel_id: "main".into(),
+            limit: 200,
+        });
+        self.enqueue(IpcRequest::BbList {
+            namespace: format!("project:{project_id}"),
+        });
+    }
+
+    pub fn on_tab_selected(&mut self, tab: NavTab) {
+        self.active_tab = tab;
+        match tab {
+            NavTab::Chat => {
+                if let Some(pid) = self.active_project().map(|p| p.id.clone()) {
+                    self.enqueue(IpcRequest::ChatList {
+                        project_id: pid,
+                        channel_id: self.selected_channel_id.clone(),
+                        limit: 200,
+                    });
+                }
+            }
+            NavTab::Settings => {
+                if self.settings_subtab == SettingsSubTab::Prompts && self.prompts.is_empty() {
+                    self.list_prompts();
+                }
+            }
+            NavTab::Kanban => {
+                let ns = self.drafts.bb_namespace.clone();
+                if !ns.is_empty() {
+                    self.list_bb(ns);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_settings_subtab(&mut self, sub: SettingsSubTab) {
+        self.settings_subtab = sub;
+        if sub == SettingsSubTab::Prompts && self.prompts.is_empty() {
+            self.list_prompts();
+        }
     }
 
     pub fn push_chat_message(&mut self, msg: ChatMessage) {
@@ -441,23 +640,47 @@ impl GuiController {
     }
 
     pub fn bubble_messages(&self) -> Vec<BubbleMessage> {
+        let active_pid = self.active_project().map(|p| p.id.as_str());
         let mut out = Vec::new();
-        for item in self.visible_user_inbox().into_iter().take(4) {
+        for item in self
+            .visible_user_inbox()
+            .into_iter()
+            .filter(|item| {
+                item.status == InboxStatus::Pending
+                    && active_pid.is_none_or(|pid| {
+                        item.project_id.as_deref().is_none_or(|ip| ip == pid)
+                    })
+            })
+            .take(3)
+        {
             let kind = match item.category {
                 InboxCategory::Approval | InboxCategory::Decision => BubbleKind::Approval,
                 InboxCategory::Blocker => BubbleKind::Blocker,
                 InboxCategory::Deliverable => BubbleKind::Deliverable,
                 _ => BubbleKind::Chat,
             };
+            let payload_bot_id = serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                .ok()
+                .and_then(|v| v.get("bot_id").and_then(|b| b.as_str()).map(String::from));
             out.push(BubbleMessage {
                 id: item.id.clone(),
                 kind,
-                from_bot_id: item.target_bot_id.clone(),
+                from_bot_id: item.target_bot_id.clone().or(payload_bot_id),
                 to_bot_id: None,
                 label: format!("{:?}", item.category),
             });
         }
-        for msg in self.chat_messages.iter().rev().take(3) {
+        let mut seen_senders: Vec<&str> = Vec::new();
+        for msg in self
+            .chat_messages
+            .iter()
+            .rev()
+            .filter(|m| active_pid.is_none_or(|pid| m.project_id == pid))
+        {
+            if seen_senders.contains(&msg.sender_bot_id.as_str()) {
+                continue;
+            }
+            seen_senders.push(msg.sender_bot_id.as_str());
             out.push(BubbleMessage {
                 id: msg.id.clone(),
                 kind: BubbleKind::Chat,
@@ -465,6 +688,9 @@ impl GuiController {
                 to_bot_id: None,
                 label: msg.content.chars().take(20).collect(),
             });
+            if seen_senders.len() >= 3 {
+                break;
+            }
         }
         out
     }
@@ -505,7 +731,18 @@ impl GuiController {
 
     pub fn default_nickname(&self) -> &'static str {
         let pool = i18n::nickname_pool(self.locale);
-        pool[self.snapshot.bots.len() % pool.len()]
+        let bots = self.active_project_bots();
+        let start = bots.len() % pool.len();
+        for offset in 0..pool.len() {
+            let name = pool[(start + offset) % pool.len()];
+            if !bots
+                .iter()
+                .any(|b| b.nickname.eq_ignore_ascii_case(name))
+            {
+                return name;
+            }
+        }
+        pool[start]
     }
 
     pub fn enqueue(&mut self, req: IpcRequest) {
@@ -539,14 +776,6 @@ impl GuiController {
         }
     }
 
-    pub fn start_paseo(&mut self, project_id: impl Into<String>, mode: PaseoMode, goal: impl Into<String>) {
-        self.enqueue(IpcRequest::PaseoStart {
-            project_id: project_id.into(),
-            mode,
-            goal: goal.into(),
-        });
-    }
-
     pub fn export_template(&mut self, project_id: impl Into<String>, dest: PathBuf) {
         self.enqueue(IpcRequest::TemplateExport {
             project_id: project_id.into(),
@@ -566,26 +795,67 @@ impl GuiController {
     }
 
     pub fn quick_spawn_bot(&mut self, project_id: impl Into<String>, engine: EngineKind, role: BotRole, slot: ModelSlot) {
+        let nickname = {
+            let trimmed = self.drafts.bot_nickname.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        self.drafts.bot_nickname.clear();
         self.spawn_bot(BotSpawnSpec {
             id: None,
             project_id: project_id.into(),
-            nickname: None,
+            nickname,
             avatar_id: None,
             engine,
             role,
             model_slot: slot,
-            safety_mode: Some(SafetyMode::Tiered),
+            safety_mode: None,
             account_profile: None,
-            mcp_enabled: false,
-            bare_profile: role != BotRole::Admin,
+            mcp_enabled: self.drafts.bot_mcp,
+            bare_profile: self.drafts.bot_bare_profile,
             worktree_slug: None,
             branch: None,
+        });
+    }
+
+    pub fn restart_bot(&mut self, bot_id: impl Into<String>) {
+        self.enqueue(IpcRequest::BotRestart {
+            bot_id: bot_id.into(),
         });
     }
 
     pub fn teardown_bot(&mut self, bot_id: impl Into<String>) {
         self.enqueue(IpcRequest::BotTeardown {
             bot_id: bot_id.into(),
+        });
+    }
+
+    pub fn delete_bot(&mut self, bot_id: impl Into<String>) {
+        self.enqueue(IpcRequest::BotDelete {
+            bot_id: bot_id.into(),
+        });
+    }
+
+    pub fn delete_project(&mut self, project_id: impl Into<String>) {
+        self.enqueue(IpcRequest::ProjectDelete {
+            project_id: project_id.into(),
+        });
+    }
+
+    pub fn list_bb(&mut self, namespace: impl Into<String>) {
+        self.enqueue(IpcRequest::BbList {
+            namespace: namespace.into(),
+        });
+    }
+
+    pub fn submit_review(&mut self, task_id: impl Into<String>, approved: bool, findings: impl Into<String>) {
+        self.enqueue(IpcRequest::TaskReviewVerdict {
+            task_id: task_id.into(),
+            approved,
+            findings: findings.into(),
         });
     }
 

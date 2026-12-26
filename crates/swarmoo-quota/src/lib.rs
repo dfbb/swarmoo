@@ -22,5 +22,5 @@ pub use sleepytoken::{
 pub use summarizer::{CustomSummarizerClient, SummarizeOutcome, SummarizerError};
 pub use tiering::{
     ResolvedModel, TieringError, is_flagship_model, merge_project_tiering, resolve_slot,
-    resolve_slot_with_override, slot_config, validate_tiering,
+    resolve_slot_for_engine, resolve_slot_with_override, slot_config, validate_tiering,
 };

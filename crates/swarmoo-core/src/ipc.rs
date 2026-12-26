@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{Config, ConfigPatch};
 use crate::domain::{
     BlackboardEntry, BlackboardTask, Bot, BotSpawnSpec, BotState, ChatMessage, InboxItem, InboxNew,
-    PaseoMode, PowEvidence, Project, ProjectSpec, PromptRecord, QuotaSnapshot, RemoteStatus,
+    PowEvidence, Project, ProjectSpec, PromptRecord, QuotaSnapshot, RemoteStatus,
     SearchHit, TaskSpec, WorkspaceSnapshot,
 };
 use crate::paths::SwarmooPaths;
@@ -34,8 +34,17 @@ pub enum IpcRequest {
     ConfigGet,
     ConfigUpdate(ConfigPatch),
     ProjectUpsert(ProjectSpec),
+    ProjectDelete {
+        project_id: String,
+    },
     BotSpawn(BotSpawnSpec),
+    BotRestart {
+        bot_id: String,
+    },
     BotTeardown {
+        bot_id: String,
+    },
+    BotDelete {
         bot_id: String,
     },
     BotHookReport {
@@ -82,6 +91,9 @@ pub enum IpcRequest {
         namespace: String,
         key: String,
     },
+    BbList {
+        namespace: String,
+    },
     BbCasSet {
         namespace: String,
         key: String,
@@ -96,11 +108,6 @@ pub enum IpcRequest {
         limit: usize,
     },
     TaskUpsert(TaskSpec),
-    PaseoStart {
-        project_id: String,
-        mode: PaseoMode,
-        goal: String,
-    },
     TaskSubmitPow {
         task_id: String,
         pow: PowEvidence,
@@ -152,13 +159,6 @@ pub enum IpcRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PaseoStartResult {
-    pub swarm_id: String,
-    pub task_id: String,
-    pub worker_bot_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SleepytokenTickResult {
     pub ran: bool,
     pub reason: Option<String>,
@@ -181,9 +181,9 @@ pub enum IpcResponse {
     InboxItem(InboxItem),
     InboxItems(Vec<InboxItem>),
     BlackboardEntry(Option<BlackboardEntry>),
+    BlackboardEntries(Vec<BlackboardEntry>),
     SearchHits(Vec<SearchHit>),
     Task(BlackboardTask),
-    PaseoStarted(PaseoStartResult),
     Quota(QuotaSnapshot),
     Sleepytoken(SleepytokenTickResult),
     Prompts(Vec<PromptRecord>),
@@ -240,9 +240,9 @@ impl IpcResponse {
             Self::InboxItem(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::InboxItems(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::BlackboardEntry(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::BlackboardEntries(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::SearchHits(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Task(v) => serde_json::to_value(v).unwrap_or_default(),
-            Self::PaseoStarted(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Quota(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Sleepytoken(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Prompts(v) => serde_json::to_value(v).unwrap_or_default(),

@@ -365,3 +365,52 @@ fn readonly_mode_denies_mutating_commands_and_allows_reads() {
         CommandVerdict::Allow { .. }
     ));
 }
+
+#[test]
+fn tiered_mode_allows_disabling_git_hooks_and_non_recursive_temp_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let wt = tmp.path().join("wt");
+    init_repo(&wt, "worker/feat");
+    let ctx = CommandContext {
+        mode: PolicyMode::Tiered,
+        worktree_root: &wt,
+        cwd: &wt,
+        primary_branch: Some("main"),
+        write_allowlist: &[],
+    };
+
+    // Disabling hooksPath/fsmonitor (used by Claude Code startup) is safe and allowed.
+    assert!(matches!(
+        evaluate_command(
+            &ctx,
+            "git",
+            &s(&[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=",
+                "remote",
+                "get-url",
+                "origin"
+            ])
+        ),
+        CommandVerdict::Allow { .. }
+    ));
+
+    // Enabling custom hooksPath or fsmonitor remains blocked.
+    assert!(matches!(
+        evaluate_command(&ctx, "git", &s(&["-c", "core.hooksPath=/tmp/evil", "status"])),
+        CommandVerdict::ApprovalRequired { .. }
+    ));
+    assert!(matches!(
+        evaluate_command(&ctx, "git", &s(&["-c", "core.fsmonitor=evil.sh", "status"])),
+        CommandVerdict::ApprovalRequired { .. }
+    ));
+
+    // Non-recursive rm of a temp file inside std::env::temp_dir() is allowed.
+    let tmp_hook = std::env::temp_dir().join("swarmoo-test-hook.tmp");
+    assert!(matches!(
+        evaluate_command(&ctx, "rm", &s(&["-f", tmp_hook.to_str().unwrap()])),
+        CommandVerdict::Allow { .. }
+    ));
+}

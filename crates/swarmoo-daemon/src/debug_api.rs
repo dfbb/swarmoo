@@ -1,0 +1,1526 @@
+//! Local loopback-only HTTP/1.1 debugging and automation API (`127.0.0.1:7788`).
+//!
+//! Exposes every GUI/daemon operation as clean semantic REST endpoints, a universal
+//! `POST /api/v1/ipc` pass-through, live VT terminal inspection/input/wait controls,
+//! SSE + cursor-polled event streams, and embedded self-discovery at `GET /api.md`.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use swarmoo_core::{
+    BotRole, BotSpawnSpec, BotState, ConfigPatch, EngineKind, InboxNew, IpcRequest, IpcResponse,
+    JrpgTheme, ModelSlot, PowEvidence, ProjectSpec, SafetyMode, TaskSpec, TaskStatus,
+};
+use swarmoo_vt::{KeyAction, KeyCode, KeyInput, Mods};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch};
+
+use crate::engine::DaemonCore;
+
+pub const DEFAULT_DEBUG_API_PORT: u16 = 7788;
+const MAX_BODY_BYTES: usize = 512 * 1024;
+const API_DOC_MD: &str = include_str!("../../../docs/api.md");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugApiConfig {
+    /// Port on `127.0.0.1` (`0` disables the debug API server).
+    pub port: u16,
+    /// When true, emits `Access-Control-Allow-Origin: *` and handles `OPTIONS` preflight.
+    pub allow_cors: bool,
+    /// Optional Bearer token required for `/api/v1/*` routes.
+    pub bearer_token: Option<String>,
+}
+
+impl Default for DebugApiConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl DebugApiConfig {
+    pub fn disabled() -> Self {
+        Self {
+            port: 0,
+            allow_cors: false,
+            bearer_token: None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let port = std::env::var("SWARMOO_DEBUG_API_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(DEFAULT_DEBUG_API_PORT);
+        let allow_cors = std::env::var("SWARMOO_DEBUG_API_CORS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let bearer_token = std::env::var("SWARMOO_DEBUG_API_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Self {
+            port,
+            allow_cors,
+            bearer_token,
+        }
+    }
+}
+
+pub(crate) struct DebugApiState {
+    pub(crate) core: Arc<DaemonCore>,
+    pub(crate) config: DebugApiConfig,
+    pub(crate) bound_port: u16,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
+}
+
+pub async fn bind_debug_api_listener(port: u16) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let addr = listener.local_addr()?;
+    Ok((listener, addr))
+}
+
+pub async fn run_debug_api_server(
+    listener: TcpListener,
+    core: Arc<DaemonCore>,
+    config: DebugApiConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(config.port);
+    let state = Arc::new(DebugApiState {
+        core,
+        config,
+        bound_port,
+        shutdown_rx: shutdown_rx.clone(),
+    });
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    continue;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    serve_connection(stream, st).await;
+                });
+            }
+        }
+    }
+}
+
+async fn serve_connection(stream: tokio::net::TcpStream, state: Arc<DebugApiState>) {
+    // Peek request line to detect SSE streaming route cleanly without hyper body streaming complexity.
+    let mut peek_buf = [0u8; 512];
+    if let Ok(n) = stream.peek(&mut peek_buf).await {
+        let head = String::from_utf8_lossy(&peek_buf[..n]);
+        if head.starts_with("GET /api/v1/events/stream") {
+            serve_sse_stream(stream, state).await;
+            return;
+        }
+    }
+
+    let io = TokioIo::new(stream);
+    let st = Arc::clone(&state);
+    let service = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&st);
+        async move {
+            let (parts, body) = req.into_parts();
+            let limited = Limited::new(body, MAX_BODY_BYTES);
+            let bytes = match limited.collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(_) => {
+                    return Ok::<_, Infallible>(with_cors(
+                        err_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "payload_too_large",
+                            "request body exceeds 512 KiB",
+                        ),
+                        st.config.allow_cors,
+                    ));
+                }
+            };
+            let resp = handle_request(&st, parts.method, parts.uri, parts.headers, bytes).await;
+            Ok::<_, Infallible>(with_cors(resp, st.config.allow_cors))
+        }
+    });
+    let _ = http1::Builder::new().serve_connection(io, service).await;
+}
+
+async fn serve_sse_stream(mut stream: tokio::net::TcpStream, state: Arc<DebugApiState>) {
+    // Consume HTTP request headers.
+    let mut req_buf = vec![0u8; 4096];
+    let mut read_total = 0usize;
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf[read_total..]).await {
+            Ok(0) => return,
+            Ok(n) => {
+                read_total += n;
+                if req_buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n")
+                    || read_total >= req_buf.len()
+                {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let req_text = String::from_utf8_lossy(&req_buf[..read_total]);
+    if let Some(expected) = state.config.bearer_token.as_deref() {
+        let auth_ok = req_text.lines().any(|line| {
+            let Some((k, v)) = line.split_once(':') else {
+                return false;
+            };
+            if !k.trim().eq_ignore_ascii_case("authorization") {
+                return false;
+            }
+            let Some(tok) = v.trim().strip_prefix("Bearer ") else {
+                return false;
+            };
+            bool::from(tok.as_bytes().ct_eq(expected.as_bytes()))
+        });
+        if !auth_ok {
+            let body = r#"{"error":{"code":"unauthorized","message":"bad token"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+    }
+
+    let cors_hdr = if state.config.allow_cors {
+        "Access-Control-Allow-Origin: *\r\n"
+    } else {
+        ""
+    };
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{cors_hdr}\r\n"
+    );
+    if stream.write_all(headers.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let mut rx = state.core.subscribe_events();
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = heartbeat.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() {
+                    break;
+                }
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(line) = serde_json::to_string(&event) {
+                            let frame = format!("data: {line}\n\n");
+                            if stream.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn with_cors(mut resp: Response<Full<Bytes>>, allow_cors: bool) -> Response<Full<Bytes>> {
+    if allow_cors {
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Content-Type, Authorization"),
+        );
+    }
+    resp
+}
+
+fn check_auth(config: &DebugApiConfig, headers: &HeaderMap) -> bool {
+    let Some(expected) = config.bearer_token.as_deref() else {
+        return true;
+    };
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|tok| bool::from(tok.as_bytes().ct_eq(expected.as_bytes())))
+}
+
+async fn handle_request(
+    state: &DebugApiState,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Full<Bytes>> {
+    if method == Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+    }
+
+    let path = uri.path();
+    if method == Method::GET && path == "/api.md" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+            .body(Full::new(Bytes::from_static(API_DOC_MD.as_bytes())))
+            .unwrap();
+    }
+
+    if !check_auth(&state.config, &headers) {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid Bearer token",
+        );
+    }
+
+    let query = parse_query(uri.query().unwrap_or(""));
+    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method.clone(), segs.as_slice()) {
+        // 1. Health & Snapshot
+        (Method::GET, ["api", "v1", "health"]) => json_ok(&json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "debug_api_port": state.bound_port,
+            "pid": std::process::id(),
+        })),
+        (Method::GET, ["api", "v1", "snapshot"]) => {
+            ipc_to_http(state.core.handle_request(IpcRequest::GetSnapshot).await)
+        }
+
+        // 2. Universal IPC + Events
+        (Method::POST, ["api", "v1", "ipc"]) => {
+            let req: IpcRequest = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let resp = state.core.handle_request(req).await;
+            json_ok(&resp)
+        }
+        (Method::GET, ["api", "v1", "events"]) => {
+            let since = query
+                .get("since")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 512);
+            let (latest_seq, events) = state.core.events_since(since, limit);
+            json_ok(&json!({
+                "latest_seq": latest_seq,
+                "events": events,
+            }))
+        }
+
+        // 3. Projects & Templates
+        (Method::GET, ["api", "v1", "projects"]) => {
+            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+                IpcResponse::Snapshot(snap) => json_ok(&snap.projects),
+                other => ipc_to_http(other),
+            }
+        }
+        (Method::POST, ["api", "v1", "projects"]) => {
+            let input: ProjectUpsertInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let spec = ProjectSpec {
+                id: input.id,
+                name: input.name,
+                primary_repo_path: input.primary_repo_path,
+                readonly_repos: input.readonly_repos,
+                safety_mode: input.safety_mode,
+                jrpg_theme: input.jrpg_theme,
+                template_source: input.template_source,
+                config_json: input.config_json,
+            };
+            ipc_to_http(state.core.handle_request(IpcRequest::ProjectUpsert(spec)).await)
+        }
+        (Method::DELETE, ["api", "v1", "projects", project_id]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::ProjectDelete {
+                    project_id: percent_decode(project_id),
+                })
+                .await,
+        ),
+        (Method::POST, ["api", "v1", "projects", project_id, "template", "export"]) => {
+            let input: DestInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::TemplateExport {
+                        project_id: percent_decode(project_id),
+                        dest: input.dest,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "templates", "import"]) => {
+            let input: TemplateImportInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::TemplateImport {
+                        src: input.src,
+                        repo_path: input.repo_path,
+                    })
+                    .await,
+            )
+        }
+
+        // 4. Bots & Terminal Control
+        (Method::GET, ["api", "v1", "bots"]) => {
+            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+                IpcResponse::Snapshot(snap) => {
+                    let pid = query.get("project_id").map(String::as_str);
+                    let bots: Vec<_> = snap
+                        .bots
+                        .into_iter()
+                        .filter(|b| pid.is_none_or(|p| b.project_id == p))
+                        .collect();
+                    json_ok(&bots)
+                }
+                other => ipc_to_http(other),
+            }
+        }
+        (Method::POST, ["api", "v1", "bots"]) => {
+            let input: BotSpawnInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let spec = BotSpawnSpec {
+                id: input.id,
+                project_id: input.project_id,
+                nickname: input.nickname,
+                avatar_id: input.avatar_id,
+                engine: input.engine,
+                role: input.role,
+                model_slot: input
+                    .model_slot
+                    .unwrap_or_else(|| input.role.default_model_slot()),
+                safety_mode: input.safety_mode,
+                account_profile: input.account_profile,
+                mcp_enabled: input.mcp_enabled,
+                bare_profile: input
+                    .bare_profile
+                    .unwrap_or_else(|| input.role.default_bare_profile()),
+                worktree_slug: input.worktree_slug,
+                branch: input.branch,
+            };
+            ipc_to_http(state.core.handle_request(IpcRequest::BotSpawn(spec)).await)
+        }
+        (Method::POST, ["api", "v1", "bots", bot_id, "restart"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::BotRestart {
+                    bot_id: percent_decode(bot_id),
+                })
+                .await,
+        ),
+        (Method::POST, ["api", "v1", "bots", bot_id, "teardown"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::BotTeardown {
+                    bot_id: percent_decode(bot_id),
+                })
+                .await,
+        ),
+        (Method::DELETE, ["api", "v1", "bots", bot_id]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::BotDelete {
+                    bot_id: percent_decode(bot_id),
+                })
+                .await,
+        ),
+        (Method::GET, ["api", "v1", "bots", bot_id, "terminal"]) => {
+            let bot_id = percent_decode(bot_id);
+            let tail = query
+                .get("tail")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 1000);
+            let format = query.get("format").map(String::as_str).unwrap_or("json");
+            match state.core.read_bot_terminal(&bot_id, tail) {
+                Ok(view) => match format {
+                    "text" => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(Full::new(Bytes::from(view.lines.join("\n"))))
+                        .unwrap(),
+                    "ansi" => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(Full::new(Bytes::from(view.ansi_replay)))
+                        .unwrap(),
+                    "lines" => json_ok(&json!({
+                        "bot_id": view.bot_id,
+                        "nickname": view.nickname,
+                        "engine": view.engine,
+                        "state": view.state,
+                        "running": view.running,
+                        "lines": view.lines,
+                    })),
+                    _ => json_ok(&view),
+                },
+                Err((code, msg)) => err_response(code_to_status(&code), &code, &msg),
+            }
+        }
+        (Method::POST, ["api", "v1", "bots", bot_id, "input"]) => {
+            let bot_id = percent_decode(bot_id);
+            let input: BotInputPayload = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let mut total_sent = 0usize;
+            let mut bytes = Vec::new();
+            let mut used_bracketed_paste = false;
+            if let Some(b64) = &input.raw_base64 {
+                match base64::engine::general_purpose::STANDARD.decode(b64) {
+                    Ok(decoded) => bytes.extend_from_slice(&decoded),
+                    Err(e) => {
+                        return err_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_base64",
+                            &format!("raw_base64 decode error: {e}"),
+                        );
+                    }
+                }
+            }
+            if let Some(text) = &input.text {
+                let (encoded, bracketed) = state.core.encode_bot_paste(&bot_id, text);
+                used_bracketed_paste = bracketed;
+                bytes.extend_from_slice(&encoded);
+            }
+            let text_len = input.text.as_deref().map_or(0, str::len);
+            if input.enter {
+                // Flush preceding text in MAX_CANON-safe chunks and wait for TUI paste-burst
+                // settling before sending Enter so CLIs like Codex don't swallow `\r`.
+                if !bytes.is_empty() {
+                    let pending = std::mem::take(&mut bytes);
+                    for (idx, chunk) in pending.chunks(512).enumerate() {
+                        if idx > 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let resp = state
+                            .core
+                            .handle_request(IpcRequest::PtyInput {
+                                bot_id: bot_id.clone(),
+                                bytes: chunk.to_vec(),
+                            })
+                            .await;
+                        if let IpcResponse::Error { code, message } = resp {
+                            return err_response(code_to_status(&code), &code, &message);
+                        }
+                        total_sent += chunk.len();
+                    }
+                    let delay = if used_bracketed_paste || text_len > 32 {
+                        swarmoo_cli_adapter::SUBMIT_DELAY
+                    } else {
+                        Duration::from_millis(80)
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+                bytes.push(b'\r');
+            }
+            for key_name in &input.keys {
+                let Some(ki) = parse_named_key(key_name) else {
+                    return err_response(
+                        StatusCode::BAD_REQUEST,
+                        "unknown_key",
+                        &format!("unsupported key name: {key_name}"),
+                    );
+                };
+                let encoded = state.core.encode_bot_key(&bot_id, ki);
+                if !bytes.is_empty() {
+                    let pending = std::mem::take(&mut bytes);
+                    for (idx, chunk) in pending.chunks(512).enumerate() {
+                        if idx > 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let resp = state
+                            .core
+                            .handle_request(IpcRequest::PtyInput {
+                                bot_id: bot_id.clone(),
+                                bytes: chunk.to_vec(),
+                            })
+                            .await;
+                        if let IpcResponse::Error { code, message } = resp {
+                            return err_response(code_to_status(&code), &code, &message);
+                        }
+                        total_sent += chunk.len();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                bytes.extend_from_slice(&encoded);
+            }
+            if bytes.is_empty() {
+                return json_ok(&json!({ "ok": true, "sent_bytes": total_sent }));
+            }
+            let mut last_msg = String::new();
+            for (idx, chunk) in bytes.chunks(512).enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                match state
+                    .core
+                    .handle_request(IpcRequest::PtyInput {
+                        bot_id: bot_id.clone(),
+                        bytes: chunk.to_vec(),
+                    })
+                    .await
+                {
+                    IpcResponse::Ack { message } => {
+                        total_sent += chunk.len();
+                        last_msg = message;
+                    }
+                    other => return ipc_to_http(other),
+                }
+            }
+            json_ok(&json!({ "ok": true, "sent_bytes": total_sent, "message": last_msg }))
+        }
+        (Method::POST, ["api", "v1", "bots", bot_id, "resize"]) => {
+            let input: ResizeInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::PtyResize {
+                        bot_id: percent_decode(bot_id),
+                        cols: input.cols,
+                        rows: input.rows,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "bots", bot_id, "wait"]) => {
+            let bot_id = percent_decode(bot_id);
+            let input: WaitInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            handle_bot_wait(state, &bot_id, input).await
+        }
+
+        // 5. Project Chat
+        (Method::GET, ["api", "v1", "chat"]) => {
+            let Some(project_id) = query.get("project_id").cloned() else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing_param",
+                    "query param project_id is required",
+                );
+            };
+            let channel_id = query
+                .get("channel_id")
+                .cloned()
+                .unwrap_or_else(|| "main".into());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 500);
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::ChatList {
+                        project_id,
+                        channel_id,
+                        limit,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "chat"]) => {
+            let input: ChatPostInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::ChatPost {
+                        project_id: input.project_id,
+                        channel_id: input.channel_id,
+                        sender_id: input.sender_id,
+                        content: input.content,
+                    })
+                    .await,
+            )
+        }
+
+        // 6. Inbox
+        (Method::GET, ["api", "v1", "inbox"]) => {
+            let scope = query
+                .get("scope")
+                .cloned()
+                .unwrap_or_else(|| "user".into());
+            let project_id = query.get("project_id").cloned();
+            let bot_id = query.get("bot_id").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::InboxList {
+                        scope,
+                        project_id,
+                        bot_id,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "inbox"]) => {
+            let input: InboxNew = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(state.core.handle_request(IpcRequest::InboxSend(input)).await)
+        }
+        (Method::POST, ["api", "v1", "inbox", item_id, "resolve"]) => {
+            let input: ResolveInboxInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::InboxResolve {
+                        item_id: percent_decode(item_id),
+                        approved: input.approved,
+                        note: input.note,
+                    })
+                    .await,
+            )
+        }
+
+        // 7. Kanban Tasks, PoW & Review
+        (Method::GET, ["api", "v1", "tasks"]) => {
+            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+                IpcResponse::Snapshot(snap) => {
+                    let pid = query.get("project_id").map(String::as_str);
+                    let tasks: Vec<_> = snap
+                        .tasks
+                        .into_iter()
+                        .filter(|t| pid.is_none_or(|p| t.project_id == p))
+                        .collect();
+                    json_ok(&tasks)
+                }
+                other => ipc_to_http(other),
+            }
+        }
+        (Method::POST, ["api", "v1", "tasks"]) => {
+            let input: TaskUpsertInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let spec = TaskSpec {
+                id: input.id,
+                project_id: input.project_id,
+                swarm_id: input.swarm_id,
+                title: input.title,
+                deps: input.deps,
+                assignee_bot_id: input.assignee_bot_id,
+                reviewer_bot_id: input.reviewer_bot_id,
+                branch: input.branch,
+                status: input.status,
+            };
+            ipc_to_http(state.core.handle_request(IpcRequest::TaskUpsert(spec)).await)
+        }
+        (Method::POST, ["api", "v1", "tasks", task_id, "pow"]) => {
+            let pow: PowEvidence = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::TaskSubmitPow {
+                        task_id: percent_decode(task_id),
+                        pow,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "tasks", task_id, "review"]) => {
+            let input: ReviewVerdictInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::TaskReviewVerdict {
+                        task_id: percent_decode(task_id),
+                        approved: input.approved,
+                        findings: input.findings,
+                    })
+                    .await,
+            )
+        }
+
+        // 8. Blackboard
+        (Method::GET, ["api", "v1", "blackboard"]) => {
+            let Some(namespace) = query.get("namespace").cloned() else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing_param",
+                    "query param namespace is required",
+                );
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::BbList { namespace })
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "blackboard", "get"]) => {
+            let (Some(namespace), Some(key)) =
+                (query.get("namespace").cloned(), query.get("key").cloned())
+            else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing_param",
+                    "query params namespace and key are required",
+                );
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::BbGet { namespace, key })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "blackboard", "set"]) => {
+            let input: BbCasSetInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::BbCasSet {
+                        namespace: input.namespace,
+                        key: input.key,
+                        expected_version: input.expected_version,
+                        value_json: input.value_json,
+                        updated_by: input.updated_by,
+                    })
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "blackboard", "search"]) => {
+            let (Some(project_id), Some(q)) =
+                (query.get("project_id").cloned(), query.get("q").cloned())
+            else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing_param",
+                    "query params project_id and q are required",
+                );
+            };
+            let tier = query.get("tier").cloned();
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20)
+                .clamp(1, 200);
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::BbSearch {
+                        project_id,
+                        query: q,
+                        tier,
+                        limit,
+                    })
+                    .await,
+            )
+        }
+
+        // 9. Config, Prompts, Quota, Sleepytoken, Remote, Built-in LLM
+        (Method::GET, ["api", "v1", "config"]) => {
+            ipc_to_http(state.core.handle_request(IpcRequest::ConfigGet).await)
+        }
+        (Method::POST, ["api", "v1", "config"]) => {
+            let patch: ConfigPatch = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::ConfigUpdate(patch))
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "llm", "test"]) => {
+            let input: LlmTestInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match state.core.test_custom_llm(&input.prompt).await {
+                Ok(reply) => json_ok(&json!({ "ok": true, "reply": reply })),
+                Err((code, msg)) => err_response(code_to_status(&code), &code, &msg),
+            }
+        }
+        (Method::GET, ["api", "v1", "prompts"]) => {
+            ipc_to_http(state.core.handle_request(IpcRequest::PromptList).await)
+        }
+        (Method::POST, ["api", "v1", "prompts", "export"]) => {
+            let input: DestInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::PromptExportZip { dest: input.dest })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "prompts", "import"]) => {
+            let input: SrcInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::PromptImportZip { src: input.src })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "prompts", "rollback"]) => {
+            let input: RollbackInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::PromptRollback {
+                        backup_name: input.backup_name,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "prompts", role]) => {
+            let input: PromptSaveInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::PromptSave {
+                        role: percent_decode(role),
+                        content: input.content,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "prompts", role, "reset"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::PromptReset {
+                    role: percent_decode(role),
+                })
+                .await,
+        ),
+        (Method::GET, ["api", "v1", "quota"]) => {
+            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+                IpcResponse::Snapshot(snap) => json_ok(&snap.quota),
+                other => ipc_to_http(other),
+            }
+        }
+        (Method::POST, ["api", "v1", "quota", "probe"]) => {
+            ipc_to_http(state.core.handle_request(IpcRequest::QuotaProbeNow).await)
+        }
+        (Method::POST, ["api", "v1", "sleepytoken", "tick"]) => {
+            let input: ProjectIdInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::SleepytokenTick {
+                        project_id: input.project_id,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "remote", "toggle"]) => {
+            let input: RemoteToggleInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::RemoteToggle {
+                        enabled: input.enabled,
+                        password: input.password,
+                    })
+                    .await,
+            )
+        }
+
+        _ => err_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("no route for {} {path} (see GET /api.md)", method.as_str()),
+        ),
+    }
+}
+
+async fn handle_bot_wait(
+    state: &DebugApiState,
+    bot_id: &str,
+    input: WaitInput,
+) -> Response<Full<Bytes>> {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(input.timeout_ms.clamp(100, 300_000));
+    let poll = Duration::from_millis(input.poll_ms.clamp(50, 2_000));
+    let channel_id = input.channel_id.unwrap_or_else(|| "main".into());
+
+    loop {
+        let view = match state.core.read_bot_terminal(bot_id, 100) {
+            Ok(v) => v,
+            Err((code, msg)) => return err_response(code_to_status(&code), &code, &msg),
+        };
+        let tail_text = view.lines.join("\n");
+
+        let state_ok = input.state_in.is_empty() || input.state_in.contains(&view.state);
+        let contains_ok = input
+            .contains_text
+            .as_deref()
+            .is_none_or(|needle| tail_text.contains(needle));
+        let not_contains_ok = input
+            .not_contains_text
+            .as_deref()
+            .is_none_or(|needle| !tail_text.contains(needle));
+
+        let mut new_chat = Vec::new();
+        let chat_ok = if let Some(after_id) = input.chat_after_id.as_deref() {
+            let pid = input.project_id.clone().or_else(|| {
+                state
+                    .core
+                    .store()
+                    .get_bot(bot_id)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.project_id)
+            });
+            if let Some(pid) = pid
+                && let IpcResponse::ChatMessages(msgs) = state
+                    .core
+                    .handle_request(IpcRequest::ChatList {
+                        project_id: pid,
+                        channel_id: channel_id.clone(),
+                        limit: 200,
+                    })
+                    .await
+                && let Some(pos) = msgs.iter().position(|m| m.id == after_id)
+            {
+                new_chat = msgs[pos + 1..].to_vec();
+            }
+            !new_chat.is_empty()
+        } else {
+            true
+        };
+
+        let matched = state_ok && contains_ok && not_contains_ok && chat_ok;
+        if matched || start.elapsed() >= timeout {
+            return json_ok(&json!({
+                "matched": matched,
+                "elapsed_ms": start.elapsed().as_millis() as u64,
+                "bot_state": view.state,
+                "running": view.running,
+                "terminal_tail": tail_text,
+                "new_chat_messages": new_chat,
+            }));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+fn parse_named_key(name: &str) -> Option<KeyInput> {
+    let trimmed = name.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Ctrl+")
+        .or_else(|| trimmed.strip_prefix("ctrl+"))
+        .or_else(|| trimmed.strip_prefix("CTRL+"))
+    {
+        let mut chars = rest.chars();
+        let ch = chars.next()?;
+        if chars.next().is_none() {
+            return Some(KeyInput {
+                action: KeyAction::Press,
+                key: KeyCode::Char(ch.to_ascii_lowercase()),
+                mods: Mods(Mods::CTRL),
+                utf8: String::new(),
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("Alt+")
+        .or_else(|| trimmed.strip_prefix("alt+"))
+    {
+        let mut chars = rest.chars();
+        let ch = chars.next()?;
+        if chars.next().is_none() {
+            return Some(KeyInput {
+                action: KeyAction::Press,
+                key: KeyCode::Char(ch),
+                mods: Mods(Mods::ALT),
+                utf8: ch.to_string(),
+            });
+        }
+        return None;
+    }
+    let key = match trimmed.to_ascii_lowercase().as_str() {
+        "enter" | "return" => KeyCode::Enter,
+        "tab" => KeyCode::Tab,
+        "backspace" => KeyCode::Backspace,
+        "escape" | "esc" => KeyCode::Escape,
+        "up" | "arrowup" => KeyCode::Up,
+        "down" | "arrowdown" => KeyCode::Down,
+        "left" | "arrowleft" => KeyCode::Left,
+        "right" | "arrowright" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
+        "delete" | "del" => KeyCode::Delete,
+        "space" => KeyCode::Char(' '),
+        _ => {
+            let mut chars = trimmed.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(ch)
+        }
+    };
+    let utf8 = match key {
+        KeyCode::Char(c) => c.to_string(),
+        _ => String::new(),
+    };
+    Some(KeyInput {
+        action: KeyAction::Press,
+        key,
+        mods: Mods::default(),
+        utf8,
+    })
+}
+
+fn ipc_to_http(resp: IpcResponse) -> Response<Full<Bytes>> {
+    match resp {
+        IpcResponse::Error { code, message } => {
+            err_response(code_to_status(&code), &code, &message)
+        }
+        IpcResponse::CasConflict {
+            current_version,
+            current_value_json,
+        } => Response::builder()
+            .status(StatusCode::CONFLICT)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                json!({
+                    "error": {
+                        "code": "cas_conflict",
+                        "message": "expected_version mismatch",
+                        "current_version": current_version,
+                        "current_value_json": current_value_json,
+                    }
+                })
+                .to_string(),
+            )))
+            .unwrap(),
+        IpcResponse::Ack { message } => json_ok(&json!({ "ok": true, "message": message })),
+        IpcResponse::Snapshot(s) => json_ok(&s),
+        IpcResponse::Config(c) => json_ok(&c),
+        IpcResponse::Project(p) => json_ok(&p),
+        IpcResponse::Bot(b) => json_ok(&b),
+        IpcResponse::ChatMessage(m) => json_ok(&m),
+        IpcResponse::ChatMessages(ms) => json_ok(&ms),
+        IpcResponse::InboxItem(i) => json_ok(&i),
+        IpcResponse::InboxItems(is) => json_ok(&is),
+        IpcResponse::BlackboardEntry(e) => json_ok(&e),
+        IpcResponse::BlackboardEntries(es) => json_ok(&es),
+        IpcResponse::SearchHits(h) => json_ok(&h),
+        IpcResponse::Task(t) => json_ok(&t),
+        IpcResponse::ShimVerdict {
+            allow,
+            extra_args,
+            reason,
+        } => json_ok(&json!({ "allow": allow, "extra_args": extra_args, "reason": reason })),
+        IpcResponse::Quota(q) => json_ok(&q),
+        IpcResponse::Sleepytoken(s) => json_ok(&s),
+        IpcResponse::Prompts(prompts) => json_ok(&prompts),
+        IpcResponse::Prompt(p) => json_ok(&p),
+        IpcResponse::PathResult { path } => json_ok(&json!({ "path": path })),
+        IpcResponse::BackupResult { backup } => json_ok(&json!({ "backup": backup })),
+        IpcResponse::RemoteStatus(r) => json_ok(&r),
+    }
+}
+
+fn code_to_status(code: &str) -> StatusCode {
+    match code {
+        "not_found" => StatusCode::NOT_FOUND,
+        "invalid_request"
+        | "bad_request"
+        | "invalid_input"
+        | "invalid_slot"
+        | "pow_invalid"
+        | "review_evidence_missing" => StatusCode::BAD_REQUEST,
+        "unauthorized" => StatusCode::UNAUTHORIZED,
+        "conflict" | "cas_conflict" | "allowlist_violation" | "merge_conflict" => {
+            StatusCode::CONFLICT
+        }
+        "session_stopped" => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response<Full<Bytes>>> {
+    serde_json::from_slice(body).map_err(|e| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("JSON parse error: {e}"),
+        )
+    })
+}
+
+fn json_ok<T: Serialize>(value: &T) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn err_response(status: StatusCode, code: &str, message: &str) -> Response<Full<Bytes>> {
+    let body = json!({ "error": { "code": code, "message": message } }).to_string();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn parse_query(q: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex, 16)
+                {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// --- Request DTOs with ergonomic defaults ---
+
+#[derive(Deserialize)]
+struct ProjectUpsertInput {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    primary_repo_path: PathBuf,
+    #[serde(default)]
+    readonly_repos: Vec<PathBuf>,
+    #[serde(default = "default_safety_mode")]
+    safety_mode: SafetyMode,
+    #[serde(default = "default_jrpg_theme")]
+    jrpg_theme: JrpgTheme,
+    #[serde(default)]
+    template_source: Option<String>,
+    #[serde(default)]
+    config_json: Option<Value>,
+}
+
+fn default_safety_mode() -> SafetyMode {
+    SafetyMode::Tiered
+}
+
+fn default_jrpg_theme() -> JrpgTheme {
+    JrpgTheme::Office
+}
+
+#[derive(Deserialize)]
+struct BotSpawnInput {
+    #[serde(default)]
+    id: Option<String>,
+    project_id: String,
+    #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
+    avatar_id: Option<String>,
+    engine: EngineKind,
+    #[serde(default = "default_bot_role")]
+    role: BotRole,
+    #[serde(default)]
+    model_slot: Option<ModelSlot>,
+    #[serde(default)]
+    safety_mode: Option<SafetyMode>,
+    #[serde(default)]
+    account_profile: Option<String>,
+    #[serde(default = "default_true")]
+    mcp_enabled: bool,
+    #[serde(default)]
+    bare_profile: Option<bool>,
+    #[serde(default)]
+    worktree_slug: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+fn default_bot_role() -> BotRole {
+    BotRole::Worker
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct BotInputPayload {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    enter: bool,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    raw_base64: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResizeInput {
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Deserialize)]
+struct WaitInput {
+    #[serde(default)]
+    state_in: Vec<BotState>,
+    #[serde(default)]
+    contains_text: Option<String>,
+    #[serde(default)]
+    not_contains_text: Option<String>,
+    #[serde(default)]
+    chat_after_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default = "default_wait_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_wait_poll_ms")]
+    poll_ms: u64,
+}
+
+fn default_wait_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_wait_poll_ms() -> u64 {
+    250
+}
+
+#[derive(Deserialize)]
+struct ChatPostInput {
+    project_id: String,
+    #[serde(default = "default_main_channel")]
+    channel_id: String,
+    #[serde(default = "default_human_sender")]
+    sender_id: String,
+    content: String,
+}
+
+fn default_main_channel() -> String {
+    "main".into()
+}
+
+fn default_human_sender() -> String {
+    "human".into()
+}
+
+#[derive(Deserialize)]
+struct ResolveInboxInput {
+    approved: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TaskUpsertInput {
+    #[serde(default)]
+    id: Option<String>,
+    project_id: String,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    deps: Vec<String>,
+    #[serde(default)]
+    assignee_bot_id: Option<String>,
+    #[serde(default)]
+    reviewer_bot_id: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    status: Option<TaskStatus>,
+}
+
+#[derive(Deserialize)]
+struct ReviewVerdictInput {
+    approved: bool,
+    #[serde(default)]
+    findings: String,
+}
+
+#[derive(Deserialize)]
+struct BbCasSetInput {
+    namespace: String,
+    key: String,
+    expected_version: u64,
+    value_json: String,
+    #[serde(default = "default_human_sender")]
+    updated_by: String,
+}
+
+#[derive(Deserialize)]
+struct DestInput {
+    dest: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct SrcInput {
+    src: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct TemplateImportInput {
+    src: PathBuf,
+    repo_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct PromptSaveInput {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct RollbackInput {
+    backup_name: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectIdInput {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+struct RemoteToggleInput {
+    enabled: bool,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LlmTestInput {
+    prompt: String,
+}

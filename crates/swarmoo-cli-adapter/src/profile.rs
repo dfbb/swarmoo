@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use swarmoo_core::{BotRole, EngineKind, SwarmooPaths};
+use swarmoo_core::{BotRole, EngineKind, SafetyMode, SwarmooPaths};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
@@ -21,6 +21,7 @@ pub struct ProfileSpec {
     pub project_id: String,
     pub engine: EngineKind,
     pub role: BotRole,
+    pub safety_mode: SafetyMode,
     pub bare_profile: bool,
     pub read_only: bool,
     pub mcp_enabled: bool,
@@ -30,6 +31,14 @@ pub struct ProfileSpec {
     pub account_source_dir: Option<PathBuf>,
     pub worktree_path: PathBuf,
     pub model: Option<String>,
+    pub effort: Option<String>,
+    pub hot_context: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CliCapabilities {
+    pub effective_mcp: bool,
+    pub native_hot_memory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,26 +49,63 @@ pub struct LaunchPlan {
     pub cwd: PathBuf,
     pub profile_dir: Option<PathBuf>,
     pub mcp_config_path: Option<PathBuf>,
+    pub capabilities: CliCapabilities,
 }
 
 pub fn is_bare_profile_default(role: BotRole) -> bool {
-    matches!(role, BotRole::Worker | BotRole::Reviewer)
+    role.default_bare_profile()
+}
+
+fn is_concrete_model(model: Option<&str>) -> Option<&str> {
+    let raw = model?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "default"
+            | "auto"
+            | "default-planner"
+            | "default-coder"
+            | "default-reviewer"
+            | "cheap-summarizer"
+    ) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn is_concrete_effort(effort: Option<&str>) -> Option<&str> {
+    let raw = effort?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "default" | "auto") {
+        return None;
+    }
+    Some(raw)
 }
 
 pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError> {
     let real_path_str = spec.real_path.to_string_lossy().into_owned();
-    let child_path = match &spec.shim_dir {
-        Some(dir) => {
-            let mut entries = vec![dir.clone()];
-            entries.extend(std::env::split_paths(&spec.real_path));
-            std::env::join_paths(entries)
-                .unwrap_or_else(|_| spec.real_path.clone())
-                .to_string_lossy()
-                .into_owned()
-        }
-        None => real_path_str.clone(),
-    };
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = &spec.shim_dir {
+        path_entries.push(dir.clone());
+    }
+    if let Some(exe_dir) = spec.swarmoo_exe.parent()
+        && !exe_dir.as_os_str().is_empty()
+    {
+        path_entries.push(exe_dir.to_path_buf());
+    }
+    path_entries.extend(std::env::split_paths(&spec.real_path));
+    let child_path = std::env::join_paths(path_entries)
+        .unwrap_or_else(|_| spec.real_path.clone())
+        .to_string_lossy()
+        .into_owned();
 
+    let hot_context_path = spec.paths.profile_dir(&spec.bot_id).join("hot_context.md");
     // Always export Swarmoo socket & identity env vars even when Tier-2 overrides HOME.
     let mut env = vec![
         (
@@ -69,10 +115,19 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
         ("SWARMOO_BOT_ID".to_string(), spec.bot_id.clone()),
         ("SWARMOO_PROJECT_ID".to_string(), spec.project_id.clone()),
         ("SWARMOO_REAL_PATH".to_string(), real_path_str),
+        (
+            "SWARMOO_HOT_CONTEXT".to_string(),
+            hot_context_path.to_string_lossy().into_owned(),
+        ),
         ("PATH".to_string(), child_path),
     ];
 
-    let profile_dir = if spec.bare_profile {
+    let needs_engine_settings = matches!(spec.engine, EngineKind::Agy | EngineKind::ClaudeCode);
+    let profile_dir = if spec.bare_profile
+        || spec.account_source_dir.is_some()
+        || spec.mcp_enabled
+        || needs_engine_settings
+    {
         let dir = spec.paths.profile_dir(&spec.bot_id);
         fs::create_dir_all(&dir)?;
         Some(dir)
@@ -80,88 +135,177 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
         None
     };
 
+    let model = is_concrete_model(spec.model.as_deref());
+    let effort = is_concrete_effort(spec.effort.as_deref());
+    let hot_context = spec
+        .hot_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut args = Vec::new();
     let mut mcp_config_path = None;
+    let mut capabilities = CliCapabilities::default();
     let program = match spec.engine {
         EngineKind::ClaudeCode => {
             if let Some(pdir) = &profile_dir {
-                env.push((
-                    "CLAUDE_CONFIG_DIR".into(),
-                    pdir.to_string_lossy().into_owned(),
-                ));
-                link_whitelisted_auth(
-                    spec.account_source_dir.as_deref(),
-                    pdir,
-                    &[".credentials.json", "credentials.json"],
-                )?;
-                let mcp_path = write_mcp_config(pdir, spec.mcp_enabled, &spec.swarmoo_exe)?;
-                args.push("--strict-mcp-config".into());
-                args.push("--mcp-config".into());
-                args.push(mcp_path.to_string_lossy().into_owned());
-                args.push("--disable-slash-commands".into());
-                args.push("--setting-sources".into());
-                args.push(String::new());
-                args.push("--no-chrome".into());
-                env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
-                env.push(("CLAUDE_CODE_DISABLE_FILE_MENTIONS".into(), "1".into()));
-                mcp_config_path = Some(mcp_path);
+                if spec.account_source_dir.is_some() {
+                    env.push((
+                        "CLAUDE_CONFIG_DIR".into(),
+                        pdir.to_string_lossy().into_owned(),
+                    ));
+                    link_whitelisted_auth(
+                        spec.account_source_dir.as_deref(),
+                        pdir,
+                        &[".credentials.json", "credentials.json"],
+                    )?;
+                }
+                // Suppress user-plugin hooks (e.g. superpowers:*) without --safe-mode
+                // (which disables --mcp-config) or --setting-sources local (which drops OAuth).
+                let settings_path = write_claude_settings(pdir)?;
+                args.push("--settings".into());
+                args.push(settings_path.to_string_lossy().into_owned());
+                if spec.bare_profile {
+                    let mcp_path = write_mcp_config(pdir, spec.mcp_enabled, &spec.swarmoo_exe)?;
+                    args.push("--strict-mcp-config".into());
+                    args.push("--mcp-config".into());
+                    args.push(mcp_path.to_string_lossy().into_owned());
+                    args.push("--no-chrome".into());
+                    env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
+                    env.push(("CLAUDE_CODE_DISABLE_FILE_MENTIONS".into(), "1".into()));
+                    mcp_config_path = Some(mcp_path);
+                } else if spec.mcp_enabled {
+                    let mcp_path = write_mcp_config(pdir, true, &spec.swarmoo_exe)?;
+                    args.push("--strict-mcp-config".into());
+                    args.push("--mcp-config".into());
+                    args.push(mcp_path.to_string_lossy().into_owned());
+                    mcp_config_path = Some(mcp_path);
+                }
             }
+            args.push("--disable-slash-commands".into());
             if spec.read_only {
                 args.push("--permission-mode".into());
                 args.push("plan".into());
+                if spec.mcp_enabled {
+                    args.push("--allowedTools".into());
+                    args.push("mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__chat_post,mcp__swarmoo__bot_list,mcp__swarmoo__task_list".into());
+                }
                 args.push("--disallowedTools".into());
-                args.push("Edit,Write,NotebookEdit,Bash,Task".into());
+                args.push("Edit,Write,NotebookEdit,Bash,Task,Skill".into());
             } else {
+                if spec.safety_mode == SafetyMode::Yolo {
+                    args.push("--dangerously-skip-permissions".into());
+                }
+                args.push("--allowedTools".into());
+                args.push(if spec.mcp_enabled {
+                    "mcp__swarmoo__*,Bash(swarmoo *)".into()
+                } else {
+                    "Bash(swarmoo *)".into()
+                });
                 args.push("--disallowedTools".into());
-                args.push("Task".into());
+                args.push("Task,Skill".into());
             }
-            if let Some(model) = &spec.model {
+            if let Some(ctx) = hot_context {
+                args.push("--append-system-prompt".into());
+                args.push(ctx.to_string());
+            }
+            if let Some(model) = model {
                 args.push("--model".into());
-                args.push(model.clone());
+                args.push(model.to_string());
             }
+            if let Some(effort) = effort {
+                args.push("--effort".into());
+                args.push(effort.to_string());
+            }
+            capabilities = CliCapabilities {
+                effective_mcp: spec.mcp_enabled && mcp_config_path.is_some(),
+                native_hot_memory: true,
+            };
             "claude".to_string()
         }
         EngineKind::Codex => {
+            // Run isolated from Codex's shared background app-server daemon so
+            // per-bot SWARMOO_* env vars, PATH shims, and swarmoo CLI remain intact.
+            args.push("--no-daemon".into());
             if let Some(pdir) = &profile_dir {
-                env.push(("CODEX_HOME".into(), pdir.to_string_lossy().into_owned()));
-                link_whitelisted_auth(spec.account_source_dir.as_deref(), pdir, &["auth.json"])?;
-                fs::write(
-                    pdir.join("config.toml"),
-                    "[features]\nmulti_agent = false\nplugins = false\nmemories = false\n",
-                )?;
-                args.extend(
-                    [
-                        "--ignore-user-config",
-                        "--ignore-rules",
-                        "-c",
-                        "project_doc_max_bytes=0",
-                        "--disable",
-                        "multi_agent",
-                        "--disable",
-                        "plugins",
-                        "--disable",
-                        "skills",
-                        "--disable",
-                        "memories",
-                    ]
-                    .into_iter()
-                    .map(String::from),
-                );
+                if spec.account_source_dir.is_some() {
+                    env.push(("CODEX_HOME".into(), pdir.to_string_lossy().into_owned()));
+                    link_whitelisted_auth(
+                        spec.account_source_dir.as_deref(),
+                        pdir,
+                        &["auth.json", "config.toml"],
+                    )?;
+                }
+                if spec.bare_profile {
+                    if !pdir.join("config.toml").exists() {
+                        fs::write(
+                            pdir.join("config.toml"),
+                            "[features]\nmulti_agent = false\nplugins = false\nmemories = false\n",
+                        )?;
+                    }
+                    args.extend(
+                        [
+                            "-c",
+                            "project_doc_max_bytes=0",
+                            "--disable",
+                            "multi_agent",
+                            "--disable",
+                            "plugins",
+                            "--disable",
+                            "memories",
+                        ]
+                        .into_iter()
+                        .map(String::from),
+                    );
+                }
             }
-            args.push("-s".into());
-            args.push(if spec.read_only {
-                "read-only".into()
+            if spec.mcp_enabled {
+                let exe = spec.swarmoo_exe.to_string_lossy();
+                let home = spec.paths.home().to_string_lossy();
+                args.push("-c".into());
+                args.push(format!("mcp_servers.swarmoo.command={}", toml_quote(&exe)));
+                args.push("-c".into());
+                args.push("mcp_servers.swarmoo.args=[\"mcp\"]".into());
+                args.push("-c".into());
+                args.push(format!(
+                    "mcp_servers.swarmoo.env={{SWARMOO_HOME={},SWARMOO_BOT_ID={},SWARMOO_PROJECT_ID={}}}",
+                    toml_quote(&home),
+                    toml_quote(&spec.bot_id),
+                    toml_quote(&spec.project_id),
+                ));
+                args.push("-c".into());
+                args.push("mcp_servers.swarmoo.default_tools_approval_mode=\"approve\"".into());
+            }
+            if let Some(ctx) = hot_context {
+                args.push("-c".into());
+                args.push(format!("developer_instructions={}", toml_quote(ctx)));
+            }
+            if spec.read_only {
+                args.push("-s".into());
+                args.push("read-only".into());
+            } else if spec.safety_mode == SafetyMode::Yolo {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
             } else {
-                "workspace-write".into()
-            });
-            if let Some(model) = &spec.model {
-                args.push("-m".into());
-                args.push(model.clone());
+                args.push("-s".into());
+                args.push("workspace-write".into());
             }
+            if let Some(model) = model {
+                args.push("-m".into());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effort {
+                args.push("-c".into());
+                args.push(format!("model_reasoning_effort={}", toml_quote(effort)));
+            }
+            capabilities = CliCapabilities {
+                effective_mcp: spec.mcp_enabled,
+                native_hot_memory: true,
+            };
             "codex".to_string()
         }
         EngineKind::Agy => {
-            if let Some(pdir) = &profile_dir {
+            if let Some(pdir) = &profile_dir
+                && spec.account_source_dir.is_some()
+            {
                 let xdg = pdir.join(".config");
                 fs::create_dir_all(&xdg)?;
                 env.push(("XDG_CONFIG_HOME".into(), xdg.to_string_lossy().into_owned()));
@@ -171,29 +315,44 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
                     pdir,
                     &["auth.json", "credentials.json"],
                 )?;
-                args.push("--disable-extensions".into());
-                args.push("--disable-swarm".into());
-                if spec.mcp_enabled {
-                    let mcp_path = write_mcp_config(pdir, true, &spec.swarmoo_exe)?;
-                    args.push("--mcp-config".into());
-                    args.push(mcp_path.to_string_lossy().into_owned());
-                    mcp_config_path = Some(mcp_path);
-                }
             }
-            args.push("--sandbox".into());
-            args.push(if spec.read_only {
-                "read-only".into()
+            if spec.read_only {
+                args.push("--mode".into());
+                args.push("plan".into());
+                args.push("--sandbox".into());
+            } else if spec.safety_mode == SafetyMode::Yolo {
+                args.push("--dangerously-skip-permissions".into());
+                args.push("--mode".into());
+                args.push("auto".into());
             } else {
-                "workspace-write".into()
-            });
-            if let Some(model) = &spec.model {
+                args.push("--mode".into());
+                args.push("accept-edits".into());
+            }
+            if let Some(pdir) = &profile_dir {
+                // Trust and add profile_dir in all modes so reading hot_context.md never prompts.
+                let settings_path = write_agy_settings(pdir, &spec.worktree_path)?;
+                args.push("--settings".into());
+                args.push(settings_path.to_string_lossy().into_owned());
+                args.push("--add-dir".into());
+                args.push(pdir.to_string_lossy().into_owned());
+            }
+            if spec.bare_profile {
+                args.push("--disable-slash-commands".into());
+            }
+            if let Some(model) = model {
                 args.push("--model".into());
-                args.push(model.clone());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effort {
+                args.push("--effort".into());
+                args.push(effort.to_string());
             }
             "agy".to_string()
         }
         EngineKind::OpenCode | EngineKind::Pi | EngineKind::DshTui => {
-            if let Some(pdir) = &profile_dir {
+            if let Some(pdir) = &profile_dir
+                && spec.bare_profile
+            {
                 let xdg = pdir.join(".config");
                 fs::create_dir_all(&xdg)?;
                 env.push(("HOME".into(), pdir.to_string_lossy().into_owned()));
@@ -215,9 +374,9 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
                 });
                 env.push(("OPENCODE_CONFIG_CONTENT".into(), cfg.to_string()));
             }
-            if let Some(model) = &spec.model {
+            if let Some(model) = model {
                 args.push("--model".into());
-                args.push(model.clone());
+                args.push(model.to_string());
             }
             match spec.engine {
                 EngineKind::OpenCode => "opencode".to_string(),
@@ -235,7 +394,53 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
         cwd: spec.worktree_path.clone(),
         profile_dir,
         mcp_config_path,
+        capabilities,
     })
+}
+
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_claude_settings(profile_dir: &Path) -> Result<PathBuf, AdapterError> {
+    let path = profile_dir.join("claude_settings.json");
+    let body = json!({ "disableAllHooks": true });
+    fs::write(&path, serde_json::to_string_pretty(&body)?)?;
+    Ok(path)
+}
+
+fn write_agy_settings(profile_dir: &Path, worktree_path: &Path) -> Result<PathBuf, AdapterError> {
+    let path = profile_dir.join("agy_settings.json");
+    let mut trusted = Vec::new();
+    for dir in [worktree_path, profile_dir] {
+        let raw = dir.to_string_lossy().into_owned();
+        if !trusted.contains(&raw) {
+            trusted.push(raw);
+        }
+        if let Ok(canon) = fs::canonicalize(dir) {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if !trusted.contains(&canon_str) {
+                trusted.push(canon_str);
+            }
+        }
+    }
+    let body = json!({ "trustedWorkspaces": trusted });
+    fs::write(&path, serde_json::to_string_pretty(&body)?)?;
+    Ok(path)
 }
 
 fn write_mcp_config(

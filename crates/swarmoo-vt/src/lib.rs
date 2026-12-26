@@ -38,6 +38,10 @@ pub fn format_plain_active_screen(term: &Terminal) -> String {
     term.format_plain_active_screen()
 }
 
+pub fn format_plain_tail(term: &Terminal, tail_lines: usize) -> Vec<String> {
+    term.format_plain_tail(tail_lines)
+}
+
 pub fn format_vt_replay(term: &Terminal) -> Vec<u8> {
     term.format_vt_replay()
 }

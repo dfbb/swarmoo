@@ -234,4 +234,12 @@ async fn concurrent_group_commit_writes_and_wal_reads_proceed_without_sqlite_bus
 
     let persisted = store.list_chat_messages("proj-burst", "main", 100).unwrap();
     assert_eq!(persisted.len(), 64);
+
+    // Requesting fewer rows than stored must return the newest `limit` in chronological order.
+    let latest_five = store.list_chat_messages("proj-burst", "main", 5).unwrap();
+    let contents: Vec<&str> = latest_five.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec!["payload-59", "payload-60", "payload-61", "payload-62", "payload-63"]
+    );
 }

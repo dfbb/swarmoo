@@ -4,7 +4,7 @@ use std::time::Duration;
 use swarmoo_core::{
     BotSpawnSpec, BotState, ChatMessage, ConfigPatch, EngineKind, InboxCategory, InboxNew,
     InboxScope, IpcClient, IpcEvent, IpcFrame, IpcListener, IpcRequest, IpcResponse, JrpgTheme,
-    Locale, MAX_IPC_FRAME_BYTES, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN, PaseoMode,
+    Locale, MAX_IPC_FRAME_BYTES, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN,
     PowCommandResult, PowEvidence, ProjectSpec, SafetyMode, TaskSpec, TaskStatus, read_frame,
     write_frame,
 };
@@ -124,11 +124,6 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
             branch: None,
             status: Some(TaskStatus::InProgress),
         }),
-        IpcRequest::PaseoStart {
-            project_id: "p1".into(),
-            mode: PaseoMode::LeadSidekick,
-            goal: "ship".into(),
-        },
         IpcRequest::TaskSubmitPow {
             task_id: "t1".into(),
             pow: PowEvidence {

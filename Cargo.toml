@@ -91,8 +91,8 @@ http-body-util = "0.1"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
-# Desktop GUI & TUI (wayland + x11 runtime dlopen + wgpu; zero gtk-sys)
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+# Desktop GUI & TUI (wayland + x11 runtime dlopen + wgpu + clipboard; zero gtk-sys)
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 wgpu = "30"
 ratatui = "0.30"

@@ -123,6 +123,11 @@ async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
         "inbox_ack",
         "chat_post",
         "task_submit_pow",
+        "bot_list",
+        "bot_spawn",
+        "task_create",
+        "task_list",
+        "task_review",
     ];
     assert_eq!(names, expected);
     assert_eq!(TOOL_NAMES, expected);
@@ -343,6 +348,129 @@ async fn tools_call_surfaces_cas_conflict_ipc_error_and_jsonrpc_errors_faithfull
 
     assert_eq!(responses[2]["error"]["code"], -32602);
     assert_eq!(responses[3]["error"]["code"], -32601);
+
+    ipc_task.abort();
+}
+
+#[tokio::test]
+async fn tools_call_supports_bot_and_task_orchestration_tools() {
+    let (_dir, paths) = test_paths();
+    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
+        IpcRequest::GetSnapshot => IpcResponse::Snapshot(swarmoo_core::WorkspaceSnapshot {
+            projects: vec![],
+            bots: vec![
+                swarmoo_core::Bot {
+                    id: "b1".into(),
+                    project_id: "proj-1".into(),
+                    nickname: "Alice".into(),
+                    avatar_id: "worker".into(),
+                    engine: swarmoo_core::EngineKind::Codex,
+                    role: swarmoo_core::BotRole::Worker,
+                    model_slot: swarmoo_core::ModelSlot::Coder,
+                    safety_mode: Some(swarmoo_core::SafetyMode::Tiered),
+                    account_profile: None,
+                    mcp_enabled: true,
+                    state: swarmoo_core::BotState::Idle,
+                    worktree_path: None,
+                    bare_profile: true,
+                },
+                swarmoo_core::Bot {
+                    id: "b-other".into(),
+                    project_id: "proj-2".into(),
+                    nickname: "Other".into(),
+                    avatar_id: "worker".into(),
+                    engine: swarmoo_core::EngineKind::Agy,
+                    role: swarmoo_core::BotRole::Worker,
+                    model_slot: swarmoo_core::ModelSlot::Coder,
+                    safety_mode: Some(swarmoo_core::SafetyMode::Tiered),
+                    account_profile: None,
+                    mcp_enabled: true,
+                    state: swarmoo_core::BotState::Idle,
+                    worktree_path: None,
+                    bare_profile: true,
+                },
+            ],
+            tasks: vec![swarmoo_core::BlackboardTask {
+                id: "t1".into(),
+                project_id: "proj-1".into(),
+                swarm_id: None,
+                title: "Build".into(),
+                deps: vec![],
+                assignee_bot_id: Some("b1".into()),
+                reviewer_bot_id: None,
+                branch: None,
+                status: swarmoo_core::TaskStatus::Pending,
+                pow_status: None,
+                pow_evidence_json: None,
+                review_rounds: 0,
+            }],
+            user_inbox: vec![],
+            quota: Default::default(),
+            ledger: Default::default(),
+            remote: Default::default(),
+            config: Default::default(),
+        }),
+        IpcRequest::BotSpawn(spec) => IpcResponse::Bot(swarmoo_core::Bot {
+            id: spec.id.unwrap_or_else(|| "b-new".into()),
+            project_id: spec.project_id,
+            nickname: spec.nickname.unwrap_or_else(|| "Bob".into()),
+            avatar_id: "worker".into(),
+            engine: spec.engine,
+            role: spec.role,
+            model_slot: spec.model_slot,
+            safety_mode: spec.safety_mode,
+            account_profile: None,
+            mcp_enabled: spec.mcp_enabled,
+            state: swarmoo_core::BotState::Idle,
+            worktree_path: None,
+            bare_profile: spec.bare_profile,
+        }),
+        IpcRequest::TaskUpsert(spec) => IpcResponse::Task(swarmoo_core::BlackboardTask {
+            id: spec.id.unwrap_or_else(|| "t-new".into()),
+            project_id: spec.project_id,
+            swarm_id: spec.swarm_id,
+            title: spec.title,
+            deps: spec.deps,
+            assignee_bot_id: spec.assignee_bot_id,
+            reviewer_bot_id: spec.reviewer_bot_id,
+            branch: spec.branch,
+            status: spec.status.unwrap_or(swarmoo_core::TaskStatus::Pending),
+            pow_status: None,
+            pow_evidence_json: None,
+            review_rounds: 0,
+        }),
+        _ => IpcResponse::ack("reviewed"),
+    })
+    .await;
+
+    let ctx = McpContext::new(paths.ipc_socket(), Some("admin-1".into()), Some("proj-1".into()));
+    let responses = run_session(
+        ctx,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bot_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bot_spawn","arguments":{"engine":"codex","role":"worker","nickname":"Bob"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_create","arguments":{"title":"Write run.sh","assignee_bot_id":"b1"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_review","arguments":{"task_id":"t1","approved":true,"findings":"ok"}}}),
+        ],
+    )
+    .await;
+
+    assert_eq!(responses.len(), 5);
+    let bots: Vec<Value> = serde_json::from_str(responses[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0]["id"], "b1");
+    let tasks: Vec<Value> = serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], "t1");
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert_eq!(responses[4]["result"]["isError"], false);
+
+    let seen = recorded.lock().unwrap().clone();
+    assert!(matches!(&seen[1], IpcRequest::BotSpawn(s) if s.project_id == "proj-1" && s.mcp_enabled));
+    assert!(matches!(&seen[2], IpcRequest::TaskUpsert(t) if t.project_id == "proj-1" && t.title == "Write run.sh"));
+    assert!(matches!(&seen[4], IpcRequest::TaskReviewVerdict { task_id, approved: true, .. } if task_id == "t1"));
 
     ipc_task.abort();
 }

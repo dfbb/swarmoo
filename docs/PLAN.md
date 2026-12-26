@@ -70,7 +70,7 @@ Every ticket within the same parallel wave owns **strictly disjoint files**. No 
 | Spec Section | Topic | Covered by Tickets |
 | :--- | :--- | :--- |
 | **ID-1** | Single-binary subcommands (`swarmoo`, `tui`, `daemon`, `mcp`, `inbox/bb/chat/status/msg`, `__shim`), `~/.swarmoo/` (`SWARMOO_HOME`), `CWD=/`, OS service install & anti-sleep, zero egress | `01`, `06`, `08`, `10`, `11`, `12`, `13` |
-| **ID-2** | Strict 6 core entities, `BotRole`/`BotState` (10)/`SafetyMode`/`ModelSlot`/`PaseoMode`, Human Super-Bot soft-preempt & `Ctrl+C`, 1 Admin + ephemeral Workers, Paseo 3 modes | `01`, `02`, `03`, `10`, `11`, `13` |
+| **ID-2** | Strict 6 core entities, `BotRole` (`Human`/`Admin`/`Planner`/`Worker`/`Reviewer` with role defaults)/`BotState` (10)/`SafetyMode`/`ModelSlot`, Human Super-Bot soft-preempt & `Ctrl+C`, 1 Admin + ephemeral Workers | `01`, `02`, `03`, `10`, `11`, `13` |
 | **ID-3** | SQLite WAL `group_commit` Actor + read-only pool, 9 locked tables, atomic CAS Blackboard, server-issued keys, durable priority/dedup `event_queue`, FTS5 escaping | `03`, `11` |
 | **ID-4** | Tier-1/Tier-2 CLI adapters, Bare Profile disabling native multi-agent & preserving whitelisted OAuth, explicit `SWARMOO_HOME`/`SWARMOO_REAL_PATH`, 7-tool MCP, OSC+TOML+hook 10-state & 300ms paste | `06`, `08`, `11`, `13` |
 | **ID-5** | `herdr`-style Git Worktree isolation, `-c core.fsmonitor=false -c core.hooksPath=/dev/null`, `workspace.yaml` (`env_files`/`readonly_mounts`/`cache_links`/`write_allowlist`), `-pgid`/Job Object cleanup, `Tiered`/`Yolo`/`ReadOnly` + `PATH`/git shim | `02`, `04`, `11`, `13` |
@@ -109,7 +109,7 @@ Every ticket within the same parallel wave owns **strictly disjoint files**. No 
 | **US-20** Zero-intrusion `swarmoo` CLI subcommands auto-reading `SWARMOO_HOME`/`BOT_ID`/`PROJECT_ID` | `01`, `08`, `13` |
 | **US-21** Optional minimal 7-tool stdio `swarmoo mcp` | `06`, `08`, `13` |
 | **US-22** Durable deduplicated retry `event_queue`, restart recovery, `WaitingHuman` guard, 300ms paste | `03`, `08`, `11`, `13` |
-| **US-23** 3 Paseo templates (`Plan & Delegate`, `Lead + Sidekick`, `Executor + Advisor`) | `11` |
+| **US-23** Unified 4-role Bot creation (`Admin`/`Planner`/`Worker`/`Reviewer`) with automatic role defaults | `11` |
 | **US-24** Namespaced (`Project`/`Swarm`/`Bot`) CAS Blackboard + server-issued keys | `03`, `11` |
 | **US-25** Kanban view over `blackboard_tasks` (DAG deps, assignees, branches, PoW, review rounds) | `03`, `10`, `11` |
 | **US-26** Per-task/Worker Git Worktree & branch isolation; primary repo clean/Admin view | `04`, `11` |

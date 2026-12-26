@@ -13,8 +13,39 @@ pub const PRIORITY_WORKER: i32 = 10;
 pub enum BotRole {
     Human,
     Admin,
+    Planner,
     Worker,
     Reviewer,
+}
+
+impl BotRole {
+    pub const fn default_model_slot(self) -> ModelSlot {
+        match self {
+            Self::Admin | Self::Planner => ModelSlot::Planner,
+            Self::Worker | Self::Human => ModelSlot::Coder,
+            Self::Reviewer => ModelSlot::Reviewer,
+        }
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Planner | Self::Reviewer)
+    }
+
+    pub const fn default_bare_profile(self) -> bool {
+        matches!(self, Self::Worker | Self::Reviewer)
+    }
+
+    pub const fn uses_worktree(self) -> bool {
+        matches!(self, Self::Worker)
+    }
+
+    pub const fn priority(self) -> i32 {
+        match self {
+            Self::Human => PRIORITY_HUMAN,
+            Self::Admin => PRIORITY_ADMIN,
+            Self::Planner | Self::Worker | Self::Reviewer => PRIORITY_WORKER,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,7 +79,7 @@ pub enum ModelSlot {
     AutomationSummarizer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineKind {
     ClaudeCode,
@@ -63,14 +94,6 @@ impl EngineKind {
     pub const fn is_tier1(self) -> bool {
         matches!(self, Self::ClaudeCode | Self::Codex | Self::Agy)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PaseoMode {
-    PlanAndDelegate,
-    LeadSidekick,
-    ExecutorAdvisor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

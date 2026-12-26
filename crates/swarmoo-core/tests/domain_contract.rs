@@ -3,7 +3,7 @@ use swarmoo_core::{
     BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, Config,
     ConfigPatch, EngineKind, EventStatus, InboxCategory, InboxItem, InboxNew, InboxScope,
     InboxStatus, JrpgTheme, LedgerBucket, LedgerSummary, Locale, MemoryTier, ModelSlot,
-    PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER, PaseoMode, PowCommandResult, PowEvidence,
+    PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER, PowCommandResult, PowEvidence,
     Project, ProjectSpec, PromptRecord, QuotaSnapshot, QuotaWindow, RemoteStatus, SafetyMode,
     ScheduledEvent, SearchHit, TaskSpec, TaskStatus, WorkspaceSnapshot,
 };
@@ -22,6 +22,7 @@ fn core_enums_round_trip_and_classify_tiers() {
     let roles = [
         BotRole::Human,
         BotRole::Admin,
+        BotRole::Planner,
         BotRole::Worker,
         BotRole::Reviewer,
     ];
@@ -29,6 +30,36 @@ fn core_enums_round_trip_and_classify_tiers() {
         let json = serde_json::to_string(&role).unwrap();
         assert_eq!(serde_json::from_str::<BotRole>(&json).unwrap(), role);
     }
+
+    assert_eq!(BotRole::Admin.default_model_slot(), ModelSlot::Planner);
+    assert_eq!(BotRole::Planner.default_model_slot(), ModelSlot::Planner);
+    assert_eq!(BotRole::Worker.default_model_slot(), ModelSlot::Coder);
+    assert_eq!(BotRole::Reviewer.default_model_slot(), ModelSlot::Reviewer);
+    assert_eq!(BotRole::Human.default_model_slot(), ModelSlot::Coder);
+
+    assert!(!BotRole::Admin.is_read_only());
+    assert!(BotRole::Planner.is_read_only());
+    assert!(!BotRole::Worker.is_read_only());
+    assert!(BotRole::Reviewer.is_read_only());
+    assert!(!BotRole::Human.is_read_only());
+
+    assert!(!BotRole::Admin.default_bare_profile());
+    assert!(!BotRole::Planner.default_bare_profile());
+    assert!(BotRole::Worker.default_bare_profile());
+    assert!(BotRole::Reviewer.default_bare_profile());
+    assert!(!BotRole::Human.default_bare_profile());
+
+    assert!(!BotRole::Admin.uses_worktree());
+    assert!(!BotRole::Planner.uses_worktree());
+    assert!(BotRole::Worker.uses_worktree());
+    assert!(!BotRole::Reviewer.uses_worktree());
+    assert!(!BotRole::Human.uses_worktree());
+
+    assert_eq!(BotRole::Human.priority(), PRIORITY_HUMAN);
+    assert_eq!(BotRole::Admin.priority(), PRIORITY_ADMIN);
+    assert_eq!(BotRole::Planner.priority(), PRIORITY_WORKER);
+    assert_eq!(BotRole::Worker.priority(), PRIORITY_WORKER);
+    assert_eq!(BotRole::Reviewer.priority(), PRIORITY_WORKER);
 
     let states = [
         BotState::Idle,
@@ -80,15 +111,6 @@ fn core_enums_round_trip_and_classify_tiers() {
     ] {
         let json = serde_json::to_string(&slot).unwrap();
         assert_eq!(serde_json::from_str::<ModelSlot>(&json).unwrap(), slot);
-    }
-
-    for paseo in [
-        PaseoMode::PlanAndDelegate,
-        PaseoMode::LeadSidekick,
-        PaseoMode::ExecutorAdvisor,
-    ] {
-        let json = serde_json::to_string(&paseo).unwrap();
-        assert_eq!(serde_json::from_str::<PaseoMode>(&json).unwrap(), paseo);
     }
 
     for theme in [

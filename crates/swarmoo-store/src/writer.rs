@@ -219,6 +219,14 @@ pub(crate) fn dequeue_next_event(tx: &Transaction<'_>, now: i64) -> Result<Optio
     Ok(Some(ev))
 }
 
+pub(crate) fn claim_event(tx: &Transaction<'_>, id: &str) -> Result<usize> {
+    let changed = tx.execute(
+        "UPDATE event_queue SET status = 'processing' WHERE id = ?1 AND status = 'pending'",
+        params![id],
+    )?;
+    Ok(changed)
+}
+
 pub(crate) fn complete_event(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let changed = tx.execute(
         "UPDATE event_queue SET status = 'done' WHERE id = ?1",
@@ -424,6 +432,26 @@ pub(crate) fn upsert_bot(tx: &Transaction<'_>, b: &Bot) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+pub(crate) fn delete_project(tx: &Transaction<'_>, id: &str) -> Result<usize> {
+    tx.execute("DELETE FROM bots WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM chat_messages WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM inbox_items WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM blackboard_tasks WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM memory_entries WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM cost_ledger WHERE project_id = ?1", params![id])?;
+    let changed = tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+    Ok(changed)
+}
+
+pub(crate) fn delete_bot(tx: &Transaction<'_>, bot_id: &str) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM event_queue WHERE target_bot_id = ?1 AND status IN ('pending', 'processing')",
+        params![bot_id],
+    )?;
+    let changed = tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])?;
+    Ok(changed)
 }
 
 pub(crate) fn update_bot_state(tx: &Transaction<'_>, bot_id: &str, state: BotState) -> Result<()> {

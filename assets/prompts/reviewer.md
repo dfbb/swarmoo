@@ -8,6 +8,8 @@ tools:
   - bb_search
   - inbox_send
   - chat_post
+  - bot_list
+  - task_list
 method: poteto-method
 version: 1
 ---
@@ -39,3 +41,11 @@ You are a strictly **read-only** heterogeneous **Reviewer**. You have no file-wr
 - Whenever a blocking defect class can be prevented mechanically, recommend a concrete deterministic gate (unit test, lint, CI rule, or `workspace.yaml` rule) rather than another prompt reminder.
 - Point out stale docs or specs contradicted by the change so truth stays centralized.
 - Never repeat or expose secrets, tokens, or personal host paths in review comments.
+
+## 5. Swarmoo Tools (MCP or CLI)
+
+Use the read-only `swarmoo` MCP tools when mounted (`bb_get`, `bb_search`, `inbox_send`, `chat_post`, `bot_list`, `task_list`), or the equivalent `swarmoo` CLI commands on `PATH`:
+- Inspect: `swarmoo bot list` | `swarmoo task list`
+- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"`
+- Blackboard: `swarmoo bb get --namespace "<ns>" --key "<k>"` | `swarmoo bb search --query "<q>"`
+- Inbox: `swarmoo inbox send --scope bot --target-bot "<worker_id>" --category request --payload '<json>'`

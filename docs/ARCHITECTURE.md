@@ -68,7 +68,7 @@ flowchart TB
 | Git Worktree 隔离 | `3rd/herdr` | 借鉴 `src/worktree.rs`（`LC_ALL=C`、分支复用、Windows 脏检查、异常恢复）并扩展声明式 `workspace.yaml` 与进程组清理 |
 | 裸 Profile 凭据白名单 | `3rd/headless-cli` + `3rd/cli-agent-orchestrator` | 借鉴 `headless-cli` 的 `--allow none` 各 CLI 禁用标志与最小认证白名单 + `cao` 的每终端 `--strict-mcp-config` 隔离 |
 | 额度监控与夜间利用 | `3rd/sleepytoken` | 借鉴 `src/usage.rs`、`src/limits.rs`、`src/stops`（fail-closed）、`src/sources/`、`ideas::redact`、进程组/Job Object 清理与防休眠 |
-| 主从协作与提示词 | `3rd/paseo` + `3rd/sandcastle` + `3rd/cli-agent-orchestrator` | 融合 Paseo 三种主从模式、`sandcastle` 模板变量/实证循环、`cao` Markdown+YAML 角色卡，统一按土豆姐 4 步法重写 |
+| 多角色协作与提示词 | `3rd/sandcastle` + `3rd/cli-agent-orchestrator` | 统一将多角色差异收敛到标准 Bot 创建（`Admin`/`Planner`/`Worker`/`Reviewer` 默认槽位、只读权限、Bare Profile 与 Worktree 隔离），结合 `sandcastle` 模板变量/实证循环、`cao` Markdown+YAML 角色卡，统一按土豆姐 4 步法重写 |
 
 ### 2.2 Workspace Crate 分层规划
 
@@ -93,7 +93,7 @@ swarmoo/
     ├── swarmoo-quota/            # sleepytoken 额度探针、4 槽模型分档、Hot Handoff 选路、重置卡钩子、Sleepytoken 候选收集
     ├── swarmoo-memory/           # Hot/Warm/Cold 三层记忆、Repo-as-Truth、60% 轮换 handoff 组装
     ├── swarmoo-prompts/          # 内嵌土豆姐提示词注册表、ZIP 导出/快照保护导入回滚、Project Template 强制脱敏包
-    ├── swarmoo-daemon/           # Scheduler、IPC Server、Remote Access Actor（build.rs 预 gzip web/）、Paseo 编排与门禁
+    ├── swarmoo-daemon/           # Scheduler、IPC Server、Remote Access Actor（build.rs 预 gzip web/）、多角色编排与门禁
     ├── swarmoo-mcp/              # 极简 stdio MCP Server（7 工具，仅依赖 swarmoo-core IpcClient）
     ├── swarmoo-gui/              # eframe + wgpu 桌面端（内嵌字体 + build.rs 打包 JRPG 图集 + RenderFrame 画布 + 全业务面板）
     ├── swarmoo-tui/              # ratatui + crossterm 轻量终端端（仅依赖 core/vt）
@@ -131,12 +131,11 @@ Workspace 严格保持**有向无环图（DAG）**，禁止任何前端/协议�
 
 ```rust
 // 1. swarmoo-core：核心枚举、路径、IPC 协议与统一 PTY 字节流契约
-pub enum BotRole { Human, Admin, Worker, Reviewer }
+pub enum BotRole { Human, Admin, Planner, Worker, Reviewer }
 pub enum BotState { Idle, Thinking, Coding, Running, Communicating, Reviewing, WaitingHuman, Done, Error, Sleeping }
 pub enum SafetyMode { Tiered, Yolo }
 pub enum ModelSlot { Planner, Coder, Reviewer, AutomationSummarizer }
 pub enum EngineKind { ClaudeCode, Codex, Agy, OpenCode, Pi, DshTui } // 前 3 为 Tier-1，后 3 为 Tier-2
-pub enum PaseoMode { PlanAndDelegate, LeadSidekick, ExecutorAdvisor }
 pub enum JrpgTheme { HeroesDemonLord, Office, Classroom }
 
 pub struct SwarmooPaths { /* 基于 SWARMOO_HOME 或用户主目录解析 ~/.swarmoo/*，CWD=/ 安全 */ }
@@ -158,7 +157,7 @@ pub enum IpcRequest {
     BbGet { namespace: String, key: String },
     BbCasSet { namespace: String, key: String, expected_version: u64, value_json: String, updated_by: String },
     BbSearch { project_id: String, query: String, tier: Option<String>, limit: usize }, // FTS5 查询自动做双引号词元转义防语法错误
-    TaskUpsert(TaskSpec), PaseoStart { project_id: String, mode: PaseoMode, goal: String },
+    TaskUpsert(TaskSpec),
     TaskSubmitPow { task_id: String, pow: PowEvidence },
     ShimCheck { bot_id: String, program: String, args: Vec<String>, cwd: PathBuf },
     QuotaProbeNow, SleepytokenTick { project_id: String },

@@ -15,6 +15,8 @@ pub enum WorktreeError {
     Git(String),
     #[error("worktree contains modified or untracked files: {0}")]
     DirtyWorktree(String),
+    #[error("git merge conflict: {0}")]
+    MergeConflict(String),
     #[error("yaml error: {0}")]
     Yaml(#[from] serde_yaml::Error),
     #[error("glob pattern error: {0}")]

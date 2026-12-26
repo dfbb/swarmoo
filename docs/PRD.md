@@ -103,12 +103,13 @@
 | 9 | `Error` | 运行报错或触发硬熔断 |
 | 10 | `Sleeping` | 额度耗尽、冷却等待或已休眠 |
 
-### 4.2 防「剧场效应」的主从收敛与 Paseo 三模式
-- **拓扑收敛**：每个 Project 默认维护 **1 个常驻 Admin Bot + 按任务按需拉起、验收后销毁的短生命周期 Worker Bot**，杜绝多个常驻角色 Bot 反复闲聊、污染分支与放大上下文开销。
-- **主从协作模式（参考 Paseo）**：内置 3 种标准编排模板，全部经由 Swarmoo Blackboard + Inbox 驱动（不论单引擎还是跨引擎）：
-  1. **Plan & Delegate**：Admin/Planner 拆解计划并写入 Blackboard 任务依赖 → 并行拉起多个独立 Worktree Worker 编码 → 异构 Reviewer 审校 → 汇总进人类 Inbox。
-  2. **Lead + Sidekick**：主 Bot 负责核心决策，将检索、样板代码、文档/测试补齐等子任务委派给低价副手 Worker。
-  3. **Executor + Advisor**：执行 Worker 在遇到复杂边界或卡点时，通过 Inbox 向高阶顾问模型请求只读诊断建议。
+### 4.2 防「剧场效应」的主从收敛与统一四角色创建
+- **拓扑收敛**：每个 Project 默认维护 **1 个常驻 Admin Bot + 按任务按需拉起的角色 Bot（`Planner`、`Worker`、`Reviewer`）**，验收后自动销毁短生命周期 `Worker`，杜绝多个常驻角色 Bot 反复闲聊、污染分支与放大上下文开销。
+- **统一四角色默认（无需独立模式开关）**：多角色协作差异直接收敛到标准 Bot 创建流程，全部经由 Swarmoo Blackboard + Inbox 驱动（不论单引擎还是跨引擎）：
+  1. **`Admin`**：`Planner` 槽位、完整 Profile、主仓库读写，负责拆解计划与全局调度。
+  2. **`Planner`**：`Planner` 槽位、完整 Profile、主仓库只读（使用 `planner.md`），负责方案规划与顾问诊断。
+  3. **`Worker`**：`Coder` 槽位、默认 Bare Profile、独立 Git Worktree 读写，验收后自动销毁。
+  4. **`Reviewer`**：`Reviewer` 槽位、默认 Bare Profile、主仓库只读，负责异构实证审校。
 - **群聊路由**：人类在 Project Chat 未 `@` 指定对象时，默认路由给 Admin Bot 拆解执行；显式 `@某Bot` 时，以人类最高优先级直达目标 Bot。
 
 ---
@@ -232,7 +233,7 @@
 - 支持**全量导出为单个 ZIP** 及 **导入 ZIP 覆盖当前配置**；执行覆盖导入前系统**强制自动生成带时间戳的本地快照备份**，支持一键回滚。
 
 ### 10.2 提示词编写规范（土豆姐 `poteto-method`）
-所有内置提示词综合参考 `3rd/sandcastle`、`3rd/cli-agent-orchestrator`、`3rd/herdr`、`3rd/paseo`，并统一采用**土豆姐（Lauren Tan）4 步方法论**重写：
+所有内置提示词综合参考 `3rd/sandcastle`、`3rd/cli-agent-orchestrator`、`3rd/herdr`，并统一采用**土豆姐（Lauren Tan）4 步方法论**重写：
 1. **开口对齐**：动手前强制复述目标、交付物与验收边界；
 2. **极限目标 / 拒绝保姆微操**：给出清晰高标准目标与硬约束，避免冗长步骤微操；
 3. **实证与对抗验收**：要求提供真实运行的测试/命令实锤，主动尝试“搞崩改动”，删除未验证猜测；

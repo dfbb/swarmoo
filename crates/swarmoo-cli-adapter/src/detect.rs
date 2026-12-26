@@ -23,8 +23,14 @@ pub struct ManifestRule {
     pub contains: Vec<String>,
     #[serde(default)]
     pub regex: Vec<String>,
+    #[serde(default)]
+    pub not_contains: Vec<String>,
+    #[serde(default)]
+    pub not_regex: Vec<String>,
     #[serde(skip)]
     compiled_regex: Vec<Regex>,
+    #[serde(skip)]
+    compiled_not_regex: Vec<Regex>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +47,11 @@ impl EngineManifest {
                 .regex
                 .iter()
                 .map(|p| Regex::new(p).unwrap_or_else(|e| panic!("invalid regex `{p}` in {}: {e}", rule.id)))
+                .collect();
+            rule.compiled_not_regex = rule
+                .not_regex
+                .iter()
+                .map(|p| Regex::new(p).unwrap_or_else(|e| panic!("invalid not_regex `{p}` in {}: {e}", rule.id)))
                 .collect();
         }
         self.rules.sort_by(|a, b| b.priority.cmp(&a.priority));
@@ -59,14 +70,23 @@ impl EngineManifest {
             if haystack.is_empty() {
                 continue;
             }
+            let haystack_lower = haystack.to_ascii_lowercase();
             let contains_ok = rule.contains.is_empty()
                 || rule
                     .contains
                     .iter()
-                    .all(|needle| haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()));
+                    .all(|needle| haystack_lower.contains(&needle.to_ascii_lowercase()));
             let regex_ok = rule.compiled_regex.is_empty()
                 || rule.compiled_regex.iter().any(|re| re.is_match(haystack));
-            if contains_ok && regex_ok {
+            let not_contains_ok = rule
+                .not_contains
+                .iter()
+                .all(|needle| !haystack_lower.contains(&needle.to_ascii_lowercase()));
+            let not_regex_ok = rule
+                .compiled_not_regex
+                .iter()
+                .all(|re| !re.is_match(haystack));
+            if contains_ok && regex_ok && not_contains_ok && not_regex_ok {
                 return Some(rule.state);
             }
         }

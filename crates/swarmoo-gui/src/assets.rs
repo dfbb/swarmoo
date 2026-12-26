@@ -74,6 +74,10 @@ pub const fn bot_sprite_region(theme: JrpgTheme, state: BotState, frame: usize) 
     BOT_FRAMES[idx]
 }
 
+pub const fn expression_icon_region(state: BotState) -> AtlasRegion {
+    EXPRESSION_ICONS[state_index(state)]
+}
+
 pub const fn bubble_sprite_region(kind: BubbleKind) -> AtlasRegion {
     BUBBLE_SPRITES[kind.index()]
 }
@@ -117,6 +121,10 @@ impl SpriteAtlas {
     pub const fn bot_sprite(&self, theme: JrpgTheme, state: BotState, frame: usize) -> AtlasRegion {
         let idx = (theme_index(theme) * 10 + state_index(state)) * 2 + (frame % 2);
         BOT_FRAMES[idx]
+    }
+
+    pub const fn expression_icon(&self, state: BotState) -> AtlasRegion {
+        EXPRESSION_ICONS[state_index(state)]
     }
 
     pub const fn bubble_sprite(&self, kind: BubbleKind) -> AtlasRegion {

@@ -1,10 +1,11 @@
-use swarmoo_core::{ModelSlot, ModelTieringConfig, SlotModelConfig};
+use swarmoo_core::{EngineKind, ModelSlot, ModelTieringConfig, SlotModelConfig};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModel {
     pub slot: ModelSlot,
     pub model: String,
+    pub effort: Option<String>,
     pub is_flagship: bool,
 }
 
@@ -64,6 +65,42 @@ pub fn resolve_slot(
     resolve_slot_with_override(tiering, slot, None)
 }
 
+pub fn resolve_slot_for_engine(
+    tiering: &ModelTieringConfig,
+    slot: ModelSlot,
+    engine: EngineKind,
+) -> Result<ResolvedModel, TieringError> {
+    let cfg = slot_config(tiering, slot);
+    let requested = cfg
+        .engine_models
+        .get(&engine)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    resolve_slot_with_override(tiering, slot, requested)
+}
+
+fn normalize_effort(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    (!trimmed.is_empty() && !matches!(trimmed.as_str(), "default" | "auto")).then_some(trimmed)
+}
+
+/// Returns true when a configured model string represents the CLI's own default
+/// (meaning Swarmoo should omit `--model` / `-m` on launch).
+pub fn is_cli_default_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "default"
+                | "auto"
+                | "default-planner"
+                | "default-coder"
+                | "default-reviewer"
+                | "cheap-summarizer"
+        )
+}
+
 pub fn resolve_slot_with_override(
     tiering: &ModelTieringConfig,
     slot: ModelSlot,
@@ -71,8 +108,17 @@ pub fn resolve_slot_with_override(
 ) -> Result<ResolvedModel, TieringError> {
     let cfg = slot_config(tiering, slot);
     let model = requested_model.unwrap_or(&cfg.model).trim();
-    if model.is_empty() {
+    if requested_model.is_some() && model.is_empty() {
         return Err(TieringError::EmptyModel { slot });
+    }
+    let effort = normalize_effort(cfg.effort.as_deref());
+    if is_cli_default_model(model) {
+        return Ok(ResolvedModel {
+            slot,
+            model: String::new(),
+            effort,
+            is_flagship: false,
+        });
     }
     let is_flagship = is_flagship_model(model);
     if is_flagship && !cfg.allow_flagship {
@@ -84,6 +130,7 @@ pub fn resolve_slot_with_override(
     Ok(ResolvedModel {
         slot,
         model: model.to_string(),
+        effort,
         is_flagship,
     })
 }
@@ -96,6 +143,12 @@ pub fn validate_tiering(tiering: &ModelTieringConfig) -> Result<(), TieringError
         ModelSlot::AutomationSummarizer,
     ] {
         resolve_slot(tiering, slot)?;
+        for engine_model in slot_config(tiering, slot).engine_models.values() {
+            let trimmed = engine_model.trim();
+            if !trimmed.is_empty() {
+                resolve_slot_with_override(tiering, slot, Some(trimmed))?;
+            }
+        }
     }
     Ok(())
 }

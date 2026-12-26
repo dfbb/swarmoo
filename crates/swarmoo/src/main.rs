@@ -6,8 +6,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use swarmoo_core::{
-    BotState, InboxCategory, InboxNew, InboxScope, IpcClient, IpcRequest, IpcResponse,
-    PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER, SwarmooPaths,
+    BotRole, BotSpawnSpec, BotState, EngineKind, InboxCategory, InboxNew, InboxScope, IpcClient,
+    IpcRequest, IpcResponse, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER,
+    PowCommandResult, PowEvidence, SafetyMode, SwarmooPaths, TaskSpec, TaskStatus,
 };
 
 #[derive(Parser)]
@@ -48,6 +49,16 @@ enum Commands {
         /// Message words (first arg may be @bot for directed mention)
         words: Vec<String>,
     },
+    /// List or spawn bots in a project
+    Bot {
+        #[command(subcommand)]
+        action: BotAction,
+    },
+    /// Create, list, submit Proof-of-Work, or review Kanban tasks
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
     /// Fetch workspace snapshot or report a lightweight CLI state hook
     Status {
         #[arg(long)]
@@ -66,7 +77,14 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum DaemonAction {
-    Run,
+    Run {
+        #[arg(long, env = "SWARMOO_DEBUG_API_PORT")]
+        debug_api_port: Option<u16>,
+        #[arg(long)]
+        debug_api_cors: bool,
+        #[arg(long, env = "SWARMOO_DEBUG_API_TOKEN")]
+        debug_api_token: Option<String>,
+    },
     Stop,
     Status,
     InstallService,
@@ -165,6 +183,89 @@ enum ChatAction {
     },
 }
 
+#[derive(Subcommand)]
+enum BotAction {
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Spawn {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        engine: String,
+        #[arg(long, default_value = "worker")]
+        role: String,
+        #[arg(long)]
+        nickname: Option<String>,
+        #[arg(long)]
+        model_slot: Option<String>,
+        #[arg(long)]
+        safety_mode: Option<String>,
+        #[arg(long)]
+        no_mcp: bool,
+        #[arg(long)]
+        bare_profile: Option<bool>,
+        #[arg(long)]
+        worktree_slug: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskAction {
+    Create {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        swarm_id: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        deps: Vec<String>,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long)]
+        reviewer: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Submit structured Proof-of-Work for a Kanban task
+    Pow {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        command: String,
+        #[arg(long, default_value_t = 0)]
+        exit_code: i32,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        diff_stat: String,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    Review {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        reject: bool,
+        #[arg(long, default_value = "")]
+        findings: String,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let paths = match SwarmooPaths::resolve() {
@@ -220,9 +321,32 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
             swarmoo_tui::run_tui(paths).await?;
             Ok(0)
         }
-        Commands::Daemon { action } => match action.unwrap_or(DaemonAction::Run) {
-            DaemonAction::Run => {
-                swarmoo_daemon::run_daemon(paths).await?;
+        Commands::Daemon { action } => match action.unwrap_or(DaemonAction::Run {
+            debug_api_port: None,
+            debug_api_cors: false,
+            debug_api_token: None,
+        }) {
+            DaemonAction::Run {
+                debug_api_port,
+                debug_api_cors,
+                debug_api_token,
+            } => {
+                let mut debug_api = swarmoo_daemon::DebugApiConfig::from_env();
+                if let Some(port) = debug_api_port {
+                    debug_api.port = port;
+                }
+                if debug_api_cors {
+                    debug_api.allow_cors = true;
+                }
+                if let Some(token) = debug_api_token {
+                    let trimmed = token.trim().to_string();
+                    debug_api.bearer_token = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                let options = swarmoo_daemon::DaemonOptions {
+                    debug_api,
+                    ..Default::default()
+                };
+                swarmoo_daemon::run_daemon_with_options(paths, options).await?;
                 Ok(0)
             }
             DaemonAction::Stop => {
@@ -445,6 +569,169 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
             let _ = PRIORITY_HUMAN;
             print_response(&resp)
         }
+        Commands::Bot { action } => match action {
+            BotAction::List { project } => {
+                let project_id = project.or_else(env_project_id);
+                let resp = IpcClient::request_or_spawn(&paths, &IpcRequest::GetSnapshot).await?;
+                match resp {
+                    IpcResponse::Snapshot(snap) => {
+                        let bots: Vec<_> = snap
+                            .bots
+                            .into_iter()
+                            .filter(|b| project_id.as_deref().is_none_or(|p| b.project_id == p))
+                            .collect();
+                        println!("{}", serde_json::to_string(&bots)?);
+                        Ok(0)
+                    }
+                    other => print_response(&other),
+                }
+            }
+            BotAction::Spawn {
+                project,
+                engine,
+                role,
+                nickname,
+                model_slot,
+                safety_mode,
+                no_mcp,
+                bare_profile,
+                worktree_slug,
+                branch,
+            } => {
+                let project_id = project
+                    .or_else(env_project_id)
+                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
+                let engine_enum = parse_enum::<EngineKind>(&engine, "engine")?;
+                let role_enum = parse_enum::<BotRole>(&role, "role")?;
+                let slot_enum = match model_slot {
+                    Some(raw) => parse_enum::<ModelSlot>(&raw, "model_slot")?,
+                    None => role_enum.default_model_slot(),
+                };
+                let safety_enum = safety_mode
+                    .map(|raw| parse_enum::<SafetyMode>(&raw, "safety_mode"))
+                    .transpose()?;
+                let resp = IpcClient::request_or_spawn(
+                    &paths,
+                    &IpcRequest::BotSpawn(BotSpawnSpec {
+                        id: None,
+                        project_id,
+                        nickname,
+                        avatar_id: None,
+                        engine: engine_enum,
+                        role: role_enum,
+                        model_slot: slot_enum,
+                        safety_mode: safety_enum,
+                        account_profile: None,
+                        mcp_enabled: !no_mcp,
+                        bare_profile: bare_profile.unwrap_or_else(|| role_enum.default_bare_profile()),
+                        worktree_slug,
+                        branch,
+                    }),
+                )
+                .await?;
+                print_response(&resp)
+            }
+        },
+        Commands::Task { action } => match action {
+            TaskAction::Create {
+                id,
+                project,
+                swarm_id,
+                title,
+                deps,
+                assignee,
+                reviewer,
+                branch,
+                status,
+            } => {
+                let project_id = project
+                    .or_else(env_project_id)
+                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
+                let status_enum = status
+                    .map(|raw| parse_enum::<TaskStatus>(&raw, "status"))
+                    .transpose()?;
+                let resp = IpcClient::request_or_spawn(
+                    &paths,
+                    &IpcRequest::TaskUpsert(TaskSpec {
+                        id,
+                        project_id,
+                        swarm_id,
+                        title,
+                        deps,
+                        assignee_bot_id: assignee,
+                        reviewer_bot_id: reviewer,
+                        branch,
+                        status: status_enum,
+                    }),
+                )
+                .await?;
+                print_response(&resp)
+            }
+            TaskAction::List { project } => {
+                let project_id = project.or_else(env_project_id);
+                let resp = IpcClient::request_or_spawn(&paths, &IpcRequest::GetSnapshot).await?;
+                match resp {
+                    IpcResponse::Snapshot(snap) => {
+                        let tasks: Vec<_> = snap
+                            .tasks
+                            .into_iter()
+                            .filter(|t| project_id.as_deref().is_none_or(|p| t.project_id == p))
+                            .collect();
+                        println!("{}", serde_json::to_string(&tasks)?);
+                        Ok(0)
+                    }
+                    other => print_response(&other),
+                }
+            }
+            TaskAction::Pow {
+                task,
+                command,
+                exit_code,
+                summary,
+                diff_stat,
+                notes,
+            } => {
+                let resp = IpcClient::request_or_spawn(
+                    &paths,
+                    &IpcRequest::TaskSubmitPow {
+                        task_id: task,
+                        pow: PowEvidence {
+                            commands: vec![PowCommandResult {
+                                command,
+                                exit_code,
+                                summary,
+                            }],
+                            diff_stat,
+                            notes,
+                        },
+                    },
+                )
+                .await?;
+                print_response(&resp)
+            }
+            TaskAction::Review {
+                task,
+                approve,
+                reject,
+                findings,
+            } => {
+                let approved = match (approve, reject) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => bail!("specify exactly one of --approve or --reject"),
+                };
+                let resp = IpcClient::request_or_spawn(
+                    &paths,
+                    &IpcRequest::TaskReviewVerdict {
+                        task_id: task,
+                        approved,
+                        findings,
+                    },
+                )
+                .await?;
+                print_response(&resp)
+            }
+        },
         Commands::Status { report, bot } => {
             if let Some(state_str) = report {
                 let bot_id = bot

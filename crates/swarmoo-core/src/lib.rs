@@ -14,13 +14,13 @@ pub use domain::{
     BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, EngineKind,
     EventStatus, InboxCategory, InboxItem, InboxNew, InboxScope, InboxStatus, JrpgTheme,
     LedgerBucket, LedgerSummary, Locale, MemoryTier, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN,
-    PRIORITY_WORKER, PaseoMode, PowCommandResult, PowEvidence, Project, ProjectSpec, PromptRecord,
+    PRIORITY_WORKER, PowCommandResult, PowEvidence, Project, ProjectSpec, PromptRecord,
     QuotaSnapshot, QuotaWindow, RemoteStatus, SafetyMode, ScheduledEvent, SearchHit, TaskSpec,
     TaskStatus, WorkspaceSnapshot,
 };
 pub use ipc::{
     IpcClient, IpcEvent, IpcFrame, IpcListener, IpcRequest, IpcResponse, IpcSession,
-    IpcSessionHandle, IpcStream, MAX_IPC_FRAME_BYTES, PaseoStartResult, SleepytokenTickResult,
+    IpcSessionHandle, IpcStream, MAX_IPC_FRAME_BYTES, SleepytokenTickResult,
     read_frame, write_frame,
 };
 pub use paths::SwarmooPaths;

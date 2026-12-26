@@ -7,11 +7,22 @@ use swarmoo_core::{
 };
 use tokio::sync::{broadcast, watch};
 
-use crate::engine::{DaemonCore, DaemonDeps};
+use crate::engine::{DaemonCore, DaemonDeps, DaemonOptions};
 
 pub async fn run_daemon(paths: SwarmooPaths) -> anyhow::Result<()> {
+    run_daemon_with_options(paths, DaemonOptions::default()).await
+}
+
+pub async fn run_daemon_with_options(
+    paths: SwarmooPaths,
+    options: DaemonOptions,
+) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let core = DaemonCore::init(paths.clone(), DaemonDeps::default(), shutdown_tx).await?;
+    let deps = DaemonDeps {
+        options,
+        ..Default::default()
+    };
+    let core = DaemonCore::init(paths, deps, shutdown_tx).await?;
     run_server_loop(core, shutdown_rx).await
 }
 
@@ -30,6 +41,33 @@ pub async fn run_server_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let listener = IpcListener::bind(&core.paths().ipc_socket()).await?;
+    let debug_api_cfg = core.debug_api_config().clone();
+    let debug_api_port_file = core.paths().home().join("debug-api.port");
+    let debug_api_task = if debug_api_cfg.port > 0 {
+        match crate::debug_api::bind_debug_api_listener(debug_api_cfg.port).await {
+            Ok((http_listener, addr)) => {
+                let _ = std::fs::write(&debug_api_port_file, addr.port().to_string());
+                let mut cfg = debug_api_cfg;
+                cfg.port = addr.port();
+                Some(tokio::spawn(crate::debug_api::run_debug_api_server(
+                    http_listener,
+                    Arc::clone(&core),
+                    cfg,
+                    shutdown_rx.clone(),
+                )))
+            }
+            Err(err) => {
+                eprintln!(
+                    "swarmoo warning: failed to bind Local Web Debug API on 127.0.0.1:{}: {err}",
+                    debug_api_cfg.port
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
@@ -50,6 +88,15 @@ pub async fn run_server_loop(
                     handle_connection(core_conn, stream).await;
                 });
             }
+        }
+    }
+    if let Some(task) = debug_api_task {
+        let _ = std::fs::remove_file(&debug_api_port_file);
+        if tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .is_err()
+        {
+            eprintln!("swarmoo warning: Local Web Debug API task did not exit within 2s");
         }
     }
     core.shutdown().await;

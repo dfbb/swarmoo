@@ -8,7 +8,7 @@ use chrono::{TimeZone, Utc};
 use swarmoo_core::{
     BotRole, BotSpawnSpec, BotState, ConfigPatch, EngineKind, InboxCategory, InboxNew, InboxScope,
     InboxStatus, IpcRequest, IpcResponse, JrpgTheme, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN,
-    PRIORITY_WORKER, PaseoMode, PowCommandResult, PowEvidence, ProjectSpec, ResetCardHookConfig,
+    PRIORITY_WORKER, PowCommandResult, PowEvidence, ProjectSpec, ResetCardHookConfig,
     SafetyMode, SleepytokenConfig, SleepytokenSourcesConfig, TaskSpec, TaskStatus,
 };
 use swarmoo_daemon::engine::DaemonOptions;
@@ -215,38 +215,177 @@ async fn restart_recovers_pending_and_inflight_events_without_duplicates() {
 }
 
 #[tokio::test]
-async fn paseo_three_modes_spawn_bare_worktree_workers_and_teardown_on_accept() {
+async fn unified_roles_enforce_worktree_profile_and_readonly_defaults() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_git_repo(&repo);
     let h = DaemonHarness::start(tmp.path().join("home")).await;
     let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
 
-    for mode in [
-        PaseoMode::PlanAndDelegate,
-        PaseoMode::LeadSidekick,
-        PaseoMode::ExecutorAdvisor,
-    ] {
-        let resp = h
-            .core()
-            .handle_request(IpcRequest::PaseoStart {
-                project_id: project_id.clone(),
-                mode,
-                goal: format!("goal for {mode:?}"),
-            })
-            .await;
-        let v = match resp {
-            IpcResponse::PaseoStarted(v) => v,
-            other => panic!("PaseoStart failed: {other:?}"),
-        };
-        let task_id = &v.task_id;
-        let worker_id = &v.worker_bot_id;
-        let worker = h.core().store().get_bot(worker_id).unwrap().unwrap();
-        assert!(worker.bare_profile);
-        let wt = worker.worktree_path.as_ref().unwrap().clone();
-        assert!(wt.exists());
-        assert!(h.core().store().get_task(task_id).unwrap().is_some());
-    }
+    // Project upsert auto-creates a resident Admin on the primary repo with full profile.
+    let bots = h.core().store().list_bots(Some(&project_id)).unwrap();
+    let admin = bots.iter().find(|b| b.role == BotRole::Admin).unwrap();
+    assert!(!admin.bare_profile);
+    assert!(admin.worktree_path.is_none());
+
+    // Planner: read-only, full profile, runs on primary repo (no isolated worktree).
+    let planner = match h
+        .core()
+        .handle_request(IpcRequest::BotSpawn(BotSpawnSpec {
+            id: Some("planner-1".into()),
+            project_id: project_id.clone(),
+            nickname: Some("PlanBot".into()),
+            avatar_id: None,
+            engine: EngineKind::ClaudeCode,
+            role: BotRole::Planner,
+            model_slot: BotRole::Planner.default_model_slot(),
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: BotRole::Planner.default_bare_profile(),
+            worktree_slug: None,
+            branch: None,
+        }))
+        .await
+    {
+        IpcResponse::Bot(b) => b,
+        other => panic!("Planner spawn failed: {other:?}"),
+    };
+    assert_eq!(planner.model_slot, ModelSlot::Planner);
+    assert!(!planner.bare_profile);
+    assert!(planner.worktree_path.is_none());
+    let planner_git_verdict = h
+        .core()
+        .handle_request(IpcRequest::ShimCheck {
+            bot_id: planner.id.clone(),
+            program: "git".into(),
+            args: vec!["commit".into(), "-m".into(), "nope".into()],
+            cwd: repo.clone(),
+        })
+        .await;
+    assert!(matches!(
+        planner_git_verdict,
+        IpcResponse::ShimVerdict { allow: false, .. }
+    ));
+
+    // Worker: bare profile, isolated worktree, torn down on accepted review.
+    let worker = match h
+        .core()
+        .handle_request(IpcRequest::BotSpawn(BotSpawnSpec {
+            id: Some("worker-role-1".into()),
+            project_id: project_id.clone(),
+            nickname: Some("BuildBot".into()),
+            avatar_id: None,
+            engine: EngineKind::Codex,
+            role: BotRole::Worker,
+            model_slot: BotRole::Worker.default_model_slot(),
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: BotRole::Worker.default_bare_profile(),
+            worktree_slug: None,
+            branch: None,
+        }))
+        .await
+    {
+        IpcResponse::Bot(b) => b,
+        other => panic!("Worker spawn failed: {other:?}"),
+    };
+    assert!(worker.bare_profile);
+    let wt = worker.worktree_path.clone().expect("worker should get worktree");
+    assert!(wt.exists());
+
+    // Reviewer: read-only, bare profile, primary repo.
+    let reviewer = match h
+        .core()
+        .handle_request(IpcRequest::BotSpawn(BotSpawnSpec {
+            id: Some("reviewer-role-1".into()),
+            project_id: project_id.clone(),
+            nickname: Some("RevBot".into()),
+            avatar_id: None,
+            engine: EngineKind::Agy,
+            role: BotRole::Reviewer,
+            model_slot: BotRole::Reviewer.default_model_slot(),
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: BotRole::Reviewer.default_bare_profile(),
+            worktree_slug: None,
+            branch: None,
+        }))
+        .await
+    {
+        IpcResponse::Bot(b) => b,
+        other => panic!("Reviewer spawn failed: {other:?}"),
+    };
+    assert!(reviewer.bare_profile);
+    assert!(reviewer.worktree_path.is_none());
+    let rev_git_verdict = h
+        .core()
+        .handle_request(IpcRequest::ShimCheck {
+            bot_id: reviewer.id.clone(),
+            program: "git".into(),
+            args: vec!["commit".into(), "-m".into(), "nope".into()],
+            cwd: repo.clone(),
+        })
+        .await;
+    assert!(matches!(
+        rev_git_verdict,
+        IpcResponse::ShimVerdict { allow: false, .. }
+    ));
+
+    // Accepting task tears down ephemeral Worker and its worktree.
+    let task = match h
+        .core()
+        .handle_request(IpcRequest::TaskUpsert(TaskSpec {
+            id: Some("t-roles".into()),
+            project_id: project_id.clone(),
+            swarm_id: None,
+            title: "verify role teardown".into(),
+            deps: vec![],
+            assignee_bot_id: Some(worker.id.clone()),
+            reviewer_bot_id: Some(reviewer.id.clone()),
+            branch: None,
+            status: Some(TaskStatus::InProgress),
+        }))
+        .await
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("TaskUpsert failed: {other:?}"),
+    };
+    let pow = h
+        .core()
+        .handle_request(IpcRequest::TaskSubmitPow {
+            task_id: task.id.clone(),
+            pow: PowEvidence {
+                commands: vec![PowCommandResult {
+                    command: "cargo test".into(),
+                    exit_code: 0,
+                    summary: "ok".into(),
+                }],
+                diff_stat: "0 files".into(),
+                notes: None,
+            },
+        })
+        .await;
+    assert!(pow.is_ok(), "{pow:?}");
+    let verdict = h
+        .core()
+        .handle_request(IpcRequest::TaskReviewVerdict {
+            task_id: task.id,
+            approved: true,
+            findings: "lgtm".into(),
+        })
+        .await;
+    assert!(matches!(
+        verdict,
+        IpcResponse::Task(t) if t.status == TaskStatus::Done
+    ));
+    assert_eq!(
+        h.core().store().get_bot(&worker.id).unwrap().unwrap().state,
+        BotState::Done
+    );
+    assert!(!wt.exists());
 }
 
 #[tokio::test]
@@ -914,11 +1053,14 @@ async fn mf04_restart_and_rotation_preserve_engine_bare_profile_shims_and_output
             .await
         {
             IpcResponse::Bot(b) => {
-                // Initial spawn injects real store-backed Hot Memory (spec/goals pointer).
-                let initial_sent = String::from_utf8_lossy(&h.pty().sent_bytes(&b.id)).to_string();
+                // Initial spawn materializes store-backed Hot Memory (spec/goals pointer) to disk.
+                let hot_md = fs::read_to_string(
+                    home.join("profiles").join(&b.id).join("hot_context.md"),
+                )
+                .expect("hot_context.md must be materialized on spawn");
                 assert!(
-                    initial_sent.contains("spec/goals"),
-                    "initial spawn must inject store-backed Hot Memory: {initial_sent}"
+                    hot_md.contains("spec/goals"),
+                    "initial spawn must materialize store-backed Hot Memory: {hot_md}"
                 );
                 b.id
             }
@@ -1066,6 +1208,7 @@ async fn mf06_tiering_denies_unapproved_flagship_and_merges_project_overrides() 
                 automation_summarizer: swarmoo_core::SlotModelConfig {
                     model: "claude-opus-4".into(),
                     allow_flagship: false,
+                    ..Default::default()
                 },
                 ..Default::default()
             }),

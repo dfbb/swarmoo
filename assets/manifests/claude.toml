@@ -12,9 +12,8 @@ contains = ["Action Required"]
 id = "permission_prompt"
 state = "waiting_human"
 priority = 1000
-source = "screen"
-contains = ["esc to cancel"]
-regex = ['(?i)(do you want to proceed\?|enter to confirm|enter to select|\[y/n\])']
+source = "bottom"
+regex = ['(?i)(trust this folder\?|do you want to proceed\?|enter to confirm|enter to select|tab to amend|auto mode couldn.t check this action|esc to cancel|\[y/n\])']
 
 [[rules]]
 id = "yn_blocker"
@@ -24,11 +23,20 @@ source = "bottom"
 regex = ['(?i)(\[y/n\]|waiting for permission|allow this connection\?)']
 
 [[rules]]
+id = "idle_prompt"
+state = "idle"
+priority = 920
+source = "bottom"
+regex = ['(?i)shift\+tab to cycle']
+not_regex = ['(?i)(esc to interrupt|esc to cancel|do you want to proceed\?|trust this folder\?|tab to amend|waiting for permission|\[y/n\])']
+
+[[rules]]
 id = "error_state"
 state = "error"
 priority = 900
 source = "bottom"
 regex = ['(?i)(rate limit|error:|fatal:|api error|panic)']
+not_regex = ['(?i)(esc to interrupt)']
 
 [[rules]]
 id = "sleeping_state"
@@ -48,15 +56,15 @@ regex = ['(?i)(\[done\]|task complete|all tests passed)']
 id = "reviewing_state"
 state = "reviewing"
 priority = 700
-source = "screen"
-regex = ['(?i)(reviewing diff|file:line|code review)']
+source = "bottom"
+regex = ['(?i)(reviewing diff)']
 
 [[rules]]
 id = "communicating_state"
 state = "communicating"
 priority = 650
-source = "screen"
-regex = ['(?i)(\[communicating\]|posted to inbox|swarmoo (inbox|chat|msg))']
+source = "bottom"
+regex = ['(?i)(\[communicating\]|posted to inbox)']
 
 [[rules]]
 id = "coding_state"
@@ -70,7 +78,7 @@ id = "running_state"
 state = "running"
 priority = 550
 source = "bottom"
-regex = ['(?i)(esc to interrupt|running cargo|running npm|running pytest)']
+regex = ['(?i)(esc to interrupt|running cargo|running npm|running pytest|running swift)']
 
 [[rules]]
 id = "osc_spinner_thinking"

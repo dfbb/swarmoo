@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use swarmoo_cli_adapter::{DeliveryPlan, StateDetector, plan_injection};
+use swarmoo_cli_adapter::{CliCapabilities, DeliveryPlan, StateDetector, plan_injection};
 use swarmoo_core::{Bot, BotRole, BotState, CustomLlmApiConfig, EngineKind, IpcEvent};
 use swarmoo_memory::compile_hot_context_from_store;
 use swarmoo_prompts::PromptRegistry;
@@ -32,6 +32,7 @@ pub(crate) struct BotRuntime {
     pub(crate) pending_breaker_reason: Option<String>,
     pub(crate) pending_handoff_reason: Option<String>,
     pub(crate) estimated_tokens: usize,
+    pub(crate) last_turn_screen_chars: usize,
     pub(crate) turns: u32,
     pub(crate) last_progress_ts: i64,
     pub(crate) read_only: bool,
@@ -39,6 +40,86 @@ pub(crate) struct BotRuntime {
     pub(crate) branch: Option<String>,
     pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) primary_repo: Option<PathBuf>,
+    pub(crate) capabilities: CliCapabilities,
+    pub(crate) needs_context_prefix: bool,
+    pub(crate) waiting_human_tail: Option<String>,
+    pub(crate) waiting_human_pending: bool,
+}
+
+impl BotRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        session_id: u64,
+        session: Arc<dyn PtySession>,
+        engine: EngineKind,
+        last_state: BotState,
+        read_only: bool,
+        capabilities: CliCapabilities,
+        branch: Option<String>,
+        worktree_path: Option<PathBuf>,
+        primary_repo: Option<PathBuf>,
+        now_ts: i64,
+    ) -> Self {
+        Self {
+            session_id,
+            session,
+            terminal: Terminal::new(DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK),
+            detector: StateDetector::new(engine),
+            seq: 0,
+            last_state,
+            last_error_fingerprint: None,
+            error_streak: 0,
+            pending_breaker_reason: None,
+            pending_handoff_reason: None,
+            estimated_tokens: 0,
+            last_turn_screen_chars: 0,
+            turns: 0,
+            last_progress_ts: now_ts,
+            read_only,
+            inhibiting: true,
+            branch,
+            worktree_path,
+            primary_repo,
+            capabilities,
+            needs_context_prefix: !capabilities.native_hot_memory,
+            waiting_human_tail: None,
+            waiting_human_pending: false,
+        }
+    }
+
+    pub(crate) fn account_terminal_progress(&mut self, prev_state: BotState, next_state: BotState) {
+        let scroll_chars = self.terminal.drain_committed_scrollback_chars();
+        if scroll_chars > 0 {
+            self.estimated_tokens = self
+                .estimated_tokens
+                .saturating_add(scroll_chars.div_ceil(4));
+        }
+        let was_active = matches!(
+            prev_state,
+            BotState::Thinking
+                | BotState::Coding
+                | BotState::Running
+                | BotState::Reviewing
+                | BotState::Communicating
+        );
+        if was_active && next_state == BotState::Idle {
+            self.account_active_screen_delta();
+        }
+    }
+
+    pub(crate) fn account_active_screen_delta(&mut self) {
+        let active_chars = self
+            .terminal
+            .format_plain_active_screen()
+            .trim()
+            .chars()
+            .count();
+        let delta = active_chars.saturating_sub(self.last_turn_screen_chars);
+        if delta > 0 {
+            self.estimated_tokens = self.estimated_tokens.saturating_add(delta.div_ceil(4));
+        }
+        self.last_turn_screen_chars = active_chars;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +132,7 @@ pub(crate) enum DeliverOutcome {
 pub(crate) fn role_prompt_name(role: BotRole) -> &'static str {
     match role {
         BotRole::Admin => "admin",
+        BotRole::Planner => "planner",
         BotRole::Reviewer => "reviewer",
         BotRole::Worker | BotRole::Human => "worker",
     }
@@ -170,10 +252,9 @@ pub(crate) fn discover_handoff_candidates(
 }
 
 /// Compiles Hot Memory (<=1500 tokens) directly from `SwarmooStore`, persists the full
-/// packet to `<profile_dir>/hot_context.md`, and returns a compact PTY bootstrap snippet
-/// (bounded well under macOS's 1024-byte `MAX_CANON` canonical PTY buffer) carrying
-/// Project constraints, active Blackboard pointers, and the `hot_context.md` path.
-pub(crate) fn materialize_hot_context_for_bot(
+/// packet to `<profile_dir>/hot_context.md`, and returns the full Markdown packet suitable
+/// for native CLI system-prompt injection (`--append-system-prompt` / `developer_instructions`).
+pub(crate) fn materialize_hot_context_full(
     store: &SwarmooStore,
     prompts: &PromptRegistry,
     profile_dir: &Path,
@@ -188,6 +269,21 @@ pub(crate) fn materialize_hot_context_for_bot(
     let _ = std::fs::create_dir_all(profile_dir);
     let hot_path = profile_dir.join("hot_context.md");
     let _ = std::fs::write(&hot_path, &full);
+    full
+}
+
+/// Compiles Hot Memory (<=1500 tokens) directly from `SwarmooStore`, persists the full
+/// packet to `<profile_dir>/hot_context.md`, and returns a compact PTY bootstrap snippet
+/// (bounded well under macOS's 1024-byte `MAX_CANON` canonical PTY buffer) carrying
+/// Project constraints, active Blackboard pointers, and the `hot_context.md` path.
+pub(crate) fn materialize_hot_context_for_bot(
+    store: &SwarmooStore,
+    prompts: &PromptRegistry,
+    profile_dir: &Path,
+    bot: &Bot,
+) -> String {
+    let full = materialize_hot_context_full(store, prompts, profile_dir, bot);
+    let hot_path = profile_dir.join("hot_context.md");
 
     // Keep the PTY bootstrap packet compact (<600 bytes) so writing to a freshly
     // spawned PTY never blocks on macOS's 1024-byte MAX_CANON line buffer.
@@ -250,15 +346,22 @@ pub(crate) async fn deliver_to_session(
             submit_bytes,
             ..
         } => {
-            let wrote = {
+            let session_ref = {
                 let g = sessions.lock();
                 match g.get(bot_id) {
-                    Some(rt) => rt.session.write_all(&paste_bytes).is_ok(),
+                    Some(rt) => Arc::clone(&rt.session),
                     None => return DeliverOutcome::NoSession,
                 }
             };
-            if !wrote {
-                return DeliverOutcome::NoSession;
+            // Chunk writes under macOS's 1024-byte MAX_CANON line buffer so long
+            // prompts never block or truncate inside a PTY.
+            for (idx, chunk) in paste_bytes.chunks(512).enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if session_ref.write_all(chunk).is_err() {
+                    return DeliverOutcome::NoSession;
+                }
             }
             if !submit_delay.is_zero() {
                 tokio::time::sleep(submit_delay).await;
@@ -285,6 +388,7 @@ pub(crate) fn reset_runtime_after_rotation(
     bot: &Bot,
     new_session_id: u64,
     fresh_session: Arc<dyn PtySession>,
+    capabilities: CliCapabilities,
     now_ts: i64,
     anti_sleep: &AntiSleepController,
 ) -> (Arc<dyn PtySession>, IpcEvent) {
@@ -299,8 +403,13 @@ pub(crate) fn reset_runtime_after_rotation(
     rt.pending_breaker_reason = None;
     rt.pending_handoff_reason = None;
     rt.estimated_tokens = 0;
+    rt.last_turn_screen_chars = 0;
     rt.turns = 0;
     rt.last_progress_ts = now_ts;
+    rt.capabilities = capabilities;
+    rt.needs_context_prefix = !capabilities.native_hot_memory;
+    rt.waiting_human_tail = None;
+    rt.waiting_human_pending = false;
     if !rt.inhibiting {
         rt.inhibiting = true;
         anti_sleep.acquire();

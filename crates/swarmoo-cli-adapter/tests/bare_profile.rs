@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 
 use swarmoo_cli_adapter::{ProfileSpec, build_launch_plan, is_bare_profile_default};
-use swarmoo_core::{BotRole, EngineKind, SwarmooPaths};
+use swarmoo_core::{BotRole, EngineKind, SafetyMode, SwarmooPaths};
 
 fn env_map(plan_env: &[(String, String)]) -> BTreeMap<&str, &str> {
     plan_env
@@ -17,6 +17,7 @@ fn bare_profile_defaults_on_for_workers_and_reviewers() {
     assert!(is_bare_profile_default(BotRole::Worker));
     assert!(is_bare_profile_default(BotRole::Reviewer));
     assert!(!is_bare_profile_default(BotRole::Admin));
+    assert!(!is_bare_profile_default(BotRole::Planner));
 }
 
 #[test]
@@ -34,6 +35,7 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
         project_id: "proj-1".into(),
         engine: EngineKind::ClaudeCode,
         role: BotRole::Reviewer,
+        safety_mode: SafetyMode::Tiered,
         bare_profile: true,
         read_only: true,
         mcp_enabled: true,
@@ -43,6 +45,8 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
         account_source_dir: Some(src_auth),
         worktree_path: tmp.path().join("wt"),
         model: Some("claude-sonnet".into()),
+        effort: None,
+        hot_context: None,
     })
     .unwrap();
 
@@ -58,10 +62,13 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
     assert!(pdir.join(".credentials.json").exists());
     assert!(!pdir.join("settings.json").exists());
 
+    assert!(!plan.args.contains(&"--safe-mode".to_string()));
+    assert!(plan.args.contains(&"--settings".to_string()));
     assert!(plan.args.contains(&"--strict-mcp-config".to_string()));
     assert!(plan.args.contains(&"--disable-slash-commands".to_string()));
-    let ss_idx = plan.args.iter().position(|a| a == "--setting-sources").unwrap();
-    assert_eq!(plan.args[ss_idx + 1], "");
+    assert!(plan.args.contains(&"--no-chrome".to_string()));
+    assert!(plan.capabilities.effective_mcp);
+    assert!(plan.capabilities.native_hot_memory);
     let mcp_path = plan.mcp_config_path.as_ref().unwrap();
     let mcp_json = fs::read_to_string(mcp_path).unwrap();
     assert!(mcp_json.contains("swarmoo"));
@@ -69,6 +76,7 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
 
     let args_joined = plan.args.join(" ");
     assert!(args_joined.contains("Task"), "native sub-agent tool must be disabled: {args_joined}");
+    assert!(args_joined.contains("Skill"), "skills tool must be disabled: {args_joined}");
     assert!(args_joined.contains("Edit"), "reviewer must deny write tools: {args_joined}");
     assert!(args_joined.contains("Write"), "reviewer must deny write tools: {args_joined}");
 }
@@ -88,6 +96,7 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
         project_id: "proj-1".into(),
         engine: EngineKind::Codex,
         role: BotRole::Worker,
+        safety_mode: SafetyMode::Tiered,
         bare_profile: true,
         read_only: false,
         mcp_enabled: false,
@@ -97,6 +106,8 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
         account_source_dir: Some(codex_src),
         worktree_path: tmp.path().join("wt"),
         model: None,
+        effort: None,
+        hot_context: None,
     })
     .unwrap();
 
@@ -109,12 +120,9 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
 
     let cargs = codex_plan.args.join(" ");
     for flag in [
-        "--ignore-user-config",
-        "--ignore-rules",
         "project_doc_max_bytes=0",
         "--disable multi_agent",
         "--disable plugins",
-        "--disable skills",
         "--disable memories",
         "-s workspace-write",
     ] {
@@ -127,6 +135,7 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
         project_id: "proj-1".into(),
         engine: EngineKind::Codex,
         role: BotRole::Reviewer,
+        safety_mode: SafetyMode::Tiered,
         bare_profile: true,
         read_only: true,
         mcp_enabled: false,
@@ -136,6 +145,8 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
         account_source_dir: None,
         worktree_path: tmp.path().join("wt"),
         model: None,
+        effort: None,
+        hot_context: None,
     })
     .unwrap();
     assert!(codex_ro.args.join(" ").contains("-s read-only"));
@@ -146,6 +157,7 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
         project_id: "proj-1".into(),
         engine: EngineKind::Agy,
         role: BotRole::Worker,
+        safety_mode: SafetyMode::Tiered,
         bare_profile: true,
         read_only: false,
         mcp_enabled: false,
@@ -155,12 +167,13 @@ fn codex_and_agy_bare_profiles_disable_native_multi_agent_and_set_sandbox() {
         account_source_dir: None,
         worktree_path: tmp.path().join("wt"),
         model: None,
+        effort: None,
+        hot_context: None,
     })
     .unwrap();
     let aargs = agy_plan.args.join(" ");
-    assert!(aargs.contains("--disable-swarm"));
-    assert!(aargs.contains("--disable-extensions"));
-    assert!(aargs.contains("--sandbox workspace-write"));
+    assert!(aargs.contains("--mode accept-edits"));
+    assert!(aargs.contains("--disable-slash-commands"));
 }
 
 #[test]
@@ -179,6 +192,7 @@ fn tier2_engines_isolate_home_while_always_exporting_swarmoo_env() {
             project_id: "proj-t2".into(),
             engine,
             role: BotRole::Worker,
+            safety_mode: SafetyMode::Tiered,
             bare_profile: true,
             read_only: engine == EngineKind::OpenCode,
             mcp_enabled: false,
@@ -188,6 +202,8 @@ fn tier2_engines_isolate_home_while_always_exporting_swarmoo_env() {
             account_source_dir: None,
             worktree_path: tmp.path().join("wt"),
             model: None,
+            effort: None,
+            hot_context: None,
         })
         .unwrap();
         let env = env_map(&plan.env);
@@ -201,4 +217,246 @@ fn tier2_engines_isolate_home_while_always_exporting_swarmoo_env() {
             assert!(env.get("OPENCODE_CONFIG_CONTENT").unwrap().contains("deny"));
         }
     }
+}
+
+#[test]
+fn yolo_mode_injects_native_flags_hot_context_and_codex_mcp_while_keeping_reviewers_readonly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SwarmooPaths::from_home(tmp.path().join("swarmoo"));
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+
+    // Claude YOLO worker gets --dangerously-skip-permissions + --append-system-prompt.
+    let claude_yolo = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-cy".into(),
+        project_id: "proj-y".into(),
+        engine: EngineKind::ClaudeCode,
+        role: BotRole::Worker,
+        safety_mode: SafetyMode::Yolo,
+        bare_profile: false,
+        read_only: false,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: None,
+        effort: None,
+        hot_context: Some("Role: Worker\nUse bb_get.".into()),
+    })
+    .unwrap();
+    assert!(claude_yolo.args.contains(&"--dangerously-skip-permissions".to_string()));
+    assert!(claude_yolo.args.contains(&"--append-system-prompt".to_string()));
+    assert!(claude_yolo.args.contains(&"--mcp-config".to_string()));
+
+    // Claude read-only Reviewer stays read-only even under YOLO.
+    let claude_ro = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-cr".into(),
+        project_id: "proj-y".into(),
+        engine: EngineKind::ClaudeCode,
+        role: BotRole::Reviewer,
+        safety_mode: SafetyMode::Yolo,
+        bare_profile: true,
+        read_only: true,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: None,
+        effort: None,
+        hot_context: None,
+    })
+    .unwrap();
+    assert!(!claude_ro.args.contains(&"--dangerously-skip-permissions".to_string()));
+    assert!(claude_ro.args.contains(&"plan".to_string()));
+
+    // Codex YOLO worker gets --no-daemon, --dangerously-bypass-approvals-and-sandbox (no -s), MCP, and developer_instructions.
+    let codex_yolo = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-xy".into(),
+        project_id: "proj-y".into(),
+        engine: EngineKind::Codex,
+        role: BotRole::Worker,
+        safety_mode: SafetyMode::Yolo,
+        bare_profile: false,
+        read_only: false,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: None,
+        effort: None,
+        hot_context: Some("Role: Codex Worker".into()),
+    })
+    .unwrap();
+    let x_joined = codex_yolo.args.join(" ");
+    assert!(codex_yolo.args.contains(&"--no-daemon".to_string()));
+    assert!(codex_yolo.args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    assert!(!codex_yolo.args.contains(&"-s".to_string()), "YOLO codex must not pass conflicting -s: {x_joined}");
+    assert!(x_joined.contains("mcp_servers.swarmoo.command="));
+    assert!(x_joined.contains("mcp_servers.swarmoo.args=[\"mcp\"]"));
+    assert!(x_joined.contains("developer_instructions=\"Role: Codex Worker\""));
+
+    // Codex read-only Reviewer stays -s read-only even under YOLO.
+    let codex_ro = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-xr-yolo".into(),
+        project_id: "proj-y".into(),
+        engine: EngineKind::Codex,
+        role: BotRole::Reviewer,
+        safety_mode: SafetyMode::Yolo,
+        bare_profile: false,
+        read_only: true,
+        mcp_enabled: false,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: None,
+        effort: None,
+        hot_context: None,
+    })
+    .unwrap();
+    assert!(!codex_ro.args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    assert!(codex_ro.args.join(" ").contains("-s read-only"));
+
+    // Agy YOLO worker gets --dangerously-skip-permissions, --mode auto, and --settings trustedWorkspaces.
+    let agy_yolo = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-ay".into(),
+        project_id: "proj-y".into(),
+        engine: EngineKind::Agy,
+        role: BotRole::Worker,
+        safety_mode: SafetyMode::Yolo,
+        bare_profile: false,
+        read_only: false,
+        mcp_enabled: false,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: None,
+        effort: None,
+        hot_context: None,
+    })
+    .unwrap();
+    assert!(agy_yolo.args.contains(&"--dangerously-skip-permissions".to_string()));
+    assert!(agy_yolo.args.join(" ").contains("--mode auto"));
+    assert!(agy_yolo.args.contains(&"--settings".to_string()));
+    let settings_file = paths.profile_dir("bot-ay").join("agy_settings.json");
+    let settings_raw = fs::read_to_string(settings_file).unwrap();
+    assert!(settings_raw.contains("trustedWorkspaces"));
+}
+
+#[test]
+fn tiered_mode_wires_effort_claude_allowlist_safe_mode_and_agy_profile_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SwarmooPaths::from_home(tmp.path().join("swarmoo"));
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+
+    // Claude Admin (bare_profile=false, tiered) still gets --safe-mode, --strict-mcp-config,
+    // --allowedTools for Swarmoo, and --effort low.
+    let claude = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-ca".into(),
+        project_id: "proj-t".into(),
+        engine: EngineKind::ClaudeCode,
+        role: BotRole::Admin,
+        safety_mode: SafetyMode::Tiered,
+        bare_profile: false,
+        read_only: false,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: Some("claude-haiku-4-5".into()),
+        effort: Some("low".into()),
+        hot_context: Some("Role: Admin".into()),
+    })
+    .unwrap();
+    let cargs = claude.args.join(" ");
+    assert!(!claude.args.contains(&"--safe-mode".to_string()), "must not pass --safe-mode (disables MCP): {cargs}");
+    assert!(claude.args.contains(&"--disable-slash-commands".to_string()), "missing --disable-slash-commands: {cargs}");
+    assert!(claude.args.contains(&"--settings".to_string()), "missing --settings: {cargs}");
+    assert!(claude.args.contains(&"--strict-mcp-config".to_string()), "missing --strict-mcp-config: {cargs}");
+    assert!(cargs.contains("--allowedTools mcp__swarmoo__*,Bash(swarmoo *)"), "missing allowlist: {cargs}");
+    assert!(cargs.contains("Skill"), "missing Skill in --disallowedTools: {cargs}");
+    assert!(cargs.contains("--effort low"), "missing --effort low: {cargs}");
+    assert!(claude.capabilities.effective_mcp);
+    assert!(claude.capabilities.native_hot_memory);
+    let claude_settings = fs::read_to_string(paths.profile_dir("bot-ca").join("claude_settings.json")).unwrap();
+    assert!(claude_settings.contains("\"disableAllHooks\": true"), "missing disableAllHooks: {claude_settings}");
+
+    // Codex tiered gets -c model_reasoning_effort="low".
+    let codex = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-ct".into(),
+        project_id: "proj-t".into(),
+        engine: EngineKind::Codex,
+        role: BotRole::Worker,
+        safety_mode: SafetyMode::Tiered,
+        bare_profile: false,
+        read_only: false,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt.clone(),
+        model: Some("gpt-5-mini".into()),
+        effort: Some("low".into()),
+        hot_context: None,
+    })
+    .unwrap();
+    let xargs = codex.args.join(" ");
+    assert!(xargs.contains(r#"model_reasoning_effort="low""#), "missing effort: {xargs}");
+    assert!(
+        xargs.contains(r#"mcp_servers.swarmoo.default_tools_approval_mode="approve""#),
+        "missing Codex MCP auto-approval config: {xargs}"
+    );
+
+    // AGY tiered trusts and adds profile_dir so reading hot_context.md never prompts, plus --effort low.
+    let agy = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-at".into(),
+        project_id: "proj-t".into(),
+        engine: EngineKind::Agy,
+        role: BotRole::Worker,
+        safety_mode: SafetyMode::Tiered,
+        bare_profile: false,
+        read_only: false,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: wt,
+        model: Some("gemini-3.1-flash-lite".into()),
+        effort: Some("low".into()),
+        hot_context: None,
+    })
+    .unwrap();
+    let aargs = agy.args.join(" ");
+    let pdir = paths.profile_dir("bot-at");
+    assert!(agy.args.contains(&"--settings".to_string()), "missing --settings: {aargs}");
+    assert!(aargs.contains(&format!("--add-dir {}", pdir.display())), "missing --add-dir profile_dir: {aargs}");
+    assert!(aargs.contains("--effort low"), "missing --effort low: {aargs}");
+    let settings = fs::read_to_string(pdir.join("agy_settings.json")).unwrap();
+    assert!(settings.contains(&pdir.to_string_lossy().into_owned()), "profile_dir not trusted: {settings}");
+    assert!(!agy.capabilities.effective_mcp, "agy 1.6.4 has no per-session --mcp-config");
+    assert!(!agy.capabilities.native_hot_memory);
+    assert!(codex.capabilities.effective_mcp);
+    assert!(codex.capabilities.native_hot_memory);
 }

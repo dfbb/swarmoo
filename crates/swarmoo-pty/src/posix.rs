@@ -726,7 +726,7 @@ fn prepare_exec_and_argv(opts: &PtySpawnOpts) -> io::Result<(CString, Vec<CStrin
         .map(str::to_string)
         .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "/bin/sh".into());
-    let exec_path = resolve_executable(&shell)?;
+    let exec_path = resolve_executable(&shell, &opts.env)?;
     let mut argv = Vec::with_capacity(opts.args.len() + 1);
     if opts.shell.as_deref().is_some_and(|s| !s.is_empty()) {
         argv.push(to_cstring(&shell)?);
@@ -743,9 +743,17 @@ fn prepare_exec_and_argv(opts: &PtySpawnOpts) -> io::Result<(CString, Vec<CStrin
     Ok((exec_path, argv))
 }
 
-fn resolve_executable(program: &str) -> io::Result<CString> {
+fn resolve_executable(program: &str, env: &[(String, String)]) -> io::Result<CString> {
     if program.contains('/') {
         return to_cstring(program);
+    }
+    if let Some((_, custom_path)) = env.iter().rev().find(|(k, _)| k == "PATH") {
+        for dir in std::env::split_paths(custom_path) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return path_to_cstring(&candidate);
+            }
+        }
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path_var) {
