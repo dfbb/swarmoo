@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use swarmoo_core::{
-    InboxCategory, InboxNew, InboxScope, IpcListener, IpcRequest, IpcResponse, PRIORITY_WORKER,
+    InboxCategory, InboxNew, InboxScope, IpcListener, IpcRequest, IpcResponse, PRIORITY_ADMIN,
     PowCommandResult, PowEvidence, SwarmooPaths, read_frame, write_frame,
 };
 use swarmoo_mcp::{McpContext, TOOL_NAMES, run_mcp_io, run_stdio_mcp};
@@ -120,8 +120,10 @@ async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
         "bb_cas_set",
         "bb_search",
         "inbox_send",
+        "inbox_list",
         "inbox_ack",
         "chat_post",
+        "chat_list",
         "task_submit_pow",
         "bot_list",
         "bot_spawn",
@@ -265,7 +267,7 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
             category: InboxCategory::Approval,
             payload_json: "{\"cmd\":\"git push\"}".into(),
             pow_evidence_json: None,
-            priority: PRIORITY_WORKER,
+            priority: PRIORITY_ADMIN,
         })
     );
     assert_eq!(
@@ -471,6 +473,48 @@ async fn tools_call_supports_bot_and_task_orchestration_tools() {
     assert!(matches!(&seen[1], IpcRequest::BotSpawn(s) if s.project_id == "proj-1" && s.mcp_enabled));
     assert!(matches!(&seen[2], IpcRequest::TaskUpsert(t) if t.project_id == "proj-1" && t.title == "Write run.sh"));
     assert!(matches!(&seen[4], IpcRequest::TaskReviewVerdict { task_id, approved: true, .. } if task_id == "t1"));
+
+    ipc_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_rejects_unknown_fields_and_proxies_inbox_list_and_chat_list() {
+    let (_dir, paths) = test_paths();
+    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
+        IpcRequest::InboxList { .. } => IpcResponse::InboxItems(vec![]),
+        IpcRequest::ChatList { .. } => IpcResponse::ChatMessages(vec![]),
+        _ => IpcResponse::ack("ok"),
+    })
+    .await;
+
+    let ctx = McpContext::new(paths.ipc_socket(), Some("admin-1".into()), Some("proj-1".into()));
+    let responses = run_session(
+        ctx,
+        vec![
+            // Unknown field `target_bot` (CLI name) must be rejected with -32602 instead of silently dropped.
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox_send","arguments":{"scope":"bot","target_bot":"Cody","category":"request","payload_json":"{}"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chat_list","arguments":{"channel_id":"main","limit":10}}}),
+        ],
+    )
+    .await;
+
+    assert_eq!(responses[0]["error"]["code"], -32602, "{}", responses[0]);
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown field"),
+        "{}",
+        responses[0]
+    );
+    assert_eq!(responses[1]["result"]["isError"], false, "{}", responses[1]);
+    assert_eq!(responses[2]["result"]["isError"], false, "{}", responses[2]);
+
+    let seen = recorded.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(matches!(&seen[0], IpcRequest::InboxList { scope, project_id, bot_id } if scope == "bot" && project_id.as_deref() == Some("proj-1") && bot_id.is_none()));
+    assert!(matches!(&seen[1], IpcRequest::ChatList { project_id, channel_id, limit } if project_id == "proj-1" && channel_id == "main" && *limit == 10));
 
     ipc_task.abort();
 }

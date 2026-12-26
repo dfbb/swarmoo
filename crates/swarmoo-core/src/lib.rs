@@ -2,6 +2,7 @@ pub mod config;
 pub mod domain;
 pub mod i18n;
 pub mod ipc;
+pub mod ops;
 pub mod paths;
 pub mod redact;
 
@@ -23,5 +24,6 @@ pub use ipc::{
     IpcSessionHandle, IpcStream, MAX_IPC_FRAME_BYTES, SleepytokenTickResult,
     read_frame, write_frame,
 };
+pub use ops::{CollabContext, CollabOp, PostFilter, project_response};
 pub use paths::SwarmooPaths;
 pub use redact::redact_secrets;

@@ -27,7 +27,7 @@ id = "idle_prompt"
 state = "idle"
 priority = 920
 source = "bottom"
-regex = ['(?i)shift\+tab to cycle']
+regex = ['(?i)(shift\+tab to cycle|\? for shortcuts)']
 not_regex = ['(?i)(esc to interrupt|esc to cancel|do you want to proceed\?|trust this folder\?|tab to amend|waiting for permission|\[y/n\])']
 
 [[rules]]

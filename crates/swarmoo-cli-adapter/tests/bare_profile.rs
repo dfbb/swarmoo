@@ -77,6 +77,14 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
     let args_joined = plan.args.join(" ");
     assert!(args_joined.contains("Task"), "native sub-agent tool must be disabled: {args_joined}");
     assert!(args_joined.contains("Skill"), "skills tool must be disabled: {args_joined}");
+    for ro_tool in [
+        "mcp__swarmoo__inbox_list",
+        "mcp__swarmoo__inbox_ack",
+        "mcp__swarmoo__chat_list",
+        "mcp__swarmoo__task_review",
+    ] {
+        assert!(args_joined.contains(ro_tool), "reviewer missing {ro_tool}: {args_joined}");
+    }
     assert!(args_joined.contains("Edit"), "reviewer must deny write tools: {args_joined}");
     assert!(args_joined.contains("Write"), "reviewer must deny write tools: {args_joined}");
 }
@@ -459,4 +467,45 @@ fn tiered_mode_wires_effort_claude_allowlist_safe_mode_and_agy_profile_dir() {
     assert!(!agy.capabilities.native_hot_memory);
     assert!(codex.capabilities.effective_mcp);
     assert!(codex.capabilities.native_hot_memory);
+}
+
+#[test]
+fn prompt_tracker_suppresses_dismissal_echo_and_detect_matched_distinguishes_boot_screen() {
+    use swarmoo_cli_adapter::{PromptTracker, PromptTransition, StateDetector};
+    use swarmoo_core::BotState;
+    use swarmoo_vt::Terminal;
+
+    let claude_det = StateDetector::new(EngineKind::ClaudeCode);
+    let codex_det = StateDetector::new(EngineKind::Codex);
+    assert_eq!(claude_det.detect_matched("Loading...", &[]), None);
+    assert_eq!(claude_det.detect_matched("? for shortcuts", &[]), Some(BotState::Idle));
+    assert_eq!(codex_det.detect_matched("context 0% used", &[]), Some(BotState::Idle));
+    assert_eq!(codex_det.detect_matched("100% context left", &[]), Some(BotState::Idle));
+
+    let mut term = Terminal::new(80, 12, 50);
+    term.feed(b"Auto mode couldn't check this action\r\n\xe2\x9d\xaf No\r\n  Yes\r\n");
+    let mut tracker = PromptTracker::default();
+    let opened = tracker.observe(BotState::WaitingHuman, &term);
+    assert!(matches!(opened, PromptTransition::Opened { .. }));
+
+    // Redraw while Open emits NoChange.
+    assert_eq!(tracker.observe(BotState::WaitingHuman, &term), PromptTransition::NoChange);
+
+    // Resolving when cursor is on No sends Down + Enter.
+    let bytes = tracker.begin_resolve(&term, "", true);
+    assert_eq!(bytes, b"\x1b[B\r");
+
+    // 1-frame dismissal echo `❯ Yes` still in WaitingHuman must emit NoChange (0 phantom rows).
+    term.feed(b"\x1b[2J\x1b[HAuto mode couldn't check this action\r\n  No\r\n\xe2\x9d\xaf Yes\r\n");
+    assert_eq!(tracker.observe(BotState::WaitingHuman, &term), PromptTransition::NoChange);
+
+    // Chained distinct modal while still WaitingHuman emits Opened immediately.
+    term.feed(b"\x1b[2J\x1b[HFile access: hot_context.md\r\n> Yes\r\n  No\r\n");
+    assert!(matches!(
+        tracker.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { screen_tail } if screen_tail.contains("hot_context.md")
+    ));
+
+    // Leaving WaitingHuman emits Cleared.
+    assert_eq!(tracker.observe(BotState::Idle, &term), PromptTransition::Cleared);
 }

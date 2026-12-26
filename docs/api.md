@@ -229,10 +229,10 @@ Body:
 ## 6. Inbox (Human & Bot)
 
 ### `GET /api/v1/inbox?scope=user|bot&project_id=<id>&bot_id=<id>`
-Lists Inbox items (`scope` defaults to `"user"`).
+Lists Inbox items (`scope` defaults to `"user"`; invalid `scope` returns `400 invalid_input`). When `scope="bot"`, omitting `bot_id` returns all bot inbox items for `project_id` (or all projects if omitted), and `bot_id` accepts either an exact bot ID or a project-local nickname.
 
 ### `POST /api/v1/inbox`
-Creates a new Inbox item (`InboxNew` JSON). For `scope: "bot"`, `target_bot_id` accepts either an exact bot ID or a case-insensitive project-local nickname (resolved to the canonical bot ID), and stopped/`done`/`error` target bots are woken automatically (including internal `task pow` / `task review` wakeups).
+Creates a new Inbox item (`InboxNew` JSON). For `scope: "bot"`, `target_bot_id` is required (`400 invalid_input` when missing/blank; `404 not_found` when unresolvable) and accepts either an exact bot ID or a case-insensitive project-local nickname (normalized to the canonical bot ID before storage); stopped/`done`/`error` target bots are woken automatically (including internal `task pow` / `task review` wakeups).
 
 ### `POST /api/v1/inbox/:item_id/resolve`
 Approves, rejects, or resolves an Inbox item (also unblocks any waiting PATH/git shim gate or forwards confirmation/cancel keys to a waiting `cli_prompt` PTY prompt).

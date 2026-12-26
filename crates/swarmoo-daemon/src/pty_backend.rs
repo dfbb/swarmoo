@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use swarmoo_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts};
@@ -12,6 +13,10 @@ pub trait PtySession: Send + Sync {
 }
 
 pub trait PtyBackend: Send + Sync {
+    fn requires_boot_readiness(&self) -> bool {
+        false
+    }
+
     fn spawn(
         &self,
         opts: PtySpawnOpts,
@@ -43,6 +48,10 @@ impl PtySession for NativePtySession {
 }
 
 impl PtyBackend for NativePtyBackend {
+    fn requires_boot_readiness(&self) -> bool {
+        true
+    }
+
     fn spawn(
         &self,
         opts: PtySpawnOpts,
@@ -65,11 +74,16 @@ struct BotScriptState {
 #[derive(Clone, Default)]
 pub struct ScriptedPtyBackend {
     inner: Arc<Mutex<HashMap<String, BotScriptState>>>,
+    cold_boot: Arc<AtomicBool>,
 }
 
 impl ScriptedPtyBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_cold_boot(&self, enabled: bool) {
+        self.cold_boot.store(enabled, Ordering::Relaxed);
     }
 
     pub fn sent_bytes(&self, bot_id: &str) -> Vec<u8> {
@@ -135,6 +149,10 @@ impl PtySession for ScriptedPtySession {
 }
 
 impl PtyBackend for ScriptedPtyBackend {
+    fn requires_boot_readiness(&self) -> bool {
+        self.cold_boot.load(Ordering::Relaxed)
+    }
+
     fn spawn(
         &self,
         opts: PtySpawnOpts,

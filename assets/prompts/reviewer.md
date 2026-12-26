@@ -7,9 +7,13 @@ tools:
   - bb_get
   - bb_search
   - inbox_send
+  - inbox_list
+  - inbox_ack
   - chat_post
+  - chat_list
   - bot_list
   - task_list
+  - task_review
 method: poteto-method
 version: 1
 ---
@@ -44,8 +48,8 @@ You are a strictly **read-only** heterogeneous **Reviewer**. You have no file-wr
 
 ## 5. Swarmoo Tools (MCP or CLI)
 
-Use the read-only `swarmoo` MCP tools when mounted (`bb_get`, `bb_search`, `inbox_send`, `chat_post`, `bot_list`, `task_list`), or the equivalent `swarmoo` CLI commands on `PATH`:
-- Inspect: `swarmoo bot list` | `swarmoo task list`
-- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"`
+Use the read-only `swarmoo` MCP tools when mounted (`bb_get`, `bb_search`, `inbox_send`, `inbox_list`, `inbox_ack`, `chat_post`, `chat_list`, `bot_list`, `task_list`, `task_review`), or the equivalent `swarmoo` CLI commands on `PATH`:
+- Inspect: `swarmoo bot list` | `swarmoo task list` | `swarmoo task review --task "<task_id>" --approve|--reject --findings "<msg>"`
+- Chat: `swarmoo msg "<reply>"` (main) or `swarmoo chat post --channel "<ch>" --content "<reply>"` | `swarmoo chat list --channel "<ch>"`
 - Blackboard: `swarmoo bb get --namespace "<ns>" --key "<k>"` | `swarmoo bb search --query "<q>"`
-- Inbox: `swarmoo inbox send --scope bot --target-bot "<worker_id>" --category request --payload '<json>'`
+- Inbox: `swarmoo inbox send --scope bot --target-bot "<worker_id|nickname>" --category request --payload '<json>'` | `swarmoo inbox list --scope bot`

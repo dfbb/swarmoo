@@ -58,6 +58,10 @@ impl EngineManifest {
         self
     }
 
+    pub fn has_idle_rule(&self) -> bool {
+        self.rules.iter().any(|r| r.state == BotState::Idle)
+    }
+
     fn match_text(&self, screen: &str, osc_titles: &[String]) -> Option<BotState> {
         let bottom = bottom_non_empty_lines(screen, 12);
         let osc_joined = osc_titles.join("\n");
@@ -164,23 +168,41 @@ impl StateDetector {
         self.hook_hint = None;
     }
 
+    pub fn has_idle_rule(&self) -> bool {
+        load_embedded_manifest(self.engine).has_idle_rule()
+    }
+
     pub fn detect(&self, screen: &str, osc_titles: &[String]) -> BotState {
+        self.detect_matched(screen, osc_titles)
+            .unwrap_or(BotState::Idle)
+    }
+
+    pub fn detect_matched(&self, screen: &str, osc_titles: &[String]) -> Option<BotState> {
         let detected = load_embedded_manifest(self.engine).match_text(screen, osc_titles);
         // Active WaitingHuman or Error screen guards always win over stale hooks.
         if matches!(detected, Some(BotState::WaitingHuman | BotState::Error)) {
-            return detected.unwrap();
+            return detected;
         }
         if let Some(hint) = self.hook_hint {
-            return hint;
+            return Some(hint);
         }
-        detected.unwrap_or(BotState::Idle)
+        detected
     }
 
     pub fn detect_from_terminal(&self, term: &Terminal, osc_titles: &[String]) -> BotState {
+        self.detect_matched_from_terminal(term, osc_titles)
+            .unwrap_or(BotState::Idle)
+    }
+
+    pub fn detect_matched_from_terminal(
+        &self,
+        term: &Terminal,
+        osc_titles: &[String],
+    ) -> Option<BotState> {
         let mut titles = osc_titles.to_vec();
         if !term.title().is_empty() && !titles.iter().any(|t| t == term.title()) {
             titles.push(term.title().to_string());
         }
-        self.detect(&term.format_plain_active_screen(), &titles)
+        self.detect_matched(&term.format_plain_active_screen(), &titles)
     }
 }

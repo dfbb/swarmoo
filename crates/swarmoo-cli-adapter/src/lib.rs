@@ -1,6 +1,7 @@
 pub mod delivery;
 pub mod detect;
 pub mod profile;
+pub mod prompt;
 
 pub use delivery::{CTRL_C_BYTE, DeliveryPlan, SUBMIT_DELAY, plan_injection};
 pub use detect::{
@@ -9,4 +10,8 @@ pub use detect::{
 pub use profile::{
     AdapterError, CliCapabilities, LaunchPlan, ProfileSpec, build_launch_plan,
     is_bare_profile_default,
+};
+pub use prompt::{
+    PromptTracker, PromptTransition, capture_waiting_human_tail, has_yn_prompt, header_key,
+    selector_on_no,
 };

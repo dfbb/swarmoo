@@ -187,7 +187,7 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
                 args.push("plan".into());
                 if spec.mcp_enabled {
                     args.push("--allowedTools".into());
-                    args.push("mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__chat_post,mcp__swarmoo__bot_list,mcp__swarmoo__task_list".into());
+                    args.push("mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into());
                 }
                 args.push("--disallowedTools".into());
                 args.push("Edit,Write,NotebookEdit,Bash,Task,Skill".into());

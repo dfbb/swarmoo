@@ -2134,3 +2134,199 @@ async fn context_rotation_tracks_ansi_scrollback_and_short_alt_screen_turn_compl
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn bot_inbox_requires_valid_target_supports_project_wide_listing_and_gates_cold_boot() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-p2", "P2Proj", &repo).await;
+
+    // 1. Fail-fast validation on scope=bot without target_bot_id (400) or ghost target (404).
+    let missing = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "project_id": "proj-p2",
+            "category": "request",
+            "payload_json": "{\"x\":1}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST, "{}", missing.text());
+    assert_eq!(missing.json()["error"]["code"], "invalid_input");
+
+    let ghost = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "target_bot_id": "no-such-bot",
+            "project_id": "proj-p2",
+            "category": "request",
+            "payload_json": "{\"x\":1}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(ghost.status, StatusCode::NOT_FOUND, "{}", ghost.text());
+    assert_eq!(ghost.json()["error"]["code"], "not_found");
+
+    // Invalid inbox scope returns 400.
+    let bad_scope = http_req(addr, Method::GET, "/api/v1/inbox?scope=bogus", None, None).await;
+    assert_eq!(bad_scope.status, StatusCode::BAD_REQUEST, "{}", bad_scope.text());
+
+    // 2. Enable cold-boot gate on ScriptedPtyBackend: wake must wait for idle_prompt before delivery.
+    harness.pty().set_cold_boot(true);
+    let spawn = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-p2",
+            "nickname": "Cody",
+            "engine": "codex",
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(spawn.status, StatusCode::OK, "{}", spawn.text());
+    let bot_id = spawn.json()["id"].as_str().unwrap().to_string();
+
+    let sent = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "scope": "bot",
+            "target_bot_id": "cody",
+            "project_id": "proj-p2",
+            "category": "request",
+            "payload_json": "{\"msg\":\"boot-gated\"}",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(sent.json()["target_bot_id"], bot_id);
+
+    // Unrecognized booting text keeps wake queued.
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"Starting Codex...".to_vec()));
+    harness.tick().await;
+    assert!(
+        harness.pty().sent_bytes(&bot_id).is_empty(),
+        "cold-boot gate must hold wake until idle_prompt appears"
+    );
+
+    // Project-wide bot inbox query without bot_id AND with nickname both return the item.
+    let wide = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=bot&project_id=proj-p2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(wide.status, StatusCode::OK, "{}", wide.text());
+    assert_eq!(wide.json().as_array().unwrap().len(), 1);
+    let by_nick = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=bot&project_id=proj-p2&bot_id=cody",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(by_nick.json().as_array().unwrap().len(), 1);
+
+    // Once Codex prints `context 0% used`, boot_ready flips and tick delivers immediately.
+    harness
+        .pty()
+        .emit_output(&bot_id, PtyOutputMsg::Data(b"\r\ncontext 0% used\r\n".to_vec()));
+    harness.tick().await;
+    let delivered = String::from_utf8_lossy(&harness.pty().sent_bytes(&bot_id)).to_string();
+    assert!(delivered.contains("boot-gated"), "expected delivery after idle_prompt: {delivered}");
+
+    // 3. Cold-boot timeout fallback delivers even when a CLI never prints a matched prompt.
+    let h_to = DaemonHarness::start_with_options(
+        dir.path().join("timeout-home"),
+        Arc::new(swarmoo_quota::OsProbeEnv),
+        Arc::new(swarmoo_tunnel::DefaultTunnelBackend),
+        swarmoo_daemon::DaemonOptions {
+            submit_delay: Duration::ZERO,
+            enable_os_inhibit: false,
+            boot_ready_timeout: Duration::from_millis(60),
+            debug_api: DebugApiConfig::disabled(),
+            ..Default::default()
+        },
+    )
+    .await;
+    h_to.pty().set_cold_boot(true);
+    let _ = h_to
+        .request(IpcRequest::ProjectUpsert(swarmoo_core::ProjectSpec {
+            id: Some("p-to".into()),
+            name: "TO".into(),
+            primary_repo_path: repo,
+            readonly_repos: vec![],
+            safety_mode: swarmoo_core::SafetyMode::Tiered,
+            jrpg_theme: swarmoo_core::JrpgTheme::Office,
+            template_source: None,
+            config_json: None,
+        }))
+        .await;
+    let b_to = match h_to
+        .request(IpcRequest::BotSpawn(swarmoo_core::BotSpawnSpec {
+            id: None,
+            project_id: "p-to".into(),
+            nickname: Some("WeirdCli".into()),
+            avatar_id: None,
+            engine: swarmoo_core::EngineKind::ClaudeCode,
+            role: swarmoo_core::BotRole::Worker,
+            model_slot: swarmoo_core::ModelSlot::Coder,
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: true,
+            worktree_slug: None,
+            branch: None,
+        }))
+        .await
+    {
+        swarmoo_core::IpcResponse::Bot(b) => b.id,
+        other => panic!("unexpected bot: {other:?}"),
+    };
+    let _ = h_to
+        .request(IpcRequest::InboxSend(swarmoo_core::InboxNew {
+            scope: swarmoo_core::InboxScope::Bot,
+            target_bot_id: Some(b_to.clone()),
+            project_id: Some("p-to".into()),
+            category: swarmoo_core::InboxCategory::Request,
+            payload_json: "{\"msg\":\"after-timeout\"}".into(),
+            pow_evidence_json: None,
+            priority: 10,
+        }))
+        .await;
+    h_to.tick().await;
+    assert!(h_to.pty().sent_bytes(&b_to).is_empty());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    h_to.tick().await;
+    let timed_out = String::from_utf8_lossy(&h_to.pty().sent_bytes(&b_to)).to_string();
+    assert!(timed_out.contains("after-timeout"), "fallback timeout must deliver: {timed_out}");
+
+    h_to.shutdown().await;
+    harness.shutdown().await;
+}

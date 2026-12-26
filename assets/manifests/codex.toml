@@ -20,7 +20,7 @@ id = "idle_prompt"
 state = "idle"
 priority = 920
 source = "bottom"
-regex = ['(?i)(ask codex to do anything|\? for shortcuts)']
+regex = ['(?i)(ask codex to do anything|\? for shortcuts|context \d+% used|\d+% context left)']
 not_regex = ['(?i)(to interrupt\)|working \(|trust this folder\?|trust and continue|enter to submit\s*\|\s*esc to cancel|allow command\?|would you like to run the following command|\[y/n\])']
 
 [[rules]]

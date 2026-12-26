@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use swarmoo_cli_adapter::{CliCapabilities, DeliveryPlan, StateDetector, plan_injection};
+use swarmoo_cli_adapter::{
+    CliCapabilities, DeliveryPlan, PromptTracker, StateDetector, plan_injection,
+};
 use swarmoo_core::{Bot, BotRole, BotState, CustomLlmApiConfig, EngineKind, IpcEvent};
 use swarmoo_memory::compile_hot_context_from_store;
 use swarmoo_prompts::PromptRegistry;
@@ -42,8 +44,9 @@ pub(crate) struct BotRuntime {
     pub(crate) primary_repo: Option<PathBuf>,
     pub(crate) capabilities: CliCapabilities,
     pub(crate) needs_context_prefix: bool,
-    pub(crate) waiting_human_tail: Option<String>,
-    pub(crate) waiting_human_pending: bool,
+    pub(crate) boot_ready: bool,
+    pub(crate) spawned_at: Instant,
+    pub(crate) prompt_tracker: PromptTracker,
 }
 
 impl BotRuntime {
@@ -55,6 +58,7 @@ impl BotRuntime {
         last_state: BotState,
         read_only: bool,
         capabilities: CliCapabilities,
+        cold_boot_wait: bool,
         branch: Option<String>,
         worktree_path: Option<PathBuf>,
         primary_repo: Option<PathBuf>,
@@ -82,9 +86,14 @@ impl BotRuntime {
             primary_repo,
             capabilities,
             needs_context_prefix: !capabilities.native_hot_memory,
-            waiting_human_tail: None,
-            waiting_human_pending: false,
+            boot_ready: !cold_boot_wait,
+            spawned_at: Instant::now(),
+            prompt_tracker: PromptTracker::default(),
         }
+    }
+
+    pub(crate) fn is_boot_ready(&self, timeout: Duration) -> bool {
+        self.boot_ready || self.spawned_at.elapsed() >= timeout
     }
 
     pub(crate) fn account_terminal_progress(&mut self, prev_state: BotState, next_state: BotState) {
@@ -389,6 +398,7 @@ pub(crate) fn reset_runtime_after_rotation(
     new_session_id: u64,
     fresh_session: Arc<dyn PtySession>,
     capabilities: CliCapabilities,
+    cold_boot_wait: bool,
     now_ts: i64,
     anti_sleep: &AntiSleepController,
 ) -> (Arc<dyn PtySession>, IpcEvent) {
@@ -408,8 +418,9 @@ pub(crate) fn reset_runtime_after_rotation(
     rt.last_progress_ts = now_ts;
     rt.capabilities = capabilities;
     rt.needs_context_prefix = !capabilities.native_hot_memory;
-    rt.waiting_human_tail = None;
-    rt.waiting_human_pending = false;
+    rt.boot_ready = !cold_boot_wait;
+    rt.spawned_at = Instant::now();
+    rt.prompt_tracker.reset();
     if !rt.inhibiting {
         rt.inhibiting = true;
         anti_sleep.acquire();

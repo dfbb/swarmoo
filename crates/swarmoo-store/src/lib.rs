@@ -305,6 +305,15 @@ impl SwarmooStore {
         target_bot_id: &str,
         status: Option<InboxStatus>,
     ) -> Result<Vec<InboxItem>> {
+        self.list_bot_inbox_filtered(None, Some(target_bot_id), status)
+    }
+
+    pub fn list_bot_inbox_filtered(
+        &self,
+        project_id: Option<&str>,
+        target_bot_id: Option<&str>,
+        status: Option<InboxStatus>,
+    ) -> Result<Vec<InboxItem>> {
         let conn = self.reader();
         let status_str = status.map(|s| enum_to_str(&s)).transpose()?;
         let mut stmt = conn.prepare_cached(
@@ -312,11 +321,15 @@ impl SwarmooStore {
                     payload_json, pow_evidence_json, priority, created_at
              FROM inbox_items
              WHERE scope = 'bot'
-               AND target_bot_id = ?1
-               AND (?2 IS NULL OR status = ?2)
+               AND (?1 IS NULL OR project_id = ?1)
+               AND (?2 IS NULL OR target_bot_id = ?2)
+               AND (?3 IS NULL OR status = ?3)
              ORDER BY priority DESC, created_at ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![target_bot_id, status_str], row_to_inbox_item)?;
+        let rows = stmt.query_map(
+            params![project_id, target_bot_id, status_str],
+            row_to_inbox_item,
+        )?;
         rows.map(|r| r?).collect()
     }
 

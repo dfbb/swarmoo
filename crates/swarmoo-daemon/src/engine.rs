@@ -9,7 +9,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use swarmoo_cli_adapter::{CliCapabilities, ProfileSpec, SUBMIT_DELAY, build_launch_plan};
+use swarmoo_cli_adapter::{
+    CliCapabilities, ProfileSpec, PromptTransition, SUBMIT_DELAY, build_launch_plan,
+};
 use swarmoo_core::{
     BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, Config, EngineKind,
     EventStatus, InboxCategory, InboxItem, InboxNew, InboxScope, InboxStatus, IpcEvent,
@@ -91,6 +93,7 @@ pub struct DaemonOptions {
     pub breaker_max_turns: u32,
     pub breaker_stall_secs: i64,
     pub context_budget_tokens: usize,
+    pub boot_ready_timeout: Duration,
     pub enable_os_inhibit: bool,
     pub debug_api: DebugApiConfig,
 }
@@ -103,6 +106,7 @@ impl Default for DaemonOptions {
             breaker_max_turns: 40,
             breaker_stall_secs: 300,
             context_budget_tokens: 100_000,
+            boot_ready_timeout: Duration::from_secs(5),
             enable_os_inhibit: true,
             debug_api: DebugApiConfig::from_env(),
         }
@@ -259,6 +263,7 @@ impl DaemonCore {
         let (session_id, session, capabilities) =
             self.spawn_pty_with_profile(bot, &cwd, read_only, account_source_dir, model, effort)?;
 
+        let cold_boot_wait = self.cold_boot_wait();
         let rt = BotRuntime::new(
             session_id,
             session,
@@ -266,6 +271,7 @@ impl DaemonCore {
             bot.state,
             read_only,
             capabilities,
+            cold_boot_wait,
             branch,
             worktree_path,
             primary_repo,
@@ -274,6 +280,10 @@ impl DaemonCore {
         self.sessions.lock().insert(bot.id.clone(), rt);
         self.anti_sleep.acquire();
         Ok(())
+    }
+
+    fn cold_boot_wait(&self) -> bool {
+        self.pty_backend.requires_boot_readiness() && !self.options.boot_ready_timeout.is_zero()
     }
 
     fn spawn_pty_with_profile(
@@ -759,15 +769,38 @@ impl DaemonCore {
                 project_id,
                 bot_id,
             } => {
-                let items = if scope == "bot" {
-                    let target = bot_id.as_deref().unwrap_or("");
-                    self.store
-                        .list_bot_inbox(target, None)
-                        .map_err(err_store)?
-                } else {
-                    self.store
+                let items = match scope.as_str() {
+                    "user" => self
+                        .store
                         .list_user_inbox(project_id.as_deref(), None)
-                        .map_err(err_store)?
+                        .map_err(err_store)?,
+                    "bot" => {
+                        let resolved_bot = bot_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|raw| {
+                                self.resolve_bot_target(
+                                    project_id.as_deref().unwrap_or(""),
+                                    raw,
+                                )
+                                .map(|b| b.id)
+                                .unwrap_or_else(|| raw.to_string())
+                            });
+                        self.store
+                            .list_bot_inbox_filtered(
+                                project_id.as_deref(),
+                                resolved_bot.as_deref(),
+                                None,
+                            )
+                            .map_err(err_store)?
+                    }
+                    other => {
+                        return Err((
+                            "invalid_input".into(),
+                            format!("invalid inbox scope: {other}"),
+                        ));
+                    }
                 };
                 Ok(IpcResponse::InboxItems(items))
             }
@@ -1210,6 +1243,7 @@ impl DaemonCore {
         );
         let (session_id, session, capabilities) =
             self.spawn_pty_with_profile(&bot, &cwd, read_only, account_source_dir, model_opt, effort_opt)?;
+        let cold_boot_wait = self.cold_boot_wait();
         let rt = BotRuntime::new(
             session_id,
             session,
@@ -1217,6 +1251,7 @@ impl DaemonCore {
             BotState::Idle,
             read_only,
             capabilities,
+            cold_boot_wait,
             branch,
             worktree_path,
             Some(project.primary_repo_path),
@@ -1282,7 +1317,21 @@ impl DaemonCore {
                             _ => None,
                         })
                         .collect();
-                    let detected = rt.detector.detect_from_terminal(&rt.terminal, &titles);
+                    let matched = rt
+                        .detector
+                        .detect_matched_from_terminal(&rt.terminal, &titles);
+                    if !rt.boot_ready {
+                        let ready = matches!(
+                            matched,
+                            Some(BotState::Idle | BotState::WaitingHuman)
+                        ) || (!rt.detector.has_idle_rule()
+                            && (rt.terminal.bracketed_paste_mode()
+                                || !rt.terminal.format_plain_active_screen().trim().is_empty()));
+                        if ready {
+                            rt.boot_ready = true;
+                        }
+                    }
+                    let detected = matched.unwrap_or(BotState::Idle);
                     let text = String::from_utf8_lossy(&bytes);
                     let limited =
                         self.rate_matcher
@@ -1317,27 +1366,10 @@ impl DaemonCore {
                         None
                     };
                     let (waiting_human_tail, cleared_waiting_human) =
-                        if target_state == BotState::WaitingHuman {
-                            if !rt.waiting_human_pending {
-                                let snippet = capture_waiting_human_tail(&rt.terminal);
-                                if !snippet.is_empty()
-                                    && rt.waiting_human_tail.as_deref() != Some(snippet.as_str())
-                                {
-                                    rt.waiting_human_pending = true;
-                                    rt.waiting_human_tail = Some(snippet.clone());
-                                    (Some(snippet), false)
-                                } else {
-                                    (None, false)
-                                }
-                            } else {
-                                (None, false)
-                            }
-                        } else if rt.waiting_human_pending || rt.waiting_human_tail.is_some() {
-                            rt.waiting_human_pending = false;
-                            rt.waiting_human_tail = None;
-                            (None, true)
-                        } else {
-                            (None, false)
+                        match rt.prompt_tracker.observe(target_state, &rt.terminal) {
+                            PromptTransition::Opened { screen_tail } => (Some(screen_tail), false),
+                            PromptTransition::Cleared => (None, true),
+                            PromptTransition::NoChange => (None, false),
                         };
                     rt.last_progress_ts = self.now_ts();
                     (
@@ -1612,6 +1644,9 @@ impl DaemonCore {
         if let Some(rt) = self.sessions.lock().get_mut(bot_id) {
             rt.detector.observe_hook(state_hint);
             rt.last_state = state_hint;
+            if state_hint == BotState::Idle {
+                rt.boot_ready = true;
+            }
         }
         if self.store.get_bot(bot_id).map_err(err_store)?.is_some() {
             self.store
@@ -1754,13 +1789,26 @@ impl DaemonCore {
         self: &Arc<Self>,
         mut new_item: InboxNew,
     ) -> Result<InboxItem, (String, String)> {
-        if new_item.scope == InboxScope::Bot
-            && let Some(raw_target) = new_item.target_bot_id.clone()
-            && let Some(bot) = self.resolve_bot_target(
-                new_item.project_id.as_deref().unwrap_or(""),
-                &raw_target,
-            )
-        {
+        if new_item.scope == InboxScope::Bot {
+            let raw_target = new_item
+                .target_bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        "invalid_input".into(),
+                        "scope=bot requires target_bot_id".into(),
+                    )
+                })?;
+            let bot = self
+                .resolve_bot_target(new_item.project_id.as_deref().unwrap_or(""), raw_target)
+                .ok_or_else(|| {
+                    (
+                        "not_found".into(),
+                        format!("target bot not found: {raw_target}"),
+                    )
+                })?;
             new_item.target_bot_id = Some(bot.id);
             if new_item.project_id.is_none() {
                 new_item.project_id = Some(bot.project_id);
@@ -1861,34 +1909,20 @@ impl DaemonCore {
                     .and_then(Value::as_str)
                     .or(resolved.target_bot_id.as_deref())
             {
-                let live_tail = {
+                let keystrokes = {
                     let mut g = self.sessions.lock();
                     g.get_mut(bot_id)
                         .filter(|rt| rt.session_id != 0 && rt.last_state == BotState::WaitingHuman)
                         .map(|rt| {
-                            let tail = capture_waiting_human_tail(&rt.terminal);
-                            rt.waiting_human_pending = false;
-                            rt.waiting_human_tail = (!tail.is_empty()).then(|| tail.clone());
-                            tail
+                            let stored = payload
+                                .get("screen_tail")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            rt.prompt_tracker.begin_resolve(&rt.terminal, stored, approved)
                         })
                 };
-                if let Some(live_tail) = live_tail {
-                    let screen_tail = payload
-                        .get("screen_tail")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let is_yn = has_yn_prompt(&live_tail) || has_yn_prompt(screen_tail);
-                    let on_no = selector_on_no(&live_tail) || selector_on_no(screen_tail);
-                    let bytes: &[u8] = if !approved {
-                        if is_yn { b"n\r" } else { b"\x1b" }
-                    } else if is_yn {
-                        b"y\r"
-                    } else if on_no {
-                        b"\x1b[B\r"
-                    } else {
-                        b"\r"
-                    };
-                    let _ = self.send_pty_input(bot_id, bytes);
+                if let Some(bytes) = keystrokes {
+                    let _ = self.send_pty_input(bot_id, &bytes);
                 }
             }
         }
@@ -2025,6 +2059,7 @@ impl DaemonCore {
                 let g = self.sessions.lock();
                 g.get(&target).is_some_and(|rt| {
                     rt.session_id != 0
+                        && rt.is_boot_ready(self.options.boot_ready_timeout)
                         && !matches!(
                             rt.last_state,
                             BotState::WaitingHuman | BotState::Done | BotState::Error
@@ -2630,17 +2665,38 @@ impl DaemonCore {
             )
             .await?;
 
-        if let Some(rt) = self.sessions.lock().get_mut(&next_bot.id) {
-            rt.branch = Some(branch);
+        let handoff_ready = self
+            .sessions
+            .lock()
+            .get_mut(&next_bot.id)
+            .map(|rt| {
+                rt.branch = Some(branch);
+                rt.is_boot_ready(self.options.boot_ready_timeout)
+            })
+            .unwrap_or(false);
+        let handoff_text = format!("handoff.md\n{handoff_md}");
+        if handoff_ready {
+            let _ = deliver_to_session(
+                &self.sessions,
+                &next_bot.id,
+                &handoff_text,
+                self.options.submit_delay,
+                false,
+            )
+            .await;
+        } else {
+            let _ = self
+                .store
+                .enqueue_event(EventNew {
+                    dedup_key: format!("handoff:{}:{}", next_bot.id, self.now_ts()),
+                    kind: "prompt".into(),
+                    target_bot_id: Some(next_bot.id.clone()),
+                    priority: PRIORITY_ADMIN,
+                    payload_json: json!({ "text": handoff_text }).to_string(),
+                    created_at: self.now_ts(),
+                })
+                .await;
         }
-        let _ = deliver_to_session(
-            &self.sessions,
-            &next_bot.id,
-            &format!("handoff.md\n{handoff_md}"),
-            self.options.submit_delay,
-            false,
-        )
-        .await;
         Ok(next_bot.id)
     }
 
@@ -2826,6 +2882,7 @@ impl DaemonCore {
         let (fresh_session_id, fresh, capabilities) =
             self.spawn_pty_with_profile(&bot, &cwd, read_only, account_source_dir, model, effort)?;
         let mut fresh_opt = Some(fresh);
+        let cold_boot_wait = self.cold_boot_wait();
         let rotated = {
             let mut g = self.sessions.lock();
             g.get_mut(bot_id).and_then(|rt| {
@@ -2839,6 +2896,7 @@ impl DaemonCore {
                     fresh_session_id,
                     fresh,
                     capabilities,
+                    cold_boot_wait,
                     self.now_ts(),
                     &self.anti_sleep,
                 ))
@@ -2858,14 +2916,34 @@ impl DaemonCore {
             bot_id: bot_id.to_string(),
             state: BotState::Idle,
         });
-        let _ = deliver_to_session(
-            &self.sessions,
-            bot_id,
-            &format!("{hot}\n\n{handoff_md}"),
-            self.options.submit_delay,
-            false,
-        )
-        .await;
+        let rotation_text = format!("{hot}\n\n{handoff_md}");
+        let boot_ready = self
+            .sessions
+            .lock()
+            .get(bot_id)
+            .is_some_and(|rt| rt.is_boot_ready(self.options.boot_ready_timeout));
+        if boot_ready {
+            let _ = deliver_to_session(
+                &self.sessions,
+                bot_id,
+                &rotation_text,
+                self.options.submit_delay,
+                false,
+            )
+            .await;
+        } else {
+            let _ = self
+                .store
+                .enqueue_event(EventNew {
+                    dedup_key: format!("rotate:{bot_id}:{fresh_session_id}"),
+                    kind: "prompt".into(),
+                    target_bot_id: Some(bot_id.to_string()),
+                    priority: PRIORITY_ADMIN,
+                    payload_json: json!({ "text": rotation_text }).to_string(),
+                    created_at: self.now_ts(),
+                })
+                .await;
+        }
         Ok(true)
     }
 
@@ -3007,47 +3085,6 @@ fn format_reply_hint(channel_id: &str, effective_mcp: bool) -> String {
             "(To reply in #{channel_id}, run: swarmoo chat post --channel \"{channel_id}\" --content \"<your reply>\")"
         )
     }
-}
-
-fn capture_waiting_human_tail(terminal: &Terminal) -> String {
-    let lines: Vec<String> = terminal
-        .format_plain_tail(12 + terminal.rows() as usize)
-        .into_iter()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty()
-                && !(t.chars().count() >= 4
-                    && t.chars()
-                        .all(|c| matches!(c, '─' | '━' | '╌' | '╍' | '═' | '-' | '=' | '_')))
-        })
-        .collect();
-    let start = lines.len().saturating_sub(12);
-    let joined = lines[start..].join("\n");
-    let count = joined.chars().count();
-    if count > 500 {
-        joined.chars().skip(count - 500).collect()
-    } else {
-        joined
-    }
-}
-
-fn has_yn_prompt(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("[y/n]") || lower.contains("(y/n)")
-}
-
-fn selector_on_no(text: &str) -> bool {
-    text.lines().any(|l| {
-        let t = l.trim_start();
-        let Some(first) = t.chars().next() else {
-            return false;
-        };
-        (first == '❯' || first == '>')
-            && t[first.len_utf8()..]
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("no")
-    })
 }
 
 fn parse_mentions(content: &str, bots: &[Bot]) -> Vec<String> {

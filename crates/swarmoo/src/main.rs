@@ -6,9 +6,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use swarmoo_core::{
-    BotRole, BotSpawnSpec, BotState, EngineKind, InboxCategory, InboxNew, InboxScope, IpcClient,
-    IpcRequest, IpcResponse, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER,
-    PowCommandResult, PowEvidence, SafetyMode, SwarmooPaths, TaskSpec, TaskStatus,
+    BotRole, BotState, CollabContext, CollabOp, EngineKind, InboxCategory, InboxScope, IpcClient,
+    IpcRequest, IpcResponse, ModelSlot, PRIORITY_HUMAN, PowCommandResult, PowEvidence, PostFilter,
+    SafetyMode, SwarmooPaths, TaskStatus, project_response,
 };
 
 #[derive(Parser)]
@@ -390,43 +390,28 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 pow,
                 priority,
             } => {
-                let scope_enum = parse_enum::<InboxScope>(&scope, "scope")?;
-                let cat_enum = parse_enum::<InboxCategory>(&category, "category")?;
-                let project_id = project.or_else(env_project_id);
-                let prio = priority.unwrap_or(match scope_enum {
-                    InboxScope::User => PRIORITY_ADMIN,
-                    InboxScope::Bot => PRIORITY_WORKER,
-                });
-                let resp = IpcClient::request_or_spawn(
-                    &paths,
-                    &IpcRequest::InboxSend(InboxNew {
-                        scope: scope_enum,
-                        target_bot_id: target_bot,
-                        project_id,
-                        category: cat_enum,
-                        payload_json: payload,
-                        pow_evidence_json: pow,
-                        priority: prio,
-                    }),
-                )
-                .await?;
-                print_response(&resp)
+                let op = CollabOp::InboxSend {
+                    scope: parse_enum::<InboxScope>(&scope, "scope")?,
+                    target_bot_id: target_bot,
+                    project_id: project,
+                    category: parse_enum::<InboxCategory>(&category, "category")?,
+                    payload_json: payload,
+                    pow_evidence_json: pow,
+                    priority,
+                };
+                run_collab_op(&paths, op, false).await
             }
             InboxAction::List {
                 scope,
                 project,
                 bot,
             } => {
-                let resp = IpcClient::request_or_spawn(
-                    &paths,
-                    &IpcRequest::InboxList {
-                        scope,
-                        project_id: project.or_else(env_project_id),
-                        bot_id: bot.or_else(env_bot_id),
-                    },
-                )
-                .await?;
-                print_response(&resp)
+                let op = CollabOp::InboxList {
+                    scope,
+                    project_id: project,
+                    bot_id: bot,
+                };
+                run_collab_op(&paths, op, false).await
             }
             InboxAction::Resolve {
                 id,
@@ -439,24 +424,17 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                     (false, true) => false,
                     _ => bail!("specify exactly one of --approve or --reject"),
                 };
-                let resp = IpcClient::request_or_spawn(
-                    &paths,
-                    &IpcRequest::InboxResolve {
-                        item_id: id,
-                        approved,
-                        note,
-                    },
-                )
-                .await?;
-                print_response(&resp)
+                let op = CollabOp::InboxResolve {
+                    item_id: id,
+                    approved,
+                    note,
+                };
+                run_collab_op(&paths, op, false).await
             }
         },
         Commands::Bb { action } => match action {
             BbAction::Get { namespace, key } => {
-                let resp =
-                    IpcClient::request_or_spawn(&paths, &IpcRequest::BbGet { namespace, key })
-                        .await?;
-                print_response(&resp)
+                run_collab_op(&paths, CollabOp::BbGet { namespace, key }, true).await
             }
             BbAction::Set {
                 namespace,
@@ -465,21 +443,18 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 value,
                 by,
             } => {
-                let updated_by = by
-                    .or_else(env_bot_id)
-                    .unwrap_or_else(|| "human".to_string());
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::BbCasSet {
+                    CollabOp::BbCasSet {
                         namespace,
                         key,
                         expected_version,
                         value_json: value,
-                        updated_by,
+                        updated_by: by,
                     },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
             BbAction::Search {
                 query,
@@ -487,20 +462,17 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 tier,
                 limit,
             } => {
-                let project_id = project
-                    .or_else(env_project_id)
-                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::BbSearch {
-                        project_id,
+                    CollabOp::BbSearch {
+                        project_id: project,
                         query,
                         tier,
-                        limit,
+                        limit: Some(limit),
                     },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
         },
         Commands::Chat { action } => match action {
@@ -510,81 +482,55 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 channel,
                 sender,
             } => {
-                let project_id = project
-                    .or_else(env_project_id)
-                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
-                let sender_id = sender
-                    .or_else(env_bot_id)
-                    .unwrap_or_else(|| "human".to_string());
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::ChatPost {
-                        project_id,
-                        channel_id: channel,
-                        sender_id,
+                    CollabOp::ChatPost {
+                        project_id: project,
+                        channel_id: Some(channel),
+                        sender_id: sender,
                         content,
                     },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
             ChatAction::List {
                 project,
                 channel,
                 limit,
             } => {
-                let project_id = project
-                    .or_else(env_project_id)
-                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::ChatList {
-                        project_id,
-                        channel_id: channel,
-                        limit,
+                    CollabOp::ChatList {
+                        project_id: project,
+                        channel_id: Some(channel),
+                        limit: Some(limit),
                     },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
         },
         Commands::Msg { words } => {
             if words.is_empty() {
                 bail!("msg requires message content");
             }
-            let project_id = env_project_id()
-                .context("SWARMOO_PROJECT_ID required for swarmoo msg")?;
-            let sender_id = env_bot_id().unwrap_or_else(|| "human".to_string());
-            let content = words.join(" ");
-            let resp = IpcClient::request_or_spawn(
-                &paths,
-                &IpcRequest::ChatPost {
-                    project_id,
-                    channel_id: "main".into(),
-                    sender_id,
-                    content,
-                },
-            )
-            .await?;
             let _ = PRIORITY_HUMAN;
-            print_response(&resp)
+            run_collab_op(
+                &paths,
+                CollabOp::ChatPost {
+                    project_id: None,
+                    channel_id: Some("main".into()),
+                    sender_id: None,
+                    content: words.join(" "),
+                },
+                true,
+            )
+            .await
         }
         Commands::Bot { action } => match action {
             BotAction::List { project } => {
-                let project_id = project.or_else(env_project_id);
-                let resp = IpcClient::request_or_spawn(&paths, &IpcRequest::GetSnapshot).await?;
-                match resp {
-                    IpcResponse::Snapshot(snap) => {
-                        let bots: Vec<_> = snap
-                            .bots
-                            .into_iter()
-                            .filter(|b| project_id.as_deref().is_none_or(|p| b.project_id == p))
-                            .collect();
-                        println!("{}", serde_json::to_string(&bots)?);
-                        Ok(0)
-                    }
-                    other => print_response(&other),
-                }
+                run_collab_op(&paths, CollabOp::BotList { project_id: project }, true).await
             }
             BotAction::Spawn {
                 project,
@@ -598,38 +544,29 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 worktree_slug,
                 branch,
             } => {
-                let project_id = project
-                    .or_else(env_project_id)
-                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
-                let engine_enum = parse_enum::<EngineKind>(&engine, "engine")?;
-                let role_enum = parse_enum::<BotRole>(&role, "role")?;
-                let slot_enum = match model_slot {
-                    Some(raw) => parse_enum::<ModelSlot>(&raw, "model_slot")?,
-                    None => role_enum.default_model_slot(),
-                };
+                let slot_enum = model_slot
+                    .map(|raw| parse_enum::<ModelSlot>(&raw, "model_slot"))
+                    .transpose()?;
                 let safety_enum = safety_mode
                     .map(|raw| parse_enum::<SafetyMode>(&raw, "safety_mode"))
                     .transpose()?;
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::BotSpawn(BotSpawnSpec {
-                        id: None,
-                        project_id,
+                    CollabOp::BotSpawn {
+                        project_id: project,
+                        engine: parse_enum::<EngineKind>(&engine, "engine")?,
+                        role: Some(parse_enum::<BotRole>(&role, "role")?),
                         nickname,
-                        avatar_id: None,
-                        engine: engine_enum,
-                        role: role_enum,
                         model_slot: slot_enum,
                         safety_mode: safety_enum,
-                        account_profile: None,
-                        mcp_enabled: !no_mcp,
-                        bare_profile: bare_profile.unwrap_or_else(|| role_enum.default_bare_profile()),
+                        mcp_enabled: Some(!no_mcp),
+                        bare_profile,
                         worktree_slug,
                         branch,
-                    }),
+                    },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
         },
         Commands::Task { action } => match action {
@@ -644,17 +581,14 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 branch,
                 status,
             } => {
-                let project_id = project
-                    .or_else(env_project_id)
-                    .context("project id required (--project or SWARMOO_PROJECT_ID)")?;
                 let status_enum = status
                     .map(|raw| parse_enum::<TaskStatus>(&raw, "status"))
                     .transpose()?;
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::TaskUpsert(TaskSpec {
+                    CollabOp::TaskCreate {
                         id,
-                        project_id,
+                        project_id: project,
                         swarm_id,
                         title,
                         deps,
@@ -662,26 +596,13 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                         reviewer_bot_id: reviewer,
                         branch,
                         status: status_enum,
-                    }),
+                    },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
             TaskAction::List { project } => {
-                let project_id = project.or_else(env_project_id);
-                let resp = IpcClient::request_or_spawn(&paths, &IpcRequest::GetSnapshot).await?;
-                match resp {
-                    IpcResponse::Snapshot(snap) => {
-                        let tasks: Vec<_> = snap
-                            .tasks
-                            .into_iter()
-                            .filter(|t| project_id.as_deref().is_none_or(|p| t.project_id == p))
-                            .collect();
-                        println!("{}", serde_json::to_string(&tasks)?);
-                        Ok(0)
-                    }
-                    other => print_response(&other),
-                }
+                run_collab_op(&paths, CollabOp::TaskList { project_id: project }, true).await
             }
             TaskAction::Pow {
                 task,
@@ -691,9 +612,9 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                 diff_stat,
                 notes,
             } => {
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::TaskSubmitPow {
+                    CollabOp::TaskSubmitPow {
                         task_id: task,
                         pow: PowEvidence {
                             commands: vec![PowCommandResult {
@@ -705,9 +626,9 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                             notes,
                         },
                     },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
             TaskAction::Review {
                 task,
@@ -720,16 +641,16 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
                     (false, true) => false,
                     _ => bail!("specify exactly one of --approve or --reject"),
                 };
-                let resp = IpcClient::request_or_spawn(
+                run_collab_op(
                     &paths,
-                    &IpcRequest::TaskReviewVerdict {
+                    CollabOp::TaskReview {
                         task_id: task,
                         approved,
                         findings,
                     },
+                    true,
                 )
-                .await?;
-                print_response(&resp)
+                .await
             }
         },
         Commands::Status { report, bot } => {
@@ -751,6 +672,25 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
         }
         Commands::Shim { tool, args } => shim::run_shim(&paths, &tool, args).await,
     }
+}
+
+async fn run_collab_op(
+    paths: &SwarmooPaths,
+    op: CollabOp,
+    allow_human_fallback: bool,
+) -> Result<i32> {
+    let ctx = CollabContext {
+        project_id: env_project_id(),
+        bot_id: env_bot_id(),
+        allow_human_fallback,
+    };
+    let (req, filter) = op.plan_ipc(&ctx).map_err(anyhow::Error::msg)?;
+    let resp = IpcClient::request_or_spawn(paths, &req).await?;
+    if matches!(filter, PostFilter::None) || !resp.is_ok() {
+        return print_response(&resp);
+    }
+    println!("{}", serde_json::to_string(&project_response(resp, filter))?);
+    Ok(0)
 }
 
 fn env_bot_id() -> Option<String> {
