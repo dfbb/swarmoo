@@ -2330,3 +2330,120 @@ async fn bot_inbox_requires_valid_target_supports_project_wide_listing_and_gates
     h_to.shutdown().await;
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-rev", "RevProj", &repo).await;
+
+    let admin_id = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-rev", None, None)
+        .await
+        .json()
+        .as_array()
+        .unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let worker_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-rev",
+            "nickname": "Worker",
+            "engine": "codex",
+            "role": "worker"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Pre-spawn a single heterogeneous Reviewer (Claude) for the project.
+    let rev_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/bots",
+        None,
+        Some(json!({
+            "project_id": "proj-rev",
+            "nickname": "SharedRev",
+            "engine": "claude_code",
+            "role": "reviewer"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let task_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "project_id": "proj-rev",
+            "title": "Check reuse",
+            "assignee_bot_id": worker_id
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let pow = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/pow"),
+        None,
+        Some(json!({
+            "commands": [{ "command": "true", "exit_code": 0, "summary": "ok" }],
+            "diff_stat": "1 file"
+        })),
+    )
+    .await;
+    assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
+    assert_eq!(pow.json()["reviewer_bot_id"], rev_id, "must reuse existing heterogeneous Reviewer");
+
+    let bots_after = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-rev", None, None)
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(bots_after, 3, "must not spawn duplicate Reviewer");
+
+    let before_admin = harness.pty().sent_bytes(&admin_id).len();
+    let approved = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": true, "findings": "lgtm" })),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text());
+    harness.tick().await;
+    let admin_wake =
+        String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_id)[before_admin..]).to_string();
+    assert!(
+        admin_wake.contains("approved") && admin_wake.contains("#main"),
+        "task approval must wake Admin with #main summary hint: {admin_wake}"
+    );
+
+    harness.shutdown().await;
+}

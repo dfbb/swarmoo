@@ -1770,16 +1770,13 @@ impl DaemonCore {
     }
 
     async fn ensure_bot_awake(self: &Arc<Self>, target_id: &str) {
-        let needs_restart = {
-            let g = self.sessions.lock();
-            match g.get(target_id) {
-                Some(rt) => {
-                    rt.session_id == 0
-                        || matches!(rt.last_state, BotState::Done | BotState::Error)
-                }
-                None => true,
-            }
-        };
+        // Restart only when the session is absent or dead — never kill a live REPL
+        // because screen text matched "error:" or "[done]".
+        let needs_restart = self
+            .sessions
+            .lock()
+            .get(target_id)
+            .is_none_or(|rt| rt.session_id == 0);
         if needs_restart {
             let _ = self.restart_bot(target_id).await;
         }
@@ -1845,10 +1842,21 @@ impl DaemonCore {
                 ),
             };
             if item.category == InboxCategory::Deliverable {
-                let hint = if self.bot_effective_mcp(&target_id) {
-                    "\n(After reviewing and running task review, post the final result in #main via MCP chat_post or: swarmoo msg \"<summary>\")"
-                } else {
-                    "\n(After reviewing and running task review, post the final result in #main via: swarmoo msg \"<summary>\")"
+                let already_approved = item.payload_json.contains("\"status\":\"approved\"");
+                let mcp = self.bot_effective_mcp(&target_id);
+                let hint = match (already_approved, mcp) {
+                    (true, true) => {
+                        "\n(Task is already approved — post the final completion summary in #main via MCP chat_post or: swarmoo msg \"<summary>\")"
+                    }
+                    (true, false) => {
+                        "\n(Task is already approved — post the final completion summary in #main via: swarmoo msg \"<summary>\")"
+                    }
+                    (false, true) => {
+                        "\n(After reviewing and running task review, post the final result in #main via MCP chat_post or: swarmoo msg \"<summary>\")"
+                    }
+                    (false, false) => {
+                        "\n(After reviewing and running task review, post the final result in #main via: swarmoo msg \"<summary>\")"
+                    }
                 };
                 wake_text.push_str(hint);
             }
@@ -2060,10 +2068,7 @@ impl DaemonCore {
                 g.get(&target).is_some_and(|rt| {
                     rt.session_id != 0
                         && rt.is_boot_ready(self.options.boot_ready_timeout)
-                        && !matches!(
-                            rt.last_state,
-                            BotState::WaitingHuman | BotState::Done | BotState::Error
-                        )
+                        && !matches!(rt.last_state, BotState::WaitingHuman | BotState::Sleeping)
                 })
             };
             if !ready {
@@ -2216,9 +2221,39 @@ impl DaemonCore {
                 .get_bot(rid)
                 .map_err(err_store)?
                 .filter(|b| b.project_id == task.project_id),
-            None => None,
+            None => {
+                let busy_reviewers: HashSet<String> = self
+                    .store
+                    .list_tasks(Some(&task.project_id))
+                    .map_err(err_store)?
+                    .into_iter()
+                    .filter(|t| t.id != task.id && t.status == TaskStatus::ReadyForReview)
+                    .filter_map(|t| t.reviewer_bot_id)
+                    .collect();
+                self.store
+                    .list_bots(Some(&task.project_id))
+                    .map_err(err_store)?
+                    .into_iter()
+                    .find(|b| {
+                        b.role == BotRole::Reviewer
+                            && b.engine != coder_engine
+                            && !busy_reviewers.contains(&b.id)
+                    })
+            }
         };
-        let reviewer_id = if let Some(rev) = existing_reviewer {
+        let reviewer_id = if let Some(mut rev) = existing_reviewer {
+            if rev.worktree_path != coder_wt {
+                rev.worktree_path = coder_wt.clone();
+                self.store.upsert_bot(rev.clone()).await.map_err(err_store)?;
+                let needs_restart = self
+                    .sessions
+                    .lock()
+                    .get(&rev.id)
+                    .is_some_and(|rt| rt.session_id != 0 && rt.worktree_path != coder_wt);
+                if needs_restart {
+                    let _ = self.restart_bot(&rev.id).await;
+                }
+            }
             rev.id
         } else {
             let reviewer_engine = pick_heterogeneous_engine(coder_engine);
@@ -2341,6 +2376,30 @@ impl DaemonCore {
                     priority: PRIORITY_ADMIN,
                 })
                 .await;
+            if let Ok(bots) = self.store.list_bots(Some(&task.project_id))
+                && let Some(admin) = bots.into_iter().find(|b| {
+                    b.role == BotRole::Admin
+                        && Some(b.id.as_str()) != task.reviewer_bot_id.as_deref()
+                })
+            {
+                let _ = self
+                    .send_inbox(InboxNew {
+                        scope: InboxScope::Bot,
+                        target_bot_id: Some(admin.id),
+                        project_id: Some(task.project_id.clone()),
+                        category: InboxCategory::Deliverable,
+                        payload_json: json!({
+                            "task_id": task.id,
+                            "title": task.title,
+                            "status": "approved",
+                            "findings": findings,
+                        })
+                        .to_string(),
+                        pow_evidence_json: task.pow_evidence_json.clone(),
+                        priority: PRIORITY_ADMIN,
+                    })
+                    .await;
+            }
             if let Some(worker) = worker_bot.as_ref()
                 && worker.role == BotRole::Worker
             {

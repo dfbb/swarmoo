@@ -62,8 +62,8 @@ impl PromptTracker {
             Self::Resolving {
                 header_key: resolving_key,
             } => {
-                if key == *resolving_key {
-                    // Suppress dismissal redraws (e.g. Claude `❯ No -> ❯ Yes`).
+                if key == *resolving_key || (!key.is_empty() && resolving_key.contains(&key)) {
+                    // Suppress dismissal redraws & partial teardown frames (e.g. `❯ No -> ❯ Yes`).
                     PromptTransition::NoChange
                 } else {
                     *self = Self::Open {
@@ -137,17 +137,14 @@ pub fn header_key(tail: &str) -> String {
                 return None;
             }
             if let Some(first) = t.chars().next()
-                && (first == '❯' || first == '>')
+                && matches!(first, '❯' | '>' | '›' | '●' | '○' | '◉')
             {
                 return None;
             }
             let lower = t.to_ascii_lowercase();
             if matches!(lower.as_str(), "yes" | "no" | "[y/n]" | "(y/n)")
-                || lower.contains("enter to confirm")
-                || lower.contains("enter to select")
-                || lower.contains("esc to cancel")
-                || lower.contains("tab to amend")
-                || lower.contains("esc skip")
+                || is_numbered_option_line(&lower)
+                || is_modal_chrome_line(&lower)
             {
                 return None;
             }
@@ -161,6 +158,57 @@ pub fn header_key(tail: &str) -> String {
     }
 }
 
+fn is_numbered_option_line(lower: &str) -> bool {
+    let digit_end = lower.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return false;
+    }
+    let rest = &lower[digit_end..];
+    let Some(after_sep) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) else {
+        return false;
+    };
+    let word = after_sep
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .next()
+        .unwrap_or("");
+    matches!(
+        word,
+        "yes"
+            | "no"
+            | "allow"
+            | "always"
+            | "deny"
+            | "reject"
+            | "skip"
+            | "cancel"
+            | "trust"
+            | "don't"
+            | "run"
+            | "approve"
+            | "back"
+    )
+}
+
+fn is_modal_chrome_line(lower: &str) -> bool {
+    [
+        "enter confirm",
+        "enter to confirm",
+        "enter to select",
+        "enter continue",
+        "esc to cancel",
+        "esc cancel",
+        "esc skip",
+        "esc back",
+        "tab amend",
+        "tab to amend",
+        "navigate",
+        "↑/↓",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 pub fn has_yn_prompt(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("[y/n]") || lower.contains("(y/n)")
@@ -172,7 +220,7 @@ pub fn selector_on_no(text: &str) -> bool {
         let Some(first) = t.chars().next() else {
             return false;
         };
-        (first == '❯' || first == '>')
+        matches!(first, '❯' | '>' | '›' | '●' | '◉')
             && t[first.len_utf8()..]
                 .trim_start()
                 .to_ascii_lowercase()

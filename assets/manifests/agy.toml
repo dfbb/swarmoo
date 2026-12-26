@@ -13,7 +13,7 @@ id = "permission_or_question"
 state = "waiting_human"
 priority = 1000
 source = "bottom"
-regex = ['(?i)(requesting permission for:|run this command\?|allow access to this file\?|tab amend|esc skip|enter confirm|do you trust the contents of this project\?|⚑\s*\d+\s+needs you|\[y/n\])']
+regex = ['(?i)(requesting permission for:|run this command\?|allow access to this file\?|tab amend|esc skip|enter confirm|do you trust the contents of this project\?|\[y/n\])']
 
 [[rules]]
 id = "idle_prompt"
@@ -21,7 +21,7 @@ state = "idle"
 priority = 920
 source = "bottom"
 regex = ['(?i)\? for shortcuts']
-not_regex = ['(?i)(esc to cancel|requesting permission for:|run this command\?|allow access to this file\?|do you trust the contents of this project\?|tab amend|needs you|\[y/n\])']
+not_regex = ['(?i)(esc to cancel|requesting permission for:|run this command\?|allow access to this file\?|do you trust the contents of this project\?|tab amend|\[y/n\])']
 
 [[rules]]
 id = "error_state"
@@ -44,6 +44,7 @@ state = "done"
 priority = 750
 source = "bottom"
 regex = ['(?i)(\[done\]|task complete)']
+not_regex = ['(?i)(esc to cancel)']
 
 [[rules]]
 id = "reviewing_state"

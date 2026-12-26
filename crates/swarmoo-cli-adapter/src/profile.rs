@@ -183,14 +183,16 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
             }
             args.push("--disable-slash-commands".into());
             if spec.read_only {
-                args.push("--permission-mode".into());
-                args.push("plan".into());
-                if spec.mcp_enabled {
-                    args.push("--allowedTools".into());
-                    args.push("mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into());
-                }
+                // Enforce read-only strictly via tool registry (never `--permission-mode plan`,
+                // which triggers Plan Mode file-writes and blocks MCP task_review/inbox_send).
+                args.push("--allowedTools".into());
+                args.push(if spec.mcp_enabled {
+                    "Read,Glob,Grep,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into()
+                } else {
+                    "Read,Glob,Grep".into()
+                });
                 args.push("--disallowedTools".into());
-                args.push("Edit,Write,NotebookEdit,Bash,Task,Skill".into());
+                args.push("Edit,Write,NotebookEdit,Bash,Task,Skill,mcp__swarmoo__bb_cas_set,mcp__swarmoo__bot_spawn,mcp__swarmoo__task_create,mcp__swarmoo__task_submit_pow".into());
             } else {
                 if spec.safety_mode == SafetyMode::Yolo {
                     args.push("--dangerously-skip-permissions".into());
@@ -330,7 +332,8 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
             }
             if let Some(pdir) = &profile_dir {
                 // Trust and add profile_dir in all modes so reading hot_context.md never prompts.
-                let settings_path = write_agy_settings(pdir, &spec.worktree_path)?;
+                let settings_path =
+                    write_agy_settings(pdir, &spec.worktree_path, &spec.swarmoo_exe, spec.read_only)?;
                 args.push("--settings".into());
                 args.push(settings_path.to_string_lossy().into_owned());
                 args.push("--add-dir".into());
@@ -423,7 +426,12 @@ fn write_claude_settings(profile_dir: &Path) -> Result<PathBuf, AdapterError> {
     Ok(path)
 }
 
-fn write_agy_settings(profile_dir: &Path, worktree_path: &Path) -> Result<PathBuf, AdapterError> {
+fn write_agy_settings(
+    profile_dir: &Path,
+    worktree_path: &Path,
+    swarmoo_exe: &Path,
+    read_only: bool,
+) -> Result<PathBuf, AdapterError> {
     let path = profile_dir.join("agy_settings.json");
     let mut trusted = Vec::new();
     for dir in [worktree_path, profile_dir] {
@@ -438,7 +446,31 @@ fn write_agy_settings(profile_dir: &Path, worktree_path: &Path) -> Result<PathBu
             }
         }
     }
-    let body = json!({ "trustedWorkspaces": trusted });
+    let allow: Vec<String> = if read_only {
+        [
+            "command(swarmoo bb get)",
+            "command(swarmoo bb search)",
+            "command(swarmoo inbox)",
+            "command(swarmoo chat)",
+            "command(swarmoo msg)",
+            "command(swarmoo bot list)",
+            "command(swarmoo task list)",
+            "command(swarmoo task review)",
+            "command(swarmoo status)",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    } else {
+        vec![
+            "command(swarmoo)".into(),
+            format!("command({})", swarmoo_exe.display()),
+        ]
+    };
+    let body = json!({
+        "trustedWorkspaces": trusted,
+        "permissions": { "allow": allow },
+    });
     fs::write(&path, serde_json::to_string_pretty(&body)?)?;
     Ok(path)
 }

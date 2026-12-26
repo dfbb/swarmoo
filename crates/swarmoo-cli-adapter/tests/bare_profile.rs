@@ -78,6 +78,9 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
     assert!(args_joined.contains("Task"), "native sub-agent tool must be disabled: {args_joined}");
     assert!(args_joined.contains("Skill"), "skills tool must be disabled: {args_joined}");
     for ro_tool in [
+        "Read",
+        "Glob",
+        "Grep",
         "mcp__swarmoo__inbox_list",
         "mcp__swarmoo__inbox_ack",
         "mcp__swarmoo__chat_list",
@@ -85,8 +88,21 @@ fn claude_bare_profile_disables_extensions_subagents_and_preserves_whitelisted_a
     ] {
         assert!(args_joined.contains(ro_tool), "reviewer missing {ro_tool}: {args_joined}");
     }
-    assert!(args_joined.contains("Edit"), "reviewer must deny write tools: {args_joined}");
-    assert!(args_joined.contains("Write"), "reviewer must deny write tools: {args_joined}");
+    for denied in [
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "Bash",
+        "Task",
+        "Skill",
+        "mcp__swarmoo__bb_cas_set",
+        "mcp__swarmoo__bot_spawn",
+        "mcp__swarmoo__task_create",
+        "mcp__swarmoo__task_submit_pow",
+    ] {
+        assert!(args_joined.contains(denied), "reviewer must deny {denied}: {args_joined}");
+    }
+    assert!(!plan.args.contains(&"--permission-mode".to_string()), "must not enter Plan Mode: {args_joined}");
 }
 
 #[test]
@@ -281,7 +297,9 @@ fn yolo_mode_injects_native_flags_hot_context_and_codex_mcp_while_keeping_review
     })
     .unwrap();
     assert!(!claude_ro.args.contains(&"--dangerously-skip-permissions".to_string()));
-    assert!(claude_ro.args.contains(&"plan".to_string()));
+    assert!(!claude_ro.args.contains(&"--permission-mode".to_string()));
+    assert!(claude_ro.args.join(" ").contains("Read,Glob,Grep"));
+    assert!(claude_ro.args.join(" ").contains("mcp__swarmoo__task_submit_pow"));
 
     // Codex YOLO worker gets --no-daemon, --dangerously-bypass-approvals-and-sandbox (no -s), MCP, and developer_instructions.
     let codex_yolo = build_launch_plan(&ProfileSpec {
@@ -463,10 +481,37 @@ fn tiered_mode_wires_effort_claude_allowlist_safe_mode_and_agy_profile_dir() {
     assert!(aargs.contains("--effort low"), "missing --effort low: {aargs}");
     let settings = fs::read_to_string(pdir.join("agy_settings.json")).unwrap();
     assert!(settings.contains(&pdir.to_string_lossy().into_owned()), "profile_dir not trusted: {settings}");
+    assert!(settings.contains("\"command(swarmoo)\""), "missing AGY command(swarmoo) grant: {settings}");
     assert!(!agy.capabilities.effective_mcp, "agy 1.6.4 has no per-session --mcp-config");
     assert!(!agy.capabilities.native_hot_memory);
     assert!(codex.capabilities.effective_mcp);
     assert!(codex.capabilities.native_hot_memory);
+
+    let agy_ro = build_launch_plan(&ProfileSpec {
+        paths: paths.clone(),
+        bot_id: "bot-ar".into(),
+        project_id: "proj-t".into(),
+        engine: EngineKind::Agy,
+        role: BotRole::Reviewer,
+        safety_mode: SafetyMode::Tiered,
+        bare_profile: true,
+        read_only: true,
+        mcp_enabled: true,
+        swarmoo_exe: tmp.path().join("swarmoo"),
+        real_path: OsString::from("/usr/bin"),
+        shim_dir: None,
+        account_source_dir: None,
+        worktree_path: tmp.path().join("wt"),
+        model: None,
+        effort: None,
+        hot_context: None,
+    })
+    .unwrap();
+    let ro_settings = fs::read_to_string(paths.profile_dir("bot-ar").join("agy_settings.json")).unwrap();
+    assert!(ro_settings.contains("\"command(swarmoo bb get)\""), "{ro_settings}");
+    assert!(ro_settings.contains("\"command(swarmoo task review)\""), "{ro_settings}");
+    assert!(!ro_settings.contains("\"command(swarmoo)\""), "read-only AGY must scope commands: {ro_settings}");
+    let _ = agy_ro;
 }
 
 #[test]

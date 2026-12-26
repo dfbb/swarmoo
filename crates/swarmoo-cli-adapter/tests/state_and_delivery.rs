@@ -254,4 +254,54 @@ fn real_cli_screens_transition_cleanly_between_waiting_human_running_and_idle() 
         StateDetector::new(EngineKind::Codex).detect_from_terminal(&codex_mcp_perm, &[]),
         BotState::WaitingHuman
     );
+
+    // 8. AGY global `⚑ 1 needs you` badge during active turn must NOT oscillate to WaitingHuman.
+    let mut agy_badge_run = Terminal::new(120, 36, 100);
+    agy_badge_run.feed(
+        "Running command...\r\nesc to cancel   \u{2691} 1 needs you\r\n".as_bytes(),
+    );
+    assert_eq!(agy_det.detect_from_terminal(&agy_badge_run, &[]), BotState::Running);
+
+    let mut agy_badge_idle = Terminal::new(120, 36, 100);
+    agy_badge_idle.feed("? for shortcuts   \u{2691} 1 needs you\r\n".as_bytes());
+    assert_eq!(agy_det.detect_from_terminal(&agy_badge_idle, &[]), BotState::Idle);
+
+    // 9. Claude mid-turn PoW prose containing `All tests passed` with `esc to interrupt` stays Running.
+    let mut claude_pow = Terminal::new(120, 36, 100);
+    claude_pow.feed(
+        "PoW summary: All tests passed.\r\nshift+tab to cycle \u{00b7} esc to interrupt\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(
+        StateDetector::new(EngineKind::ClaudeCode).detect_from_terminal(&claude_pow, &[]),
+        BotState::Running
+    );
+
+    // 10. PromptTracker suppresses numbered 4-option AGY modal collapse echoes while opening chained modal.
+    use swarmoo_cli_adapter::{PromptTracker, PromptTransition};
+    let mut agy_modal = Terminal::new(120, 36, 100);
+    agy_modal.feed(
+        "Requesting permission for:\r\n  swarmoo bb get\r\n\
+         \u{203a} 1. Yes, allow once\r\n  2. Yes, allow for session\r\n\
+           3. Yes, and always allow for commands that start with 'swarmoo'\r\n\
+           4. No\r\n\u{2191}/\u{2193} Navigate \u{00b7} Enter Confirm \u{00b7} Tab Amend\r\n"
+            .as_bytes(),
+    );
+    let mut pt = PromptTracker::default();
+    assert!(matches!(pt.observe(BotState::WaitingHuman, &agy_modal), PromptTransition::Opened { .. }));
+    let _ = pt.begin_resolve(&agy_modal, "", true);
+    // Partial teardown frame (subset header + collapsed options) -> NoChange.
+    agy_modal.feed(
+        "\x1b[2J\x1b[HRequesting permission for:\r\n  1. Yes, allow once\r\n  4. No\r\n".as_bytes(),
+    );
+    assert_eq!(pt.observe(BotState::WaitingHuman, &agy_modal), PromptTransition::NoChange);
+    // Distinct chained modal -> Opened.
+    agy_modal.feed(
+        "\x1b[2J\x1b[HAllow access to this file?\r\n  /tmp/other\r\n\u{203a} 1. Yes\r\n  2. No\r\n"
+            .as_bytes(),
+    );
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &agy_modal),
+        PromptTransition::Opened { screen_tail } if screen_tail.contains("/tmp/other")
+    ));
 }
