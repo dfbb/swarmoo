@@ -1,0 +1,24 @@
+[package]
+name = "swarmoo-quota"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+swarmoo-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+regex.workspace = true
+ruzstd.workspace = true
+reqwest.workspace = true
+walkdir.workspace = true
+dirs.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

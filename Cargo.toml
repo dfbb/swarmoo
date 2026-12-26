@@ -1,0 +1,153 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ghostty-vt-sys",
+    "crates/swarmoo-vt",
+    "crates/swarmoo-pty",
+    "crates/swarmoo-core",
+    "crates/swarmoo-tunnel",
+    "crates/swarmoo-store",
+    "crates/swarmoo-worktree",
+    "crates/swarmoo-cli-adapter",
+    "crates/swarmoo-quota",
+    "crates/swarmoo-memory",
+    "crates/swarmoo-prompts",
+    "crates/swarmoo-daemon",
+    "crates/swarmoo-mcp",
+    "crates/swarmoo-gui",
+    "crates/swarmoo-tui",
+    "crates/swarmoo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+ghostty-vt-sys = { path = "crates/ghostty-vt-sys" }
+swarmoo-vt = { path = "crates/swarmoo-vt" }
+swarmoo-pty = { path = "crates/swarmoo-pty" }
+swarmoo-core = { path = "crates/swarmoo-core" }
+swarmoo-tunnel = { path = "crates/swarmoo-tunnel" }
+swarmoo-store = { path = "crates/swarmoo-store" }
+swarmoo-worktree = { path = "crates/swarmoo-worktree" }
+swarmoo-cli-adapter = { path = "crates/swarmoo-cli-adapter" }
+swarmoo-quota = { path = "crates/swarmoo-quota" }
+swarmoo-memory = { path = "crates/swarmoo-memory" }
+swarmoo-prompts = { path = "crates/swarmoo-prompts" }
+swarmoo-daemon = { path = "crates/swarmoo-daemon" }
+swarmoo-mcp = { path = "crates/swarmoo-mcp" }
+swarmoo-gui = { path = "crates/swarmoo-gui" }
+swarmoo-tui = { path = "crates/swarmoo-tui" }
+
+# Core runtime & serialization
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "macros", "process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+toml_edit = "0.22"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+bytes = "1"
+smallvec = "1"
+parking_lot = "0.12"
+dirs = "7"
+globset = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+# Terminal, archive, regex, fs
+vte = "0.15"
+unicode-width = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+ruzstd = "0.9"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+flate2 = "1"
+regex = "1"
+regex-lite = "0.1"
+walkdir = "3"
+notify = "8"
+
+# Crypto & networking (pure-Rust rustls/ring; zero native-tls, zero russh)
+subtle = "2"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+ipnet = "2"
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+rustls-pemfile = "2"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+http = "1"
+http-body-util = "0.1"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+# Desktop GUI & TUI (wayland + x11 runtime dlopen + wgpu; zero gtk-sys)
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+wgpu = "30"
+ratatui = "0.30"
+crossterm = "0.29"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+# Platform bindings
+libc = "0.2"
+windows = { version = "0.61", features = [
+    "Data_Xml_Dom",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Power",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+] }
+
+# Shared dev-dependencies
+tempfile = "3"
+rcgen = "0.13"
+capnp = "0.21"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

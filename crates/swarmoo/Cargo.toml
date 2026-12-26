@@ -1,0 +1,25 @@
+[package]
+name = "swarmoo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "swarmoo"
+path = "src/main.rs"
+
+[dependencies]
+swarmoo-core.workspace = true
+swarmoo-daemon.workspace = true
+swarmoo-mcp.workspace = true
+swarmoo-gui.workspace = true
+swarmoo-tui.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

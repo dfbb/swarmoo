@@ -1,0 +1,12 @@
+[package]
+name = "swarmoo-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ghostty-vt-sys.workspace = true
+vte.workspace = true
+unicode-width.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
