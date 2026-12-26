@@ -2634,3 +2634,202 @@ async fn agy_worker_request_wake_includes_imperative_bootstrap_and_headless_pow_
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn cjk_mentions_wake_exact_targets_and_done_task_review_is_idempotent() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-p9", "P9Proj", &repo).await;
+
+    let spawn = |nickname: &str, engine: &str, role: &str| {
+        let nickname = nickname.to_string();
+        let engine = engine.to_string();
+        let role = role.to_string();
+        async move {
+            http_req(
+                addr,
+                Method::POST,
+                "/api/v1/bots",
+                None,
+                Some(json!({
+                    "project_id": "proj-p9",
+                    "nickname": nickname,
+                    "engine": engine,
+                    "role": role
+                })),
+            )
+            .await
+            .json()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let cody_id = spawn("Cody", "codex", "worker").await;
+    let p3_id = spawn("p3-worker", "agy", "worker").await;
+    for id in [&cody_id, &p3_id] {
+        harness
+            .pty()
+            .emit_output(id, PtyOutputMsg::Data(b"? for shortcuts\r\n".to_vec()));
+    }
+    harness.tick().await;
+
+    // 1. CJK punctuation between adjacent mentions (`@Cody、@p3-worker`) wakes both.
+    let c1 = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-p9",
+            "sender_id": "human",
+            "content": "\u{8bf7} @Cody\u{3001}@p3-worker \u{5404}\u{5728} #main \u{56de}\u{590d}"
+        })),
+    )
+    .await;
+    assert_eq!(c1.status, StatusCode::OK, "{}", c1.text());
+    harness.tick().await;
+    harness.tick().await;
+    assert!(!harness.pty().sent_bytes(&cody_id).is_empty(), "Cody must wake on `@Cody、@p3-worker`");
+    assert!(!harness.pty().sent_bytes(&p3_id).is_empty(), "p3-worker must wake on `@Cody、@p3-worker`");
+
+    // 2. Email (`dev@codex.io`) must wake 0 bots.
+    let cody_before = harness.pty().sent_bytes(&cody_id).len();
+    let p3_before = harness.pty().sent_bytes(&p3_id).len();
+    let c2 = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-p9",
+            "sender_id": "human",
+            "content": "mail dev@codex.io and @Cod"
+        })),
+    )
+    .await;
+    assert_eq!(c2.status, StatusCode::OK, "{}", c2.text());
+    harness.tick().await;
+    harness.tick().await;
+    assert_eq!(harness.pty().sent_bytes(&cody_id).len(), cody_before, "email/@Cod must not wake Cody");
+    assert_eq!(harness.pty().sent_bytes(&p3_id).len(), p3_before, "email/@Cod must not wake p3-worker");
+
+    // 3. Repeat task_review(approved=true) on Done task is idempotent; approved=false returns 409 Conflict.
+    let task_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "project_id": "proj-p9",
+            "title": "sha256",
+            "assignee_bot_id": cody_id,
+            "status": "ready_for_review"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first_ok = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": true, "findings": "lgtm" })),
+    )
+    .await;
+    assert_eq!(first_ok.status, StatusCode::OK, "{}", first_ok.text());
+    assert_eq!(first_ok.json()["status"], "done");
+
+    let user_deliverables_before = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=proj-p9",
+        None,
+        None,
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|it| it["category"] == "deliverable")
+    .count();
+    let bot_deliverables_before = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=bot&project_id=proj-p9",
+        None,
+        None,
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|it| it["category"] == "deliverable")
+    .count();
+
+    let second_ok = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": true, "findings": "duplicate ok" })),
+    )
+    .await;
+    assert_eq!(second_ok.status, StatusCode::OK, "{}", second_ok.text());
+    assert_eq!(second_ok.json()["status"], "done");
+
+    let user_deliverables_after = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=proj-p9",
+        None,
+        None,
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|it| it["category"] == "deliverable")
+    .count();
+    let bot_deliverables_after = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=bot&project_id=proj-p9",
+        None,
+        None,
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|it| it["category"] == "deliverable")
+    .count();
+    assert_eq!(user_deliverables_after, user_deliverables_before, "repeat approve must not emit duplicate user deliverable");
+    assert_eq!(bot_deliverables_after, bot_deliverables_before, "repeat approve must not emit duplicate admin deliverable");
+
+    let reject_done = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/review"),
+        None,
+        Some(json!({ "approved": false, "findings": "file.rs:1 too late" })),
+    )
+    .await;
+    assert_eq!(reject_done.status, StatusCode::CONFLICT, "{}", reject_done.text());
+
+    harness.shutdown().await;
+}

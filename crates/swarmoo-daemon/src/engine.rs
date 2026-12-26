@@ -2390,6 +2390,13 @@ impl DaemonCore {
             .get_task(task_id)
             .map_err(err_store)?
             .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+        if task.status == TaskStatus::Done {
+            return if approved {
+                Ok(task)
+            } else {
+                Err(("conflict".into(), format!("task {task_id} is already done")))
+            };
+        }
 
         if approved {
             let project = self.store.get_project(&task.project_id).map_err(err_store)?;
@@ -3221,43 +3228,60 @@ fn format_reply_hint(channel_id: &str, effective_mcp: bool) -> String {
 }
 
 fn parse_mentions(content: &str, bots: &[Bot]) -> Vec<String> {
+    if bots.is_empty() || !content.contains('@') {
+        return Vec::new();
+    }
+    let all_ids: Vec<&str> = bots.iter().map(|b| b.id.as_str()).collect();
+    let mut candidates: Vec<(String, Vec<&str>, u8)> = Vec::with_capacity(bots.len() * 3 + 3);
+    for pat in ["everyone", "所有人", "all"] {
+        candidates.push((pat.to_string(), all_ids.clone(), 0));
+    }
+    for bot in bots {
+        candidates.push((bot.id.clone(), vec![bot.id.as_str()], 1));
+        if !bot.nickname.is_empty() {
+            candidates.push((bot.nickname.clone(), vec![bot.id.as_str()], 1));
+        }
+    }
+    let mut alias_groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for bot in bots {
+        for alias in engine_mention_aliases(bot.engine) {
+            if let Some((_, ids)) = alias_groups
+                .iter_mut()
+                .find(|(a, _)| a.eq_ignore_ascii_case(alias))
+            {
+                if !ids.contains(&bot.id.as_str()) {
+                    ids.push(bot.id.as_str());
+                }
+            } else {
+                alias_groups.push((alias, vec![bot.id.as_str()]));
+            }
+        }
+    }
+    for (alias, ids) in alias_groups {
+        candidates.push((alias.to_string(), ids, 2));
+    }
+    candidates.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.2.cmp(&b.2)));
+
     let mut out = Vec::new();
-    for word in content.split_whitespace() {
-        let Some(raw) = word.strip_prefix('@') else {
+    for (at_idx, _) in content.match_indices('@') {
+        let prev = content[..at_idx].chars().next_back();
+        if prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            continue;
+        }
+        let after_at = &content[at_idx + 1..];
+        let Some((_, targets, _)) = candidates.iter().find(|(pat, _, _)| {
+            after_at.is_char_boundary(pat.len())
+                && after_at[..pat.len()].eq_ignore_ascii_case(pat)
+                && after_at[pat.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        }) else {
             continue;
         };
-        let token = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-        if token.is_empty() {
-            continue;
-        }
-        if token.eq_ignore_ascii_case("all")
-            || token.eq_ignore_ascii_case("everyone")
-            || token == "所有人"
-        {
-            for bot in bots {
-                if !out.contains(&bot.id) {
-                    out.push(bot.id.clone());
-                }
-            }
-            continue;
-        }
-        if let Some(bot) = bots
-            .iter()
-            .find(|b| b.id == token || b.nickname.eq_ignore_ascii_case(token))
-        {
-            if !out.contains(&bot.id) {
-                out.push(bot.id.clone());
-            }
-            continue;
-        }
-        // Fallback: match by engine short name (e.g. `@codex`, `@claude`, `@agy`).
-        for bot in bots {
-            if engine_mention_aliases(bot.engine)
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(token))
-                && !out.contains(&bot.id)
-            {
-                out.push(bot.id.clone());
+        for id in targets {
+            if !out.iter().any(|existing| existing == id) {
+                out.push((*id).to_string());
             }
         }
     }
@@ -3292,3 +3316,59 @@ fn err_serde(e: serde_json::Error) -> (String, String) {
 
 #[allow(dead_code)]
 fn _keep_event_status_used(_: EventStatus) {}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    fn mk_bot(id: &str, nickname: &str, engine: EngineKind) -> Bot {
+        Bot {
+            id: id.into(),
+            project_id: "p1".into(),
+            nickname: nickname.into(),
+            avatar_id: "worker".into(),
+            engine,
+            role: BotRole::Worker,
+            model_slot: ModelSlot::Coder,
+            safety_mode: Some(SafetyMode::Tiered),
+            account_profile: None,
+            mcp_enabled: true,
+            state: BotState::Idle,
+            worktree_path: None,
+            bare_profile: true,
+        }
+    }
+
+    #[test]
+    fn parse_mentions_handles_cjk_punctuation_longest_match_and_email_boundaries() {
+        let bots = vec![
+            mk_bot("b-cody", "Cody", EngineKind::Codex),
+            mk_bot("b-cody2", "Cody-2", EngineKind::Codex),
+            mk_bot("b-p3", "p3-worker", EngineKind::Agy),
+            mk_bot("b-zh1", "大超", EngineKind::ClaudeCode),
+            mk_bot("b-zh2", "小美", EngineKind::ClaudeCode),
+        ];
+
+        assert_eq!(
+            parse_mentions("请 @Cody、@p3-worker 各在 #main", &bots),
+            vec!["b-cody", "b-p3"]
+        );
+        assert_eq!(
+            parse_mentions("- @Cody：写\n- @p3-worker：等", &bots),
+            vec!["b-cody", "b-p3"]
+        );
+        assert_eq!(
+            parse_mentions("请@Cody和@p3-worker讨论", &bots),
+            vec!["b-cody", "b-p3"]
+        );
+        assert_eq!(
+            parse_mentions("@所有人请注意", &bots),
+            vec!["b-cody", "b-cody2", "b-p3", "b-zh1", "b-zh2"]
+        );
+        assert_eq!(parse_mentions("@大超、@小美", &bots), vec!["b-zh1", "b-zh2"]);
+        assert_eq!(parse_mentions("dev@codex.io", &bots), Vec::<String>::new());
+        assert_eq!(parse_mentions("@Cod", &bots), Vec::<String>::new());
+        assert_eq!(parse_mentions("@Cody2", &bots), Vec::<String>::new());
+        assert_eq!(parse_mentions("@Cody-2", &bots), vec!["b-cody2"]);
+    }
+}

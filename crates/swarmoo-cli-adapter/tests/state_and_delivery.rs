@@ -471,7 +471,7 @@ fn claude_active_spinner_overrides_lingering_footer_and_anchor_guards_short_subs
         PromptTransition::Opened { .. }
     ));
     let _ = pt.begin_resolve(&term, "", true);
-    term.feed(b"\x1b[2J\x1b[Hls -la /etc\r\n\xe2\x9d\xaf No\r\n  Yes\r\n");
+    term.feed(b"\x1b[2J\x1b[HAllow command?\r\nls -la /etc\r\n\xe2\x9d\xaf No\r\n  Yes\r\n");
     assert!(matches!(
         pt.observe(BotState::WaitingHuman, &term),
         PromptTransition::Opened { screen_tail } if screen_tail.contains("ls -la /etc")
@@ -564,5 +564,48 @@ fn claude_middle_dot_spinner_overrides_lingering_footer_and_resolve_flicker_cool
     assert!(matches!(
         pt2.observe_at(BotState::WaitingHuman, &term, t0 + Duration::from_secs(3)),
         PromptTransition::Opened { .. }
+    ));
+}
+
+#[test]
+fn agy_header_collapse_teardown_suppresses_scrollback_fallback_while_real_chained_modal_opens() {
+    use swarmoo_cli_adapter::{PromptTracker, PromptTransition};
+
+    let mut term = Terminal::new(120, 36, 100);
+    term.feed(
+        "I finished checking files.\r\n\
+         Now preparing verification.\r\n\
+         Requesting permission for:\r\n  ls -la project-9\r\n\
+         > 1. Yes, allow once\r\n  2. Yes, and always allow 'ls'\r\n  3. No\r\n"
+            .as_bytes(),
+    );
+    let mut pt = PromptTracker::default();
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { .. }
+    ));
+    let _ = pt.begin_resolve(&term, "", true);
+
+    // Header collapses into `● Ran 11 commands` above ordinary scrollback while numbered options linger.
+    term.feed(
+        "\x1b[2J\x1b[H\
+         I finished checking files.\r\n\
+         Now preparing verification.\r\n\
+         \u{25cf} Ran 11 commands\r\n\
+         > 1. Yes, allow once\r\n  2. Yes, and always allow 'ls'\r\n  3. No\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(pt.observe(BotState::WaitingHuman, &term), PromptTransition::NoChange);
+
+    // Distinct chained modal with real prompt header opens immediately.
+    term.feed(
+        "\x1b[2J\x1b[H\
+         Allow access to this file?\r\n  /tmp/other\r\n\
+         \u{203a} 1. Yes\r\n  2. No\r\n"
+            .as_bytes(),
+    );
+    assert!(matches!(
+        pt.observe(BotState::WaitingHuman, &term),
+        PromptTransition::Opened { screen_tail } if screen_tail.contains("/tmp/other")
     ));
 }

@@ -95,9 +95,10 @@ impl PromptTracker {
             } => {
                 if !has_active_choice_chrome(&tail)
                     || anchor.is_empty()
+                    || !has_prompt_header(&anchor, &tail)
                     || anchors_overlap(&anchor, resolving_anchor)
                 {
-                    // Suppress scrollback shifts, timer ticks, selector flips, and partial teardown frames.
+                    // Suppress scrollback shifts, timer ticks, selector flips, and collapsed teardown frames.
                     PromptTransition::NoChange
                 } else {
                     *self = Self::Open {
@@ -114,6 +115,7 @@ impl PromptTracker {
                 if now < *expires_at
                     && (!has_active_choice_chrome(&tail)
                         || anchor.is_empty()
+                        || !has_prompt_header(&anchor, &tail)
                         || anchors_overlap(&anchor, prev_anchor))
                 {
                     PromptTransition::NoChange
@@ -233,6 +235,16 @@ pub fn has_active_choice_chrome(tail: &str) -> bool {
         let lower = t.to_ascii_lowercase();
         is_numbered_option_line(&lower) || is_modal_footer_chrome(&lower) || has_yn_prompt(&lower)
     })
+}
+
+fn has_prompt_header(anchor: &[String], tail: &str) -> bool {
+    has_yn_prompt(tail)
+        || anchor.iter().any(|l| {
+            l.ends_with('?')
+                || ["permission", "approval", "access", "confirm", "proceed"]
+                    .iter()
+                    .any(|kw| l.contains(kw))
+        })
 }
 
 fn anchors_overlap(a: &[String], b: &[String]) -> bool {
