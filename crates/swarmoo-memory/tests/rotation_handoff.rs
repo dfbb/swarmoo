@@ -61,6 +61,7 @@ fn handoff_md_contains_required_sections_without_mutating_repo() {
             }],
             diff_stat: "4 files changed".into(),
             notes: Some("0 warnings".into()),
+            ratchets: vec![],
         }),
         remaining_work: vec!["Wire DaemonHarness in Ticket 11".into()],
         key_paths: vec!["crates/swarmoo-store/src/lib.rs".into()],

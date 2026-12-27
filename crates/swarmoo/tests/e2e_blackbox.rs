@@ -278,6 +278,7 @@ fn cwd_root_inbox_ack_accepts_positional_and_flag_id_and_approves_pending_item()
                 jrpg_theme: JrpgTheme::Office,
                 template_source: None,
                 config_json: None,
+                spawn_admin: true,
             }),
         )
         .await
@@ -339,6 +340,8 @@ fn cwd_root_inbox_ack_accepts_positional_and_flag_id_and_approves_pending_item()
                 scope: "bot".into(),
                 project_id: Some("p1".into()),
                 bot_id: Some("admin-p1".into()),
+                status: None,
+                limit: None,
             },
         )
         .await
@@ -378,6 +381,7 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
                 jrpg_theme: JrpgTheme::Office,
                 template_source: None,
                 config_json: None,
+                spawn_admin: true,
             }),
         )
         .await
@@ -390,9 +394,20 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
                 project_id: "p1".into(),
                 swarm_id: None,
                 title: "mcp task".into(),
+                description: String::new(),
                 deps: vec![],
+                lane: swarmoo_core::RiskLane::Standard,
+                execution_mode: swarmoo_core::TaskExecutionMode::Single,
+                scope: None,
+                write_allowlist: vec![],
+                scenarios: vec![],
+                prompt_override: None,
+                skill_ops: vec![],
+                ratchets: vec![],
+                spec_key: None,
+                race_engines: vec![],
                 assignee_bot_id: None,
-                reviewer_bot_id: None,
+                actor_id: None,
                 branch: None,
                 status: Some(TaskStatus::InProgress),
             }),
@@ -447,6 +462,8 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
             "task_list",
             "task_review",
             "project_list",
+            "skill_list",
+            "skill_read",
         ],
         "got tools: {names:?}"
     );
@@ -548,6 +565,7 @@ fn cwd_root_shim_tiered_hold_reject_hooks_and_readonly() {
                 jrpg_theme: JrpgTheme::HeroesDemonLord,
                 template_source: None,
                 config_json: None,
+                spawn_admin: true,
             }),
         )
         .await
@@ -634,6 +652,8 @@ fn cwd_root_shim_tiered_hold_reject_hooks_and_readonly() {
                     scope: "user".into(),
                     project_id: Some("p1".into()),
                     bot_id: None,
+                    status: None,
+                    limit: None,
                 },
             )
             .await
@@ -695,6 +715,7 @@ fn cwd_root_real_daemon_pty_ctrl_c_and_grandchild_reaping() {
                 jrpg_theme: JrpgTheme::Classroom,
                 template_source: None,
                 config_json: None,
+                spawn_admin: true,
             }),
         )
         .await
@@ -781,4 +802,168 @@ fn cwd_root_real_daemon_pty_ctrl_c_and_grandchild_reaping() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert_ne!(unsafe { libc::kill(gpid, 0) }, 0, "grandchild {gpid} must be reaped");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_skill_import_read_capability_preview_task_race_and_worker_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let skill_src = tmp.path().join("ext-skill");
+    init_git_repo(&repo);
+    fs::create_dir_all(skill_src.join("references")).unwrap();
+    fs::write(
+        skill_src.join("SKILL.md"),
+        "---\nname: CLI Demo Skill\ndescription: Demonstrates CLI import and read\ndefault_mode: on_demand\n---\nCLI skill body\n",
+    )
+    .unwrap();
+    fs::write(skill_src.join("references/guide.md"), "Guide details").unwrap();
+
+    let fake_path = install_fake_cli_bin(&tmp.path().join("fake-bin"));
+    let _daemon = DaemonGuard::start(&home, Some(&fake_path));
+    let paths = SwarmooPaths::from_home(&home);
+    let sock = paths.ipc_socket();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let resp = IpcClient::request(
+            &sock,
+            &IpcRequest::ProjectUpsert(ProjectSpec {
+                id: Some("p-cli".into()),
+                name: "clidemo".into(),
+                primary_repo_path: repo.clone(),
+                readonly_repos: vec![],
+                safety_mode: SafetyMode::Tiered,
+                jrpg_theme: JrpgTheme::Office,
+                template_source: None,
+                config_json: None,
+                spawn_admin: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, IpcResponse::Project(_)));
+        let _ = IpcClient::request(
+            &sock,
+            &IpcRequest::BbCasSet {
+                namespace: "project:p-cli".into(),
+                key: "spec/cli-race".into(),
+                expected_version: 0,
+                value_json: r#"{"goal":"test"}"#.into(),
+                updated_by: "human".into(),
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. skill import
+    let out = swarmoo_cmd(
+        &home,
+        &[
+            "skill",
+            "import",
+            skill_src.to_str().unwrap(),
+            "--layer",
+            "project",
+            "--project",
+            "p-cli",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "skill import stderr={}", String::from_utf8_lossy(&out.stderr));
+    let imported: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let skill_id = imported["asset"]["id"].as_str().unwrap().to_string();
+
+    // 2. capability bind + preview
+    let out = swarmoo_cmd(
+        &home,
+        &[
+            "capability",
+            "bind",
+            "--scope",
+            "project",
+            "--project",
+            "p-cli",
+            "--add-skill",
+            &format!("{skill_id}:always"),
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "capability bind stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    let out = swarmoo_cmd(
+        &home,
+        &["capability", "preview", "--project", "p-cli", "--role", "worker"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "capability preview stderr={}", String::from_utf8_lossy(&out.stderr));
+    let preview_str = String::from_utf8_lossy(&out.stdout);
+    assert!(preview_str.contains("CLI skill body"), "preview={preview_str}");
+
+    // 3. skill list + skill read (with SWARMOO_RUN_ID attribution)
+    let out = swarmoo_cmd(&home, &["skill", "list", "--project", "p-cli"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&skill_id));
+
+    let out = swarmoo_cmd(
+        &home,
+        &["skill", "read", &skill_id, "--path", "references/guide.md", "--project", "p-cli"],
+    )
+    .env("SWARMOO_RUN_ID", "run-cli-1")
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "skill read stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Guide details"));
+
+    // 4. task create --lane full --race
+    let out = swarmoo_cmd(
+        &home,
+        &[
+            "task",
+            "create",
+            "--project",
+            "p-cli",
+            "--id",
+            "t-cli-race",
+            "--title",
+            "CLI Race",
+            "--lane",
+            "full",
+            "--race",
+            "--spec-key",
+            "spec/cli-race",
+            "--allow",
+            "src/**",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "task create stderr={}", String::from_utf8_lossy(&out.stderr));
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["lane"], "full");
+    assert_eq!(created["execution_mode"], "race");
+
+    // 5. worker list + worker logs
+    let out = swarmoo_cmd(&home, &["worker", "list", "--project", "p-cli"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "worker list stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    fs::create_dir_all(paths.worker_logs_dir()).unwrap();
+    fs::write(
+        paths.worker_logs_dir().join("run-sample.jsonl"),
+        "{\"type\":\"result\",\"result\":\"ok\"}\n",
+    )
+    .unwrap();
+    let out = swarmoo_cmd(&home, &["worker", "logs", "run-sample"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "worker logs stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"result\":\"ok\""));
 }

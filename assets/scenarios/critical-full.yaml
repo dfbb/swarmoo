@@ -1,0 +1,32 @@
+display_name: Critical (Full)
+description: Lane C high-risk workflow requiring a spec contract, TDD seams, scoped checks, deslop, and adversarial review.
+default_lane: full
+prompt_override: null
+prompt_version:
+  kind: latest
+skills:
+  - skill_id: tdd-seam
+    op:
+      op: add
+      mode: always
+      version:
+        kind: latest
+  - skill_id: check-changed
+    op:
+      op: add
+      mode: on_demand
+      version:
+        kind: latest
+  - skill_id: deslop
+    op:
+      op: add
+      mode: on_demand
+      version:
+        kind: latest
+  - skill_id: adversarial-review
+    op:
+      op: add
+      mode: always
+      version:
+        kind: latest
+ratchets: []

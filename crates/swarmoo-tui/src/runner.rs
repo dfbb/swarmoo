@@ -209,6 +209,8 @@ mod tests {
             bots,
             tasks: vec![],
             user_inbox: vec![],
+            active_runs: vec![],
+            scope_leases: vec![],
             quota: QuotaSnapshot::default(),
             ledger: LedgerSummary::default(),
             remote: RemoteStatus::default(),

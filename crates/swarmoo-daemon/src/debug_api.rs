@@ -22,15 +22,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use swarmoo_core::{
-    BotRole, BotSpawnSpec, BotState, ConfigPatch, EngineKind, InboxNew, IpcRequest, IpcResponse,
-    JrpgTheme, ModelSlot, PowEvidence, ProjectSpec, SafetyMode, TaskSpec, TaskStatus,
+    AssetLayer, BotRole, BotSpawnSpec, BotState, CapabilityBinding, CapabilityKind, ConfigPatch,
+    EngineKind, FindingAdjudication, IpcEvent, IpcRequest, IpcResponse, InboxNew, JrpgTheme,
+    ModelSlot, PowEvidence, ProjectSpec, RatchetSpec, ReviewFinding, RiskLane, SafetyMode,
+    SkillBindingEntry, TaskExecutionMode, TaskSpec, TaskStatus, VersionPin, WorkerRunStatus,
 };
-use swarmoo_vt::{KeyAction, KeyCode, KeyInput, Mods};
+use swarmoo_vt::{KeyAction, KeyCode, KeyInput, Mods, Terminal};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
-use crate::engine::DaemonCore;
+use crate::core::DaemonCore;
+use crate::worker_runner::WorkerLogProjector;
 
 pub const DEFAULT_DEBUG_API_PORT: u16 = 7788;
 const MAX_BODY_BYTES: usize = 512 * 1024;
@@ -379,6 +382,7 @@ async fn handle_request(
                 jrpg_theme: input.jrpg_theme,
                 template_source: input.template_source,
                 config_json: input.config_json,
+                spawn_admin: input.spawn_admin,
             };
             ipc_to_http(state.core.handle_request(IpcRequest::ProjectUpsert(spec)).await)
         }
@@ -719,6 +723,8 @@ async fn handle_request(
                         scope,
                         project_id,
                         bot_id,
+                        status: None,
+                        limit: None,
                     })
                     .await,
             )
@@ -747,20 +753,37 @@ async fn handle_request(
             )
         }
 
-        // 7. Kanban Tasks, PoW & Review
+        // 7. Kanban Tasks, PoW, Structured Review, Adjudication & Ratchets
         (Method::GET, ["api", "v1", "tasks"]) => {
-            match state.core.handle_request(IpcRequest::GetSnapshot).await {
-                IpcResponse::Snapshot(snap) => {
-                    let pid = query.get("project_id").map(String::as_str);
-                    let tasks: Vec<_> = snap
-                        .tasks
-                        .into_iter()
-                        .filter(|t| pid.is_none_or(|p| t.project_id == p))
-                        .collect();
-                    json_ok(&tasks)
-                }
-                other => ipc_to_http(other),
-            }
+            let project_id = query.get("project_id").cloned();
+            let status = match query.get("status") {
+                Some(s) => match parse_enum_query::<TaskStatus>(s, "status") {
+                    Ok(v) => Some(v),
+                    Err(r) => return r,
+                },
+                None => None,
+            };
+            let lane = match query.get("lane") {
+                Some(s) => match parse_enum_query::<RiskLane>(s, "lane") {
+                    Ok(v) => Some(v),
+                    Err(r) => return r,
+                },
+                None => None,
+            };
+            let task_id = query.get("task_id").cloned();
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::TaskList {
+                        project_id,
+                        status,
+                        lane,
+                        task_id,
+                        limit,
+                    })
+                    .await,
+            )
         }
         (Method::POST, ["api", "v1", "tasks"]) => {
             let input: TaskUpsertInput = match parse_json(&body) {
@@ -772,9 +795,20 @@ async fn handle_request(
                 project_id: input.project_id,
                 swarm_id: input.swarm_id,
                 title: input.title,
+                description: input.description,
                 deps: input.deps,
+                lane: input.lane,
+                execution_mode: input.execution_mode,
+                scope: input.scope,
+                write_allowlist: input.write_allowlist,
+                scenarios: input.scenarios,
+                prompt_override: input.prompt_override,
+                skill_ops: input.skill_ops,
+                ratchets: input.ratchets,
+                spec_key: input.spec_key,
+                race_engines: input.race_engines,
                 assignee_bot_id: input.assignee_bot_id,
-                reviewer_bot_id: input.reviewer_bot_id,
+                actor_id: input.actor_id,
                 branch: input.branch,
                 status: input.status,
             };
@@ -803,10 +837,357 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TaskReviewVerdict {
+                    .handle_request(IpcRequest::TaskReviewSubmit {
                         task_id: percent_decode(task_id),
-                        approved: input.approved,
+                        reviewer_id: input.reviewer_id,
+                        winner_candidate: input.winner_candidate,
+                        summary: input.summary,
                         findings: input.findings,
+                    })
+                    .await,
+            )
+        }
+        (
+            Method::POST,
+            ["api", "v1", "tasks", task_id, "findings", round_str, idx_str, "adjudicate"],
+        ) => {
+            let Ok(round) = round_str.parse::<u32>() else {
+                return err_response(StatusCode::BAD_REQUEST, "invalid_input", "invalid round");
+            };
+            let Ok(finding_index) = idx_str.parse::<usize>() else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    "invalid finding index",
+                );
+            };
+            let input: AdjudicateFindingInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::TaskAdjudicateFinding {
+                        task_id: percent_decode(task_id),
+                        round,
+                        finding_index,
+                        adjudication: input.adjudication,
+                        note: input.note,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "tasks", task_id, "ratchets", "run"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::TaskRunRatchets {
+                    task_id: percent_decode(task_id),
+                })
+                .await,
+        ),
+
+        // 7b. Headless Worker Runs & Scope Leases
+        (Method::GET, ["api", "v1", "workers"]) => {
+            let project_id = query.get("project_id").cloned();
+            let task_id = query.get("task_id").cloned();
+            let status = match query.get("status") {
+                Some(s) => match parse_enum_query::<WorkerRunStatus>(s, "status") {
+                    Ok(v) => Some(v),
+                    Err(r) => return r,
+                },
+                None => None,
+            };
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::WorkerRunList {
+                        project_id,
+                        task_id,
+                        status,
+                        limit,
+                    })
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "workers", run_id]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::WorkerRunGet {
+                    run_id: percent_decode(run_id),
+                })
+                .await,
+        ),
+        (Method::GET, ["api", "v1", "workers", run_id, "terminal"]) => {
+            let run_id = percent_decode(run_id);
+            let format = query.get("format").map(String::as_str).unwrap_or("json");
+            let tail = query
+                .get("tail")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 1000);
+            handle_worker_terminal(state, &run_id, format, tail)
+        }
+        (Method::POST, ["api", "v1", "workers", run_id, "cancel"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::WorkerRunCancel {
+                    run_id: percent_decode(run_id),
+                })
+                .await,
+        ),
+        (Method::GET, ["api", "v1", "leases"]) => {
+            let project_id = query.get("project_id").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::ScopeLeaseList { project_id })
+                    .await,
+            )
+        }
+
+        // 7c. Unified Capability Library (static subroutes before :kind/:id)
+        (Method::GET, ["api", "v1", "capabilities"]) => {
+            let kind = match query.get("kind") {
+                Some(s) => match parse_enum_query::<CapabilityKind>(s, "kind") {
+                    Ok(v) => Some(v),
+                    Err(r) => return r,
+                },
+                None => None,
+            };
+            let project_id = query.get("project_id").cloned();
+            let q = query.get("q").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityList {
+                        kind,
+                        project_id,
+                        query: q,
+                    })
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "capabilities", "bindings"]) => {
+            let project_id = query.get("project_id").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityBindingList { project_id })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "capabilities", "bindings"]) => {
+            let binding: CapabilityBinding = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityBindingUpsert(binding))
+                    .await,
+            )
+        }
+        (Method::DELETE, ["api", "v1", "capabilities", "bindings", binding_id]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::CapabilityBindingDelete {
+                    binding_id: percent_decode(binding_id),
+                })
+                .await,
+        ),
+        (Method::POST, ["api", "v1", "capabilities", "preview"]) => {
+            let input: CapabilityPreviewInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityPreview {
+                        project_id: input.project_id,
+                        role: input.role,
+                        bot_id: input.bot_id,
+                        task_spec: input.task_spec.map(Box::new),
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "capabilities", "skills", "import"]) => {
+            let input: SkillImportInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::SkillImportDir {
+                        src_dir: input.src_dir,
+                        layer: input.layer,
+                        project_id: input.project_id,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "capabilities", "skills", skill_id, "trust"]) => {
+            let input: SkillTrustInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::SkillSetScriptTrust {
+                        skill_id: percent_decode(skill_id),
+                        layer: input.layer,
+                        project_id: input.project_id,
+                        trusted: input.trusted,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "capabilities", "skills", skill_id, "read"]) => {
+            let input: SkillReadInput = if body.is_empty() {
+                SkillReadInput::default()
+            } else {
+                match parse_json(&body) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                }
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::SkillRead {
+                        skill_id: percent_decode(skill_id),
+                        subpath: input.subpath,
+                        project_id: input.project_id,
+                        caller_id: input.caller_id,
+                        bundle_hash: input.bundle_hash,
+                    })
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "capabilities", kind_str, id]) => {
+            let kind = match parse_enum_query::<CapabilityKind>(kind_str, "kind") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let project_id = query.get("project_id").cloned();
+            let version = match query.get("version").map(String::as_str) {
+                None | Some("") | Some("latest") => VersionPin::Latest,
+                Some(raw) => match raw.trim_start_matches(['@', 'v', 'V']).parse::<u32>() {
+                    Ok(v) if v >= 1 => VersionPin::Pinned(v),
+                    _ => {
+                        return err_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_input",
+                            &format!("invalid version param: {raw}"),
+                        );
+                    }
+                },
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityGet {
+                        kind,
+                        id: percent_decode(id),
+                        project_id,
+                        version,
+                    })
+                    .await,
+            )
+        }
+        (Method::PUT, ["api", "v1", "capabilities", kind_str, id]) => {
+            let kind = match parse_enum_query::<CapabilityKind>(kind_str, "kind") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let input: CapabilitySaveInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilitySave {
+                        kind,
+                        id: percent_decode(id),
+                        layer: input.layer,
+                        project_id: input.project_id,
+                        content: input.content,
+                        note: input.note,
+                    })
+                    .await,
+            )
+        }
+        (Method::DELETE, ["api", "v1", "capabilities", kind_str, id]) => {
+            let kind = match parse_enum_query::<CapabilityKind>(kind_str, "kind") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let layer_raw = query.get("layer").map(String::as_str).unwrap_or("global");
+            let layer = match parse_enum_query::<AssetLayer>(layer_raw, "layer") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let project_id = query.get("project_id").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityDeleteOverride {
+                        kind,
+                        id: percent_decode(id),
+                        layer,
+                        project_id,
+                    })
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "capabilities", kind_str, id, "versions"]) => {
+            let kind = match parse_enum_query::<CapabilityKind>(kind_str, "kind") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let layer_raw = query.get("layer").map(String::as_str).unwrap_or("global");
+            let layer = match parse_enum_query::<AssetLayer>(layer_raw, "layer") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let project_id = query.get("project_id").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityVersions {
+                        kind,
+                        id: percent_decode(id),
+                        layer,
+                        project_id,
+                    })
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "capabilities", kind_str, id, "rollback"]) => {
+            let kind = match parse_enum_query::<CapabilityKind>(kind_str, "kind") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let input: CapabilityRollbackInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::CapabilityRollback {
+                        kind,
+                        id: percent_decode(id),
+                        layer: input.layer,
+                        project_id: input.project_id,
+                        target_version: input.target_version,
                     })
                     .await,
             )
@@ -892,7 +1273,7 @@ async fn handle_request(
             )
         }
 
-        // 9. Config, Prompts, Quota, Sleepytoken, Remote, Built-in LLM
+        // 9. Config, Quota, Sleepytoken, Remote & Built-in LLM (legacy /api/v1/prompts* removed -> 404)
         (Method::GET, ["api", "v1", "config"]) => {
             ipc_to_http(state.core.handle_request(IpcRequest::ConfigGet).await)
         }
@@ -918,70 +1299,6 @@ async fn handle_request(
                 Err((code, msg)) => err_response(code_to_status(&code), &code, &msg),
             }
         }
-        (Method::GET, ["api", "v1", "prompts"]) => {
-            ipc_to_http(state.core.handle_request(IpcRequest::PromptList).await)
-        }
-        (Method::POST, ["api", "v1", "prompts", "export"]) => {
-            let input: DestInput = match parse_json(&body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            ipc_to_http(
-                state
-                    .core
-                    .handle_request(IpcRequest::PromptExportZip { dest: input.dest })
-                    .await,
-            )
-        }
-        (Method::POST, ["api", "v1", "prompts", "import"]) => {
-            let input: SrcInput = match parse_json(&body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            ipc_to_http(
-                state
-                    .core
-                    .handle_request(IpcRequest::PromptImportZip { src: input.src })
-                    .await,
-            )
-        }
-        (Method::POST, ["api", "v1", "prompts", "rollback"]) => {
-            let input: RollbackInput = match parse_json(&body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            ipc_to_http(
-                state
-                    .core
-                    .handle_request(IpcRequest::PromptRollback {
-                        backup_name: input.backup_name,
-                    })
-                    .await,
-            )
-        }
-        (Method::POST, ["api", "v1", "prompts", role]) => {
-            let input: PromptSaveInput = match parse_json(&body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            ipc_to_http(
-                state
-                    .core
-                    .handle_request(IpcRequest::PromptSave {
-                        role: percent_decode(role),
-                        content: input.content,
-                    })
-                    .await,
-            )
-        }
-        (Method::POST, ["api", "v1", "prompts", role, "reset"]) => ipc_to_http(
-            state
-                .core
-                .handle_request(IpcRequest::PromptReset {
-                    role: percent_decode(role),
-                })
-                .await,
-        ),
         (Method::GET, ["api", "v1", "quota"]) => {
             match state.core.handle_request(IpcRequest::GetSnapshot).await {
                 IpcResponse::Snapshot(snap) => json_ok(&snap.quota),
@@ -1214,28 +1531,135 @@ fn ipc_to_http(resp: IpcResponse) -> Response<Full<Bytes>> {
         } => json_ok(&json!({ "allow": allow, "extra_args": extra_args, "reason": reason })),
         IpcResponse::Quota(q) => json_ok(&q),
         IpcResponse::Sleepytoken(s) => json_ok(&s),
-        IpcResponse::Prompts(prompts) => json_ok(&prompts),
-        IpcResponse::Prompt(p) => json_ok(&p),
         IpcResponse::PathResult { path } => json_ok(&json!({ "path": path })),
         IpcResponse::BackupResult { backup } => json_ok(&json!({ "backup": backup })),
         IpcResponse::RemoteStatus(r) => json_ok(&r),
+        other => json_ok(&other.to_payload_json()),
+    }
+}
+
+fn parse_enum_query<T: serde::de::DeserializeOwned>(
+    raw: &str,
+    field: &str,
+) -> Result<T, Response<Full<Bytes>>> {
+    serde_json::from_value(Value::String(raw.to_string())).map_err(|_| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            &format!("invalid {field} value: {raw}"),
+        )
+    })
+}
+
+fn handle_worker_terminal(
+    state: &DebugApiState,
+    run_id: &str,
+    format: &str,
+    tail: usize,
+) -> Response<Full<Bytes>> {
+    let snapshot = if let Some(IpcEvent::WorkerSnapshot {
+        run_id,
+        task_id,
+        cols,
+        rows,
+        vt_replay,
+    }) = state.core.worker_snapshot_event(run_id)
+    {
+        Some((run_id, task_id, cols, rows, vt_replay))
+    } else {
+        let log_path = state.core.paths().worker_logs_dir().join(format!("{run_id}.jsonl"));
+        if let Ok(raw) = std::fs::read_to_string(&log_path) {
+            let run = state.core.store().get_worker_run(run_id).ok().flatten();
+            let engine = run
+                .as_ref()
+                .map(|r| r.engine)
+                .unwrap_or(EngineKind::ClaudeCode);
+            let task_id = run.map(|r| r.task_id).unwrap_or_default();
+            let mut proj = WorkerLogProjector::new(run_id, task_id.clone(), 120, 36, 10_000);
+            for line in raw.lines() {
+                for ev in swarmoo_cli_adapter::parse_stream_json_line(engine, line) {
+                    let _ = proj.project_event(&ev);
+                }
+            }
+            if let IpcEvent::WorkerSnapshot {
+                run_id,
+                task_id,
+                cols,
+                rows,
+                vt_replay,
+            } = proj.snapshot_event()
+            {
+                Some((run_id, task_id, cols, rows, vt_replay))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let Some((run_id, task_id, cols, rows, vt_replay)) = snapshot else {
+        return err_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("worker terminal not found: {run_id}"),
+        );
+    };
+    let mut term = Terminal::new(cols, rows, 10_000);
+    term.feed(&vt_replay);
+    let screen = term.format_plain_active_screen();
+    let lines = term.format_plain_tail(tail);
+    let ansi_replay = String::from_utf8_lossy(&vt_replay).into_owned();
+
+    match format {
+        "text" => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from(lines.join("\n"))))
+            .unwrap(),
+        "ansi" => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from(ansi_replay)))
+            .unwrap(),
+        "lines" => json_ok(&json!({
+            "run_id": run_id,
+            "task_id": task_id,
+            "lines": lines,
+        })),
+        _ => json_ok(&json!({
+            "run_id": run_id,
+            "task_id": task_id,
+            "cols": cols,
+            "rows": rows,
+            "screen": screen,
+            "lines": lines,
+            "ansi_replay": ansi_replay,
+        })),
     }
 }
 
 fn code_to_status(code: &str) -> StatusCode {
     match code {
         "not_found" => StatusCode::NOT_FOUND,
+        "untrusted_ratchet_origin" => StatusCode::FORBIDDEN,
         "invalid_request"
         | "bad_request"
         | "invalid_input"
         | "invalid_slot"
         | "pow_invalid"
-        | "review_evidence_missing" => StatusCode::BAD_REQUEST,
+        | "review_evidence_missing"
+        | "invalid_dag_cycle"
+        | "unknown_dependency"
+        | "invalid_write_allowlist"
+        | "spec_required_for_full_lane"
+        | "race_requires_git_repo_with_head"
+        | "invalid_blocker_finding"
+        | "path_traversal"
+        | "invalid_json" => StatusCode::BAD_REQUEST,
         "unauthorized" => StatusCode::UNAUTHORIZED,
-        "conflict" | "cas_conflict" | "allowlist_violation" | "merge_conflict" => {
-            StatusCode::CONFLICT
-        }
-        "session_stopped" => StatusCode::CONFLICT,
+        "conflict" | "cas_conflict" | "allowlist_violation" | "merge_conflict"
+        | "session_stopped" => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -1328,6 +1752,8 @@ struct ProjectUpsertInput {
     template_source: Option<String>,
     #[serde(default)]
     config_json: Option<Value>,
+    #[serde(default)]
+    spawn_admin: bool,
 }
 
 fn default_safety_mode() -> SafetyMode {
@@ -1454,11 +1880,33 @@ struct TaskUpsertInput {
     swarm_id: Option<String>,
     title: String,
     #[serde(default)]
+    description: String,
+    #[serde(default)]
     deps: Vec<String>,
+    #[serde(default)]
+    lane: RiskLane,
+    #[serde(default)]
+    execution_mode: TaskExecutionMode,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    write_allowlist: Vec<String>,
+    #[serde(default)]
+    scenarios: Vec<String>,
+    #[serde(default)]
+    prompt_override: Option<String>,
+    #[serde(default)]
+    skill_ops: Vec<SkillBindingEntry>,
+    #[serde(default)]
+    ratchets: Vec<RatchetSpec>,
+    #[serde(default)]
+    spec_key: Option<String>,
+    #[serde(default)]
+    race_engines: Vec<EngineKind>,
     #[serde(default)]
     assignee_bot_id: Option<String>,
     #[serde(default)]
-    reviewer_bot_id: Option<String>,
+    actor_id: Option<String>,
     #[serde(default)]
     branch: Option<String>,
     #[serde(default)]
@@ -1467,9 +1915,74 @@ struct TaskUpsertInput {
 
 #[derive(Deserialize)]
 struct ReviewVerdictInput {
-    approved: bool,
     #[serde(default)]
-    findings: String,
+    reviewer_id: Option<String>,
+    #[serde(default)]
+    winner_candidate: Option<String>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    findings: Vec<ReviewFinding>,
+}
+
+#[derive(Deserialize)]
+struct AdjudicateFindingInput {
+    adjudication: FindingAdjudication,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CapabilitySaveInput {
+    layer: AssetLayer,
+    #[serde(default)]
+    project_id: Option<String>,
+    content: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CapabilityRollbackInput {
+    layer: AssetLayer,
+    #[serde(default)]
+    project_id: Option<String>,
+    target_version: u32,
+}
+
+#[derive(Deserialize)]
+struct SkillImportInput {
+    src_dir: PathBuf,
+    layer: AssetLayer,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SkillTrustInput {
+    layer: AssetLayer,
+    #[serde(default)]
+    project_id: Option<String>,
+    trusted: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SkillReadInput {
+    subpath: Option<String>,
+    project_id: Option<String>,
+    caller_id: Option<String>,
+    bundle_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CapabilityPreviewInput {
+    project_id: String,
+    role: BotRole,
+    #[serde(default)]
+    bot_id: Option<String>,
+    #[serde(default)]
+    task_spec: Option<TaskSpec>,
 }
 
 #[derive(Deserialize)]
@@ -1488,24 +2001,9 @@ struct DestInput {
 }
 
 #[derive(Deserialize)]
-struct SrcInput {
-    src: PathBuf,
-}
-
-#[derive(Deserialize)]
 struct TemplateImportInput {
     src: PathBuf,
     repo_path: PathBuf,
-}
-
-#[derive(Deserialize)]
-struct PromptSaveInput {
-    content: String,
-}
-
-#[derive(Deserialize)]
-struct RollbackInput {
-    backup_name: String,
 }
 
 #[derive(Deserialize)]

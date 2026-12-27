@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::{EngineKind, Locale, SafetyMode};
+use crate::domain::{EngineKind, Locale, SafetyMode, default_ratchet_timeout_secs};
+
+pub const DEFAULT_HOT_TOKEN_BUDGET: usize = 2_500;
+pub const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 4;
+pub const DEFAULT_MAINTENANCE_INTERVAL_SECS: u64 = 3;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -30,6 +34,8 @@ pub struct Config {
     pub reset_card_hooks: Vec<ResetCardHookConfig>,
     pub stops: BTreeMap<String, StopHookConfig>,
     pub reserve_percent: f32,
+    pub hot_token_budget: usize,
+    pub scheduler: SchedulerConfig,
 }
 
 impl Default for Config {
@@ -44,6 +50,26 @@ impl Default for Config {
             reset_card_hooks: Vec::new(),
             stops: BTreeMap::new(),
             reserve_percent: 5.0,
+            hot_token_budget: DEFAULT_HOT_TOKEN_BUDGET,
+            scheduler: SchedulerConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchedulerConfig {
+    pub max_concurrent_workers: usize,
+    pub maintenance_interval_secs: u64,
+    pub default_ratchet_timeout_secs: u64,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_workers: DEFAULT_MAX_CONCURRENT_WORKERS,
+            maintenance_interval_secs: DEFAULT_MAINTENANCE_INTERVAL_SECS,
+            default_ratchet_timeout_secs: default_ratchet_timeout_secs(),
         }
     }
 }
@@ -193,6 +219,8 @@ pub struct ConfigPatch {
     pub reset_card_hooks: Option<Vec<ResetCardHookConfig>>,
     pub stops: Option<BTreeMap<String, StopHookConfig>>,
     pub reserve_percent: Option<f32>,
+    pub hot_token_budget: Option<usize>,
+    pub scheduler: Option<SchedulerConfig>,
 }
 
 impl Config {
@@ -262,6 +290,12 @@ impl Config {
         }
         if let Some(reserve) = patch.reserve_percent {
             self.reserve_percent = reserve;
+        }
+        if let Some(budget) = patch.hot_token_budget {
+            self.hot_token_budget = budget;
+        }
+        if let Some(scheduler) = patch.scheduler {
+            self.scheduler = scheduler;
         }
     }
 }

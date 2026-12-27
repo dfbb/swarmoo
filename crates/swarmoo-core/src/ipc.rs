@@ -15,9 +15,13 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, ConfigPatch};
 use crate::domain::{
-    BlackboardEntry, BlackboardTask, Bot, BotSpawnSpec, BotState, ChatMessage, InboxItem, InboxNew,
-    PowEvidence, Project, ProjectSpec, PromptRecord, QuotaSnapshot, RemoteStatus,
-    SearchHit, TaskSpec, WorkspaceSnapshot,
+    AssetLayer, BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState,
+    CapabilityAsset, CapabilityBinding, CapabilityKind, CapabilityPreviewResult,
+    CapabilitySummary, CapabilityVersionRecord, ChatMessage, FindingAdjudication,
+    ImportedSkillReport, InboxItem, InboxNew, InboxStatus, PowEvidence, Project, ProjectSpec,
+    QuotaSnapshot, RatchetResult, RemoteStatus, ResolvedSkillEntry, ReviewFinding, RiskLane,
+    ScopeLeaseRecord, SearchHit, TaskSpec, TaskStatus, VersionPin, WorkerRunRecord,
+    WorkerRunStatus, WorkspaceSnapshot,
 };
 use crate::paths::SwarmooPaths;
 
@@ -33,9 +37,13 @@ pub enum IpcRequest {
     GetSnapshot,
     ConfigGet,
     ConfigUpdate(ConfigPatch),
+    ProjectList,
     ProjectUpsert(ProjectSpec),
     ProjectDelete {
         project_id: String,
+    },
+    BotList {
+        project_id: Option<String>,
     },
     BotSpawn(BotSpawnSpec),
     BotRestart {
@@ -81,6 +89,8 @@ pub enum IpcRequest {
         scope: String,
         project_id: Option<String>,
         bot_id: Option<String>,
+        status: Option<InboxStatus>,
+        limit: Option<usize>,
     },
     InboxResolve {
         item_id: String,
@@ -107,15 +117,54 @@ pub enum IpcRequest {
         tier: Option<String>,
         limit: usize,
     },
+    TaskList {
+        project_id: Option<String>,
+        status: Option<TaskStatus>,
+        lane: Option<RiskLane>,
+        task_id: Option<String>,
+        limit: Option<usize>,
+    },
     TaskUpsert(TaskSpec),
     TaskSubmitPow {
         task_id: String,
         pow: PowEvidence,
     },
-    TaskReviewVerdict {
+    TaskReviewSubmit {
         task_id: String,
-        approved: bool,
-        findings: String,
+        reviewer_id: Option<String>,
+        winner_candidate: Option<String>,
+        summary: String,
+        findings: Vec<ReviewFinding>,
+    },
+    TaskAdjudicateFinding {
+        task_id: String,
+        round: u32,
+        finding_index: usize,
+        adjudication: FindingAdjudication,
+        note: Option<String>,
+    },
+    TaskRunRatchets {
+        task_id: String,
+    },
+    WorkerRunList {
+        project_id: Option<String>,
+        task_id: Option<String>,
+        status: Option<WorkerRunStatus>,
+        limit: Option<usize>,
+    },
+    WorkerRunGet {
+        run_id: String,
+    },
+    WorkerRunCancel {
+        run_id: String,
+    },
+    WorkerTerminalAttach {
+        run_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    ScopeLeaseList {
+        project_id: Option<String>,
     },
     ShimCheck {
         bot_id: String,
@@ -127,22 +176,80 @@ pub enum IpcRequest {
     SleepytokenTick {
         project_id: String,
     },
-    PromptList,
-    PromptSave {
-        role: String,
+    CapabilityList {
+        kind: Option<CapabilityKind>,
+        project_id: Option<String>,
+        query: Option<String>,
+    },
+    CapabilityGet {
+        kind: CapabilityKind,
+        id: String,
+        project_id: Option<String>,
+        version: VersionPin,
+    },
+    CapabilitySave {
+        kind: CapabilityKind,
+        id: String,
+        layer: AssetLayer,
+        project_id: Option<String>,
         content: String,
+        note: Option<String>,
     },
-    PromptReset {
-        role: String,
+    CapabilityDeleteOverride {
+        kind: CapabilityKind,
+        id: String,
+        layer: AssetLayer,
+        project_id: Option<String>,
     },
-    PromptExportZip {
-        dest: PathBuf,
+    CapabilityVersions {
+        kind: CapabilityKind,
+        id: String,
+        layer: AssetLayer,
+        project_id: Option<String>,
     },
-    PromptImportZip {
-        src: PathBuf,
+    CapabilityRollback {
+        kind: CapabilityKind,
+        id: String,
+        layer: AssetLayer,
+        project_id: Option<String>,
+        target_version: u32,
     },
-    PromptRollback {
-        backup_name: String,
+    SkillImportDir {
+        src_dir: PathBuf,
+        layer: AssetLayer,
+        project_id: Option<String>,
+    },
+    SkillSetScriptTrust {
+        skill_id: String,
+        layer: AssetLayer,
+        project_id: Option<String>,
+        trusted: bool,
+    },
+    SkillListForContext {
+        project_id: Option<String>,
+        bot_id: Option<String>,
+        run_id: Option<String>,
+        bundle_hash: Option<String>,
+    },
+    SkillRead {
+        skill_id: String,
+        subpath: Option<String>,
+        project_id: Option<String>,
+        caller_id: Option<String>,
+        bundle_hash: Option<String>,
+    },
+    CapabilityBindingUpsert(CapabilityBinding),
+    CapabilityBindingDelete {
+        binding_id: String,
+    },
+    CapabilityBindingList {
+        project_id: Option<String>,
+    },
+    CapabilityPreview {
+        project_id: String,
+        role: BotRole,
+        bot_id: Option<String>,
+        task_spec: Option<Box<TaskSpec>>,
     },
     TemplateExport {
         project_id: String,
@@ -174,7 +281,9 @@ pub enum IpcResponse {
     },
     Snapshot(WorkspaceSnapshot),
     Config(Config),
+    Projects(Vec<Project>),
     Project(Project),
+    Bots(Vec<Bot>),
     Bot(Bot),
     ChatMessage(ChatMessage),
     ChatMessages(Vec<ChatMessage>),
@@ -183,11 +292,27 @@ pub enum IpcResponse {
     BlackboardEntry(Option<BlackboardEntry>),
     BlackboardEntries(Vec<BlackboardEntry>),
     SearchHits(Vec<SearchHit>),
+    Tasks(Vec<BlackboardTask>),
     Task(BlackboardTask),
+    RatchetResults(Vec<RatchetResult>),
+    WorkerRuns(Vec<WorkerRunRecord>),
+    WorkerRun(WorkerRunRecord),
+    ScopeLeases(Vec<ScopeLeaseRecord>),
     Quota(QuotaSnapshot),
     Sleepytoken(SleepytokenTickResult),
-    Prompts(Vec<PromptRecord>),
-    Prompt(PromptRecord),
+    Capabilities(Vec<CapabilitySummary>),
+    Capability(CapabilityAsset),
+    CapabilityVersions(Vec<CapabilityVersionRecord>),
+    SkillImported(ImportedSkillReport),
+    SkillsForContext(Vec<ResolvedSkillEntry>),
+    SkillFile {
+        skill_id: String,
+        subpath: String,
+        content: String,
+    },
+    CapabilityBindings(Vec<CapabilityBinding>),
+    CapabilityBinding(CapabilityBinding),
+    CapabilityPreview(CapabilityPreviewResult),
     PathResult {
         path: PathBuf,
     },
@@ -233,7 +358,9 @@ impl IpcResponse {
             Self::Ack { message } => serde_json::json!({ "ok": true, "message": message }),
             Self::Snapshot(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Config(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Projects(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Project(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Bots(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Bot(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::ChatMessage(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::ChatMessages(v) => serde_json::to_value(v).unwrap_or_default(),
@@ -242,11 +369,27 @@ impl IpcResponse {
             Self::BlackboardEntry(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::BlackboardEntries(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::SearchHits(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Tasks(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Task(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::RatchetResults(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::WorkerRuns(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::WorkerRun(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::ScopeLeases(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Quota(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::Sleepytoken(v) => serde_json::to_value(v).unwrap_or_default(),
-            Self::Prompts(v) => serde_json::to_value(v).unwrap_or_default(),
-            Self::Prompt(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Capabilities(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::Capability(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::CapabilityVersions(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::SkillImported(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::SkillsForContext(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::SkillFile {
+                skill_id,
+                subpath,
+                content,
+            } => serde_json::json!({ "skill_id": skill_id, "subpath": subpath, "content": content }),
+            Self::CapabilityBindings(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::CapabilityBinding(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::CapabilityPreview(v) => serde_json::to_value(v).unwrap_or_default(),
             Self::PathResult { path } => serde_json::json!({ "path": path }),
             Self::BackupResult { backup } => serde_json::json!({ "backup": backup }),
             Self::RemoteStatus(v) => serde_json::to_value(v).unwrap_or_default(),
@@ -277,6 +420,27 @@ pub enum IpcEvent {
         scope: String,
     },
     ChatMessageAdded(ChatMessage),
+    TaskUpdated(BlackboardTask),
+    WorkerRunUpdated(WorkerRunRecord),
+    WorkerSnapshot {
+        run_id: String,
+        task_id: String,
+        cols: u16,
+        rows: u16,
+        vt_replay: Vec<u8>,
+    },
+    WorkerOutput {
+        run_id: String,
+        task_id: String,
+        seq: u64,
+        data: Vec<u8>,
+    },
+    SchedulerNotice {
+        project_id: String,
+        task_id: Option<String>,
+        code: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

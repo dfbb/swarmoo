@@ -68,11 +68,17 @@ impl TerminalCanvasState {
                 rows,
                 vt_replay,
                 ..
+            }
+            | IpcEvent::WorkerSnapshot {
+                cols,
+                rows,
+                vt_replay,
+                ..
             } => {
                 self.client.apply_snapshot(*cols, *rows, vt_replay);
                 self.sel_anchor = None;
             }
-            IpcEvent::PtyOutput { data, .. } => {
+            IpcEvent::PtyOutput { data, .. } | IpcEvent::WorkerOutput { data, .. } => {
                 self.client.apply_output(data);
             }
             _ => {}

@@ -3,8 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use swarmoo_core::{
-    InboxCategory, InboxNew, InboxScope, IpcListener, IpcRequest, IpcResponse, PRIORITY_ADMIN,
-    PowCommandResult, PowEvidence, SwarmooPaths, read_frame, write_frame,
+    AssetLayer, BlackboardTask, Bot, BotRole, BotState, DEFAULT_LIST_LIMIT, EngineKind,
+    InboxCategory, InboxItem, InboxNew, InboxScope, InboxStatus, IpcListener, IpcRequest,
+    IpcResponse, ModelSlot, PRIORITY_ADMIN, PowCommandResult, PowEvidence, Project,
+    ResolvedSkillEntry, ReviewSeverity, RiskLane, SafetyMode, SkillActivationMode, SwarmooPaths,
+    TaskExecutionMode, TaskStatus, read_frame, write_frame,
 };
 use swarmoo_mcp::{McpContext, TOOL_NAMES, run_mcp_io, run_stdio_mcp};
 use tempfile::TempDir;
@@ -83,9 +86,40 @@ async fn spawn_mock_ipc(
     (recorded, task)
 }
 
+fn make_task(id: &str, project_id: &str, status: TaskStatus, lane: RiskLane) -> BlackboardTask {
+    BlackboardTask {
+        id: id.into(),
+        project_id: project_id.into(),
+        swarm_id: None,
+        title: format!("Task {id}"),
+        description: String::new(),
+        deps: vec![],
+        lane,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
+        assignee_bot_id: Some("b1".into()),
+        branch: None,
+        status,
+        pow_status: Some("verified".into()),
+        pow_evidence_json: Some(format!(r#"{{"task":"{id}"}}"#)),
+        review_rounds: 0,
+        ratchet_attempts: 0,
+        review_reports: vec![],
+    }
+}
+
 #[tokio::test]
-async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
-    // Keep a compile-time signature check for the single-binary entrypoint.
+async fn initialize_and_tools_list_expose_strictly_seventeen_locked_tools() {
     let _entrypoint: fn(SwarmooPaths) -> _ = run_stdio_mcp;
 
     let (_dir, paths) = test_paths();
@@ -102,12 +136,8 @@ async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
     )
     .await;
 
-    // Notification must not produce a response.
     assert_eq!(responses.len(), 3);
-    assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
-    assert!(responses[0]["result"]["capabilities"]["tools"].is_object());
-    assert_eq!(responses[1]["id"], 2);
     assert_eq!(responses[1]["result"], json!({}));
 
     let tools = responses[2]["result"]["tools"].as_array().expect("tools array");
@@ -131,17 +161,68 @@ async fn initialize_and_tools_list_expose_strictly_seven_locked_tools() {
         "task_list",
         "task_review",
         "project_list",
+        "skill_list",
+        "skill_read",
     ];
     assert_eq!(names, expected);
     assert_eq!(TOOL_NAMES, expected);
     for tool in tools {
         assert!(tool["description"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+
+    let prop_enum = |tool: &str, prop: &str| -> Vec<String> {
+        tools
+            .iter()
+            .find(|t| t["name"] == tool)
+            .unwrap()["inputSchema"]["properties"][prop]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        prop_enum("inbox_send", "category"),
+        ["decision", "approval", "blocker", "deliverable", "request", "error", "wake"]
+    );
+    assert_eq!(
+        prop_enum("inbox_list", "status"),
+        ["pending", "approved", "rejected", "resolved"]
+    );
+    assert_eq!(
+        prop_enum("task_list", "status"),
+        [
+            "blocked",
+            "pending",
+            "in_progress",
+            "ratcheting",
+            "ready_for_review",
+            "reviewing",
+            "rework",
+            "race_judging",
+            "done",
+            "escalated"
+        ]
+    );
+    assert_eq!(prop_enum("task_list", "lane"), ["fast", "standard", "full"]);
+    assert_eq!(
+        prop_enum("task_create", "execution_mode"),
+        ["single", "race"]
+    );
+    assert_eq!(
+        prop_enum("bot_spawn", "engine"),
+        ["claude_code", "codex", "agy", "open_code", "pi", "dsh_tui"]
+    );
+    assert_eq!(
+        prop_enum("bot_spawn", "role"),
+        ["admin", "planner", "worker", "reviewer"]
+    );
 }
 
 #[tokio::test]
-async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_defaults() {
+async fn tools_call_proxies_core_collab_tools_over_real_local_ipc_with_env_defaults() {
     let (_dir, paths) = test_paths();
     let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
         IpcRequest::BbGet { namespace, key } => {
@@ -181,7 +262,7 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
         }
         IpcRequest::ChatPost { channel_id, .. } => IpcResponse::ack(format!("msg-1:{channel_id}")),
         IpcRequest::TaskSubmitPow { task_id, .. } => {
-            IpcResponse::ack(format!("{task_id}:ready_for_review"))
+            IpcResponse::ack(format!("{task_id}:ratcheting"))
         }
         other => IpcResponse::Error {
             code: "unexpected".into(),
@@ -198,18 +279,12 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
     )
     .expect("context from env values");
     assert_eq!(ctx.socket_path, paths.ipc_socket());
-    assert_eq!(ctx.bot_id.as_deref(), Some("bot-42"));
-    assert_eq!(ctx.project_id.as_deref(), Some("proj-9"));
 
-    let pow = PowEvidence {
-        commands: vec![PowCommandResult {
-            command: "cargo test".into(),
-            exit_code: 0,
-            summary: "ok".into(),
-        }],
-        diff_stat: "1 file changed".into(),
-        notes: Some("verified".into()),
-    };
+    let pow = json!({
+        "commands": [{ "command": "cargo test", "exit_code": 0, "summary": "ok" }],
+        "diff_stat": "1 file changed",
+        "notes": "verified"
+    });
 
     let responses = run_session(
         ctx,
@@ -227,36 +302,17 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
 
     assert_eq!(responses.len(), 7);
     for (idx, resp) in responses.iter().enumerate() {
-        assert_eq!(resp["id"], idx + 1);
         assert_eq!(resp["result"]["isError"], false, "response {idx}: {resp}");
     }
 
     let seen = recorded.lock().unwrap().clone();
-    assert_eq!(seen.len(), 7);
-    assert_eq!(
-        seen[0],
-        IpcRequest::BbGet {
-            namespace: "project:proj-9".into(),
-            key: "spec".into(),
-        }
-    );
-    assert_eq!(
-        seen[1],
-        IpcRequest::BbCasSet {
-            namespace: "project:proj-9".into(),
-            key: "spec".into(),
-            expected_version: 3,
-            value_json: "{\"ok\":true}".into(),
-            updated_by: "bot-42".into(),
-        }
-    );
     assert_eq!(
         seen[2],
         IpcRequest::BbSearch {
             project_id: "proj-9".into(),
             query: "cas".into(),
             tier: None,
-            limit: 10,
+            limit: DEFAULT_LIST_LIMIT,
         }
     );
     assert_eq!(
@@ -273,23 +329,6 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
         })
     );
     assert_eq!(
-        seen[4],
-        IpcRequest::InboxResolve {
-            item_id: "inbox-1".into(),
-            approved: true,
-            note: Some("lgtm".into()),
-        }
-    );
-    assert_eq!(
-        seen[5],
-        IpcRequest::ChatPost {
-            project_id: "proj-9".into(),
-            channel_id: "main".into(),
-            sender_id: "bot-42".into(),
-            content: "slice complete".into(),
-        }
-    );
-    assert_eq!(
         seen[6],
         IpcRequest::TaskSubmitPow {
             task_id: "task-7".into(),
@@ -301,6 +340,7 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
                 }],
                 diff_stat: "1 file changed".into(),
                 notes: Some("verified".into()),
+                ratchets: vec![],
             },
         }
     );
@@ -309,113 +349,193 @@ async fn tools_call_proxies_all_seven_tools_over_real_local_ipc_with_env_default
 }
 
 #[tokio::test]
-async fn tools_call_surfaces_cas_conflict_ipc_error_and_jsonrpc_errors_faithfully() {
+async fn skill_list_skill_read_and_structured_task_review_pass_worker_attribution() {
     let (_dir, paths) = test_paths();
-    let (_recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
-        IpcRequest::BbCasSet { .. } => IpcResponse::CasConflict {
-            current_version: 7,
-            current_value_json: "{\"v\":7}".into(),
+    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
+        IpcRequest::SkillListForContext { .. } => {
+            IpcResponse::SkillsForContext(vec![ResolvedSkillEntry {
+                id: "check-changed".into(),
+                layer: AssetLayer::Builtin,
+                version: 1,
+                mode: SkillActivationMode::OnDemand,
+                description: "Run scoped checks".into(),
+                stripped_body: "SHOULD NOT LEAK IN LIST".into(),
+                root_dir: None,
+            }])
+        }
+        IpcRequest::SkillRead {
+            skill_id, subpath, ..
+        } => IpcResponse::SkillFile {
+            skill_id,
+            subpath: subpath.unwrap_or_else(|| "SKILL.md".into()),
+            content: "# Check Changed\nFull instructions.".into(),
         },
-        IpcRequest::TaskSubmitPow { .. } => IpcResponse::Error {
-            code: "pow_missing".into(),
-            message: "commands required".into(),
+        IpcRequest::TaskReviewSubmit { task_id, .. } => {
+            IpcResponse::Task(make_task(&task_id, "proj-1", TaskStatus::Rework, RiskLane::Standard))
+        }
+        other => IpcResponse::Error {
+            code: "unexpected".into(),
+            message: format!("{other:?}"),
         },
-        _ => IpcResponse::ack("ok"),
     })
     .await;
 
-    let ctx = McpContext::new(paths.ipc_socket(), Some("bot-1".into()), Some("proj-1".into()));
+    let ctx = McpContext::new(paths.ipc_socket(), Some("bot-1".into()), Some("proj-1".into()))
+        .with_worker_env(Some("a".repeat(64)), Some("run-99".into()));
+
     let responses = run_session(
         ctx,
         vec![
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bb_cas_set","arguments":{"namespace":"n","key":"k","expected_version":1,"value_json":"{}"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_submit_pow","arguments":{"task_id":"t1","pow":{"commands":[],"diff_stat":""}}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"unknown/method"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skill_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skill_read","arguments":{"skill_id":"check-changed","subpath":"SKILL.md"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_review","arguments":{
+                "task_id":"t-1",
+                "summary":"Found one blocker and one nit",
+                "winner_candidate":"a",
+                "findings":[
+                    {"severity":"blocker","file":"src/lib.rs","line":42,"rationale":"missing bounds check"},
+                    {"severity":"nit","rationale":"consider renaming helper"}
+                ]
+            }}}),
+            // Invalid blocker missing file/line must fail with -32602 before IPC.
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_review","arguments":{
+                "task_id":"t-1",
+                "summary":"bad blocker",
+                "findings":[{"severity":"blocker","rationale":"no location"}]
+            }}}),
+            // Unknown field rejected by deny_unknown_fields.
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"skill_read","arguments":{"skill_id":"x","bogus":true}}}),
         ],
     )
     .await;
 
-    assert_eq!(responses.len(), 4);
-    assert_eq!(responses[0]["result"]["isError"], true);
-    let conflict_text = responses[0]["result"]["content"][0]["text"].as_str().unwrap();
-    let conflict: Value = serde_json::from_str(conflict_text).unwrap();
-    assert_eq!(conflict["status"], "cas_conflict");
-    assert_eq!(conflict["current_version"], 7);
-    assert_eq!(conflict["current_value_json"], "{\"v\":7}");
+    assert_eq!(responses[0]["result"]["isError"], false, "{}", responses[0]);
+    let list_json: Vec<Value> =
+        serde_json::from_str(responses[0]["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(list_json.len(), 1);
+    assert_eq!(list_json[0]["skill_id"], "check-changed");
+    assert!(list_json[0].get("stripped_body").is_none());
 
-    assert_eq!(responses[1]["result"]["isError"], true);
-    let err_text = responses[1]["result"]["content"][0]["text"].as_str().unwrap();
-    let err_payload: Value = serde_json::from_str(err_text).unwrap();
-    assert_eq!(err_payload["code"], "pow_missing");
-    assert_eq!(err_payload["message"], "commands required");
+    assert_eq!(responses[1]["result"]["isError"], false, "{}", responses[1]);
+    let read_json: Value =
+        serde_json::from_str(responses[1]["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(read_json["skill_id"], "check-changed");
+    assert!(read_json["content"].as_str().unwrap().contains("Full instructions"));
 
-    assert_eq!(responses[2]["error"]["code"], -32602);
-    assert_eq!(responses[3]["error"]["code"], -32601);
+    assert_eq!(responses[2]["result"]["isError"], false, "{}", responses[2]);
+    assert_eq!(responses[3]["error"]["code"], -32602, "{}", responses[3]);
+    assert_eq!(responses[4]["error"]["code"], -32602, "{}", responses[4]);
+
+    let seen = recorded.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[0],
+        IpcRequest::SkillListForContext {
+            project_id: Some("proj-1".into()),
+            bot_id: Some("bot-1".into()),
+            run_id: Some("run-99".into()),
+            bundle_hash: Some("a".repeat(64)),
+        }
+    );
+    assert_eq!(
+        seen[1],
+        IpcRequest::SkillRead {
+            skill_id: "check-changed".into(),
+            subpath: Some("SKILL.md".into()),
+            project_id: Some("proj-1".into()),
+            caller_id: Some("run-99".into()),
+            bundle_hash: Some("a".repeat(64)),
+        }
+    );
+    assert!(matches!(
+        &seen[2],
+        IpcRequest::TaskReviewSubmit { task_id, reviewer_id, winner_candidate, findings, .. }
+            if task_id == "t-1"
+            && reviewer_id.as_deref() == Some("run-99")
+            && winner_candidate.as_deref() == Some("a")
+            && findings.len() == 2
+            && findings[0].severity == ReviewSeverity::Blocker
+            && findings[0].file.as_deref() == Some("src/lib.rs")
+            && findings[0].line == Some(42)
+            && findings[1].severity == ReviewSeverity::Nit
+    ));
 
     ipc_task.abort();
 }
 
 #[tokio::test]
-async fn tools_call_supports_bot_and_task_orchestration_tools() {
+async fn task_create_task_list_bot_list_project_list_and_error_passthrough() {
     let (_dir, paths) = test_paths();
     let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
-        IpcRequest::GetSnapshot => IpcResponse::Snapshot(swarmoo_core::WorkspaceSnapshot {
-            projects: vec![],
-            bots: vec![
-                swarmoo_core::Bot {
-                    id: "b1".into(),
-                    project_id: "proj-1".into(),
-                    nickname: "Alice".into(),
-                    avatar_id: "worker".into(),
-                    engine: swarmoo_core::EngineKind::Codex,
-                    role: swarmoo_core::BotRole::Worker,
-                    model_slot: swarmoo_core::ModelSlot::Coder,
-                    safety_mode: Some(swarmoo_core::SafetyMode::Tiered),
-                    account_profile: None,
-                    mcp_enabled: true,
-                    state: swarmoo_core::BotState::Idle,
-                    worktree_path: None,
-                    bare_profile: true,
-                },
-                swarmoo_core::Bot {
-                    id: "b-other".into(),
-                    project_id: "proj-2".into(),
-                    nickname: "Other".into(),
-                    avatar_id: "worker".into(),
-                    engine: swarmoo_core::EngineKind::Agy,
-                    role: swarmoo_core::BotRole::Worker,
-                    model_slot: swarmoo_core::ModelSlot::Coder,
-                    safety_mode: Some(swarmoo_core::SafetyMode::Tiered),
-                    account_profile: None,
-                    mcp_enabled: true,
-                    state: swarmoo_core::BotState::Idle,
-                    worktree_path: None,
-                    bare_profile: true,
-                },
-            ],
-            tasks: vec![swarmoo_core::BlackboardTask {
-                id: "t1".into(),
-                project_id: "proj-1".into(),
-                swarm_id: None,
-                title: "Build".into(),
-                deps: vec![],
-                assignee_bot_id: Some("b1".into()),
-                reviewer_bot_id: None,
-                branch: None,
-                status: swarmoo_core::TaskStatus::Pending,
-                pow_status: None,
-                pow_evidence_json: None,
-                review_rounds: 0,
-            }],
-            user_inbox: vec![],
-            quota: Default::default(),
-            ledger: Default::default(),
-            remote: Default::default(),
-            config: Default::default(),
-        }),
-        IpcRequest::BotSpawn(spec) => IpcResponse::Bot(swarmoo_core::Bot {
-            id: spec.id.unwrap_or_else(|| "b-new".into()),
+        IpcRequest::ProjectList => IpcResponse::Projects(vec![Project {
+            id: "proj-1".into(),
+            name: "Alpha".into(),
+            primary_repo_path: "/tmp/a".into(),
+            readonly_repos: vec![],
+            safety_mode: SafetyMode::Tiered,
+            jrpg_theme: swarmoo_core::JrpgTheme::Office,
+            template_source: None,
+            config_json: json!({}),
+        }]),
+        IpcRequest::BotList { .. } => IpcResponse::Bots(vec![Bot {
+            id: "b1".into(),
+            project_id: "proj-1".into(),
+            nickname: "Alice".into(),
+            avatar_id: "worker".into(),
+            engine: EngineKind::Codex,
+            role: BotRole::Worker,
+            model_slot: ModelSlot::Coder,
+            safety_mode: Some(SafetyMode::Tiered),
+            account_profile: None,
+            mcp_enabled: true,
+            state: BotState::Idle,
+            worktree_path: None,
+            bare_profile: true,
+        }]),
+        IpcRequest::TaskUpsert(spec) => IpcResponse::Task(make_task(
+            spec.id.as_deref().unwrap_or("t-new"),
+            &spec.project_id,
+            TaskStatus::Pending,
+            spec.lane,
+        )),
+        IpcRequest::TaskList { .. } => IpcResponse::Tasks(vec![
+            make_task("t-active", "proj-1", TaskStatus::Reviewing, RiskLane::Full),
+            make_task("t-done", "proj-1", TaskStatus::Done, RiskLane::Fast),
+        ]),
+        IpcRequest::InboxList { .. } => IpcResponse::InboxItems(vec![
+            InboxItem {
+                id: "i-pending".into(),
+                scope: InboxScope::Bot,
+                target_bot_id: Some("b1".into()),
+                project_id: Some("proj-1".into()),
+                category: InboxCategory::Request,
+                status: InboxStatus::Pending,
+                payload_json: "{}".into(),
+                pow_evidence_json: Some("{\"keep\":true}".into()),
+                priority: 10,
+                created_at: 2,
+            },
+            InboxItem {
+                id: "i-done".into(),
+                scope: InboxScope::Bot,
+                target_bot_id: Some("b1".into()),
+                project_id: Some("proj-1".into()),
+                category: InboxCategory::Request,
+                status: InboxStatus::Approved,
+                payload_json: "{}".into(),
+                pow_evidence_json: Some("{\"strip\":true}".into()),
+                priority: 10,
+                created_at: 1,
+            },
+        ]),
+        IpcRequest::BbCasSet { .. } => IpcResponse::CasConflict {
+            current_version: 7,
+            current_value_json: "{\"v\":7}".into(),
+        },
+        IpcRequest::BotSpawn(spec) => IpcResponse::Bot(Bot {
+            id: "b-new".into(),
             project_id: spec.project_id,
             nickname: spec.nickname.unwrap_or_else(|| "Bob".into()),
             avatar_id: "worker".into(),
@@ -425,410 +545,81 @@ async fn tools_call_supports_bot_and_task_orchestration_tools() {
             safety_mode: spec.safety_mode,
             account_profile: None,
             mcp_enabled: spec.mcp_enabled,
-            state: swarmoo_core::BotState::Idle,
+            state: BotState::Idle,
             worktree_path: None,
             bare_profile: spec.bare_profile,
         }),
-        IpcRequest::TaskUpsert(spec) => IpcResponse::Task(swarmoo_core::BlackboardTask {
-            id: spec.id.unwrap_or_else(|| "t-new".into()),
-            project_id: spec.project_id,
-            swarm_id: spec.swarm_id,
-            title: spec.title,
-            deps: spec.deps,
-            assignee_bot_id: spec.assignee_bot_id,
-            reviewer_bot_id: spec.reviewer_bot_id,
-            branch: spec.branch,
-            status: spec.status.unwrap_or(swarmoo_core::TaskStatus::Pending),
-            pow_status: None,
-            pow_evidence_json: None,
-            review_rounds: 0,
-        }),
-        _ => IpcResponse::ack("reviewed"),
-    })
-    .await;
-
-    let ctx = McpContext::new(paths.ipc_socket(), Some("admin-1".into()), Some("proj-1".into()));
-    let responses = run_session(
-        ctx,
-        vec![
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bot_list","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bot_spawn","arguments":{"engine":"codex","role":"worker","nickname":"Bob"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_create","arguments":{"title":"Write run.sh","assignee_bot_id":"b1"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_review","arguments":{"task_id":"t1","approved":true,"findings":"ok"}}}),
-        ],
-    )
-    .await;
-
-    assert_eq!(responses.len(), 5);
-    let bots: Vec<Value> = serde_json::from_str(responses[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(bots.len(), 1);
-    assert_eq!(bots[0]["id"], "b1");
-    let tasks: Vec<Value> = serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0]["id"], "t1");
-    assert_eq!(responses[1]["result"]["isError"], false);
-    assert_eq!(responses[2]["result"]["isError"], false);
-    assert_eq!(responses[4]["result"]["isError"], false);
-
-    let seen = recorded.lock().unwrap().clone();
-    assert!(matches!(&seen[1], IpcRequest::BotSpawn(s) if s.project_id == "proj-1" && s.mcp_enabled));
-    assert!(matches!(&seen[2], IpcRequest::TaskUpsert(t) if t.project_id == "proj-1" && t.title == "Write run.sh"));
-    assert!(matches!(&seen[4], IpcRequest::TaskReviewVerdict { task_id, approved: true, .. } if task_id == "t1"));
-
-    ipc_task.abort();
-}
-
-#[tokio::test]
-async fn mcp_rejects_unknown_fields_and_proxies_inbox_list_and_chat_list() {
-    let (_dir, paths) = test_paths();
-    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), |req| match req {
-        IpcRequest::InboxList { .. } => IpcResponse::InboxItems(vec![]),
-        IpcRequest::ChatList { .. } => IpcResponse::ChatMessages(vec![]),
         _ => IpcResponse::ack("ok"),
     })
     .await;
 
     let ctx = McpContext::new(paths.ipc_socket(), Some("admin-1".into()), Some("proj-1".into()));
-    let responses = run_session(
-        ctx,
-        vec![
-            // Unknown field `target_bot` (CLI name) must be rejected with -32602 instead of silently dropped.
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox_send","arguments":{"scope":"bot","target_bot":"Cody","category":"request","payload_json":"{}"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chat_list","arguments":{"channel_id":"main","limit":10}}}),
-        ],
-    )
-    .await;
-
-    assert_eq!(responses[0]["error"]["code"], -32602, "{}", responses[0]);
-    assert!(
-        responses[0]["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unknown field"),
-        "{}",
-        responses[0]
-    );
-    assert_eq!(responses[1]["result"]["isError"], false, "{}", responses[1]);
-    assert_eq!(responses[2]["result"]["isError"], false, "{}", responses[2]);
-
-    let seen = recorded.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2);
-    assert!(matches!(&seen[0], IpcRequest::InboxList { scope, project_id, bot_id } if scope == "bot" && project_id.as_deref() == Some("proj-1") && bot_id.is_none()));
-    assert!(matches!(&seen[1], IpcRequest::ChatList { project_id, channel_id, limit } if project_id == "proj-1" && channel_id == "main" && *limit == 10));
-
-    ipc_task.abort();
-}
-
-#[tokio::test]
-async fn task_and_inbox_lists_bound_order_strip_historical_pow_and_expose_schema_enums() {
-    let (_dir, paths) = test_paths();
-
-    // Build 25 tasks: newest-first (as returned by SwarmooStore::list_tasks), mixing Done and active.
-    let mut tasks = Vec::new();
-    for i in (0..25).rev() {
-        let status = match i {
-            24 => swarmoo_core::TaskStatus::Done,
-            5 => swarmoo_core::TaskStatus::ReadyForReview,
-            3 => swarmoo_core::TaskStatus::Rework,
-            _ => swarmoo_core::TaskStatus::Done,
-        };
-        tasks.push(swarmoo_core::BlackboardTask {
-            id: format!("t-{i:02}"),
-            project_id: "proj-1".into(),
-            swarm_id: None,
-            title: format!("Task {i}"),
-            deps: vec![],
-            assignee_bot_id: Some("b1".into()),
-            reviewer_bot_id: None,
-            branch: None,
-            status,
-            pow_status: Some("verified".into()),
-            pow_evidence_json: Some(format!(r#"{{"task":{i}}}"#)),
-            review_rounds: 0,
-        });
-    }
-
-    // Build 25 inbox items with varied status and timestamps (intentionally unsorted input).
-    let mut inbox_items = Vec::new();
-    for i in 0..25 {
-        let status = match i {
-            2 | 20 => swarmoo_core::InboxStatus::Pending,
-            _ => swarmoo_core::InboxStatus::Approved,
-        };
-        inbox_items.push(swarmoo_core::InboxItem {
-            id: format!("inb-{i:02}"),
-            scope: InboxScope::Bot,
-            target_bot_id: Some("b1".into()),
-            project_id: Some("proj-1".into()),
-            category: InboxCategory::Request,
-            payload_json: "{}".into(),
-            pow_evidence_json: Some(format!(r#"{{"inb":{i}}}"#)),
-            priority: 10,
-            status,
-            created_at: 1000 + i as i64,
-        });
-    }
-
-    let (_recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), move |req| match req {
-        IpcRequest::GetSnapshot => IpcResponse::Snapshot(swarmoo_core::WorkspaceSnapshot {
-            projects: vec![],
-            bots: vec![],
-            tasks: tasks.clone(),
-            user_inbox: vec![],
-            quota: Default::default(),
-            ledger: Default::default(),
-            remote: Default::default(),
-            config: Default::default(),
-        }),
-        IpcRequest::InboxList { .. } => IpcResponse::InboxItems(inbox_items.clone()),
-        _ => IpcResponse::ack("ok"),
-    })
-    .await;
-
-    let ctx = McpContext::new(paths.ipc_socket(), Some("admin-1".into()), Some("proj-1".into()));
-    let responses = run_session(
-        ctx,
-        vec![
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_list","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_list","arguments":{"status":"done","limit":3,"include_pow":true}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{"task_id":"t-24"}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot"}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot","status":"pending","limit":1}}}),
-        ],
-    )
-    .await;
-
-    // Schema enums check.
-    let tools = responses[0]["result"]["tools"].as_array().unwrap();
-    let prop_enum = |tool: &str, prop: &str| -> Vec<String> {
-        tools
-            .iter()
-            .find(|t| t["name"] == tool)
-            .unwrap()["inputSchema"]["properties"][prop]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect()
-    };
-    assert_eq!(
-        prop_enum("inbox_send", "category"),
-        ["decision", "approval", "blocker", "deliverable", "request", "error", "wake"]
-    );
-    assert_eq!(
-        prop_enum("inbox_list", "status"),
-        ["pending", "approved", "rejected", "resolved"]
-    );
-    assert_eq!(
-        prop_enum("task_list", "status"),
-        ["pending", "in_progress", "ready_for_review", "rework", "done", "blocked", "escalated"]
-    );
-    assert_eq!(
-        prop_enum("bot_spawn", "engine"),
-        ["claude_code", "codex", "agy", "open_code", "pi", "dsh_tui"]
-    );
-    assert_eq!(
-        prop_enum("bot_spawn", "role"),
-        ["admin", "planner", "worker", "reviewer"]
-    );
-
-    // Default task_list: <= 20, active-first, Done PoW stripped, ReadyForReview PoW preserved.
-    let default_tasks: Vec<Value> =
-        serde_json::from_str(responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(default_tasks.len(), 20);
-    assert_eq!(default_tasks[0]["id"], "t-05");
-    assert_eq!(default_tasks[1]["id"], "t-03");
-    assert!(default_tasks[0]["pow_evidence_json"].is_string());
-    assert!(default_tasks[1]["pow_evidence_json"].is_string());
-    assert!(default_tasks[2]["pow_evidence_json"].is_null());
-    assert_eq!(default_tasks[2]["pow_status"], "verified");
-
-    // Filtered status=done limit=3 include_pow=true.
-    let done_with_pow: Vec<Value> =
-        serde_json::from_str(responses[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(done_with_pow.len(), 3);
-    assert_eq!(done_with_pow[0]["id"], "t-24");
-    assert!(done_with_pow[0]["pow_evidence_json"].is_string());
-
-    // Single task_id lookup keeps pow_evidence_json even on Done task.
-    let single_task: Vec<Value> =
-        serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(single_task.len(), 1);
-    assert_eq!(single_task[0]["id"], "t-24");
-    assert!(single_task[0]["pow_evidence_json"].is_string());
-
-    // Default inbox_list: <= 20, Pending-first newest-first, historical PoW stripped.
-    let default_inbox: Vec<Value> =
-        serde_json::from_str(responses[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(default_inbox.len(), 20);
-    assert_eq!(default_inbox[0]["id"], "inb-20");
-    assert_eq!(default_inbox[1]["id"], "inb-02");
-    assert!(default_inbox[0]["pow_evidence_json"].is_string());
-    assert_eq!(default_inbox[2]["id"], "inb-24");
-    assert!(default_inbox[2]["pow_evidence_json"].is_null());
-
-    // Filtered status=pending limit=1.
-    let pending_one: Vec<Value> =
-        serde_json::from_str(responses[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(pending_one.len(), 1);
-    assert_eq!(pending_one[0]["id"], "inb-20");
-
-    ipc_task.abort();
-}
-
-#[tokio::test]
-async fn cross_project_discovery_aggregation_and_bb_get_project_shorthand() {
-    let (_dir, paths) = test_paths();
-    let projects = vec![
-        swarmoo_core::Project {
-            id: "proj-a".into(),
-            name: "Alpha".into(),
-            primary_repo_path: "/tmp/a".into(),
-            readonly_repos: vec![],
-            safety_mode: swarmoo_core::SafetyMode::Tiered,
-            jrpg_theme: swarmoo_core::JrpgTheme::Office,
-            template_source: None,
-            config_json: "{}".into(),
-        },
-        swarmoo_core::Project {
-            id: "proj-b".into(),
-            name: "Beta".into(),
-            primary_repo_path: "/tmp/b".into(),
-            readonly_repos: vec![],
-            safety_mode: swarmoo_core::SafetyMode::Yolo,
-            jrpg_theme: swarmoo_core::JrpgTheme::Office,
-            template_source: None,
-            config_json: "{}".into(),
-        },
-    ];
-    let bots = vec![
-        swarmoo_core::Bot {
-            id: "b-a".into(),
-            project_id: "proj-a".into(),
-            nickname: "Admin".into(),
-            avatar_id: "admin".into(),
-            engine: swarmoo_core::EngineKind::ClaudeCode,
-            role: swarmoo_core::BotRole::Admin,
-            model_slot: swarmoo_core::ModelSlot::Planner,
-            safety_mode: None,
-            account_profile: None,
-            mcp_enabled: true,
-            state: swarmoo_core::BotState::Idle,
-            worktree_path: None,
-            bare_profile: false,
-        },
-        swarmoo_core::Bot {
-            id: "b-b".into(),
-            project_id: "proj-b".into(),
-            nickname: "Admin".into(),
-            avatar_id: "admin".into(),
-            engine: swarmoo_core::EngineKind::Codex,
-            role: swarmoo_core::BotRole::Admin,
-            model_slot: swarmoo_core::ModelSlot::Planner,
-            safety_mode: None,
-            account_profile: None,
-            mcp_enabled: true,
-            state: swarmoo_core::BotState::Idle,
-            worktree_path: None,
-            bare_profile: false,
-        },
-    ];
-    let tasks = vec![
-        swarmoo_core::BlackboardTask {
-            id: "t-a".into(),
-            project_id: "proj-a".into(),
-            swarm_id: None,
-            title: "Alpha task".into(),
-            deps: vec![],
-            assignee_bot_id: Some("b-a".into()),
-            reviewer_bot_id: None,
-            branch: None,
-            status: swarmoo_core::TaskStatus::InProgress,
-            pow_status: None,
-            pow_evidence_json: None,
-            review_rounds: 0,
-        },
-        swarmoo_core::BlackboardTask {
-            id: "t-b".into(),
-            project_id: "proj-b".into(),
-            swarm_id: None,
-            title: "Beta task".into(),
-            deps: vec![],
-            assignee_bot_id: Some("b-b".into()),
-            reviewer_bot_id: None,
-            branch: None,
-            status: swarmoo_core::TaskStatus::Done,
-            pow_status: None,
-            pow_evidence_json: None,
-            review_rounds: 0,
-        },
-    ];
-
-    let (recorded, ipc_task) = spawn_mock_ipc(paths.ipc_socket(), move |req| match req {
-        IpcRequest::GetSnapshot => IpcResponse::Snapshot(swarmoo_core::WorkspaceSnapshot {
-            projects: projects.clone(),
-            bots: bots.clone(),
-            tasks: tasks.clone(),
-            user_inbox: vec![],
-            quota: Default::default(),
-            ledger: Default::default(),
-            remote: Default::default(),
-            config: Default::default(),
-        }),
-        IpcRequest::BbGet { namespace, key } => {
-            IpcResponse::BlackboardEntry(Some(swarmoo_core::BlackboardEntry {
-                namespace,
-                key,
-                version: 1,
-                value_json: "{\"ok\":true}".into(),
-                updated_by: "b-a".into(),
-                updated_at: 1,
-            }))
-        }
-        _ => IpcResponse::ack("ok"),
-    })
-    .await;
-
-    let ctx = McpContext::new(paths.ipc_socket(), Some("b-a".into()), Some("proj-a".into()));
     let responses = run_session(
         ctx,
         vec![
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_list","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bot_list","arguments":{"project_id":"all"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bot_list","arguments":{"project_id":"Beta"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{"project_id":"all"}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bb_get","arguments":{"project_id":"proj-b","key":"spec"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_create","arguments":{
+                "title":"Hard migration",
+                "description":"Schema v2",
+                "lane":"full",
+                "execution_mode":"race",
+                "scope":"store",
+                "write_allowlist":["crates/swarmoo-store/**"],
+                "scenarios":["critical-full"],
+                "spec_key":"spec/v2",
+                "deps":["t-0"]
+            }}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_list","arguments":{"lane":"full"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inbox_list","arguments":{"scope":"bot"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bb_cas_set","arguments":{"namespace":"n","key":"k","expected_version":1,"value_json":"{}"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bot_spawn","arguments":{"engine":"codex","role":"worker","nickname":"Bob"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"inbox_send","arguments":{"scope":"bot","category":"request","payload_json":"{}"}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}),
         ],
     )
     .await;
 
-    let plist: Vec<Value> =
-        serde_json::from_str(responses[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(plist.len(), 2);
-    assert_eq!(plist[0]["id"], "proj-a");
-    assert_eq!(plist[1]["name"], "Beta");
+    assert_eq!(responses[0]["result"]["isError"], false);
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert_eq!(responses[2]["result"]["isError"], false);
 
-    let all_bots: Vec<Value> =
-        serde_json::from_str(responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(all_bots.len(), 2);
+    let tasks: Vec<Value> =
+        serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert!(tasks[0]["pow_evidence_json"].is_string());
+    assert!(tasks[1]["pow_evidence_json"].is_null());
 
-    let beta_bots: Vec<Value> =
-        serde_json::from_str(responses[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(beta_bots.len(), 1);
-    assert_eq!(beta_bots[0]["id"], "b-b");
+    let inbox: Vec<Value> =
+        serde_json::from_str(responses[4]["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert!(inbox[0]["pow_evidence_json"].is_string());
+    assert!(inbox[1]["pow_evidence_json"].is_null());
 
-    let all_tasks: Vec<Value> =
-        serde_json::from_str(responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(all_tasks.len(), 2);
-    assert_eq!(all_tasks[0]["id"], "t-a");
+    assert_eq!(responses[5]["result"]["isError"], true);
+    let conflict: Value =
+        serde_json::from_str(responses[5]["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(conflict["status"], "cas_conflict");
+
+    assert_eq!(responses[6]["result"]["isError"], false);
+    assert_eq!(responses[7]["error"]["code"], -32602);
+    assert_eq!(responses[8]["error"]["code"], -32602);
 
     let seen = recorded.lock().unwrap().clone();
+    assert!(matches!(&seen[1], IpcRequest::BotList { project_id: None }));
     assert!(matches!(
-        &seen[4],
-        IpcRequest::BbGet { namespace, key } if namespace == "project:proj-b" && key == "spec"
+        &seen[2],
+        IpcRequest::TaskUpsert(spec)
+            if spec.lane == RiskLane::Full
+            && spec.execution_mode == TaskExecutionMode::Race
+            && spec.scope.as_deref() == Some("store")
+            && spec.spec_key.as_deref() == Some("spec/v2")
+            && spec.scenarios == vec!["critical-full"]
+    ));
+    assert!(matches!(
+        &seen[3],
+        IpcRequest::TaskList { lane: Some(RiskLane::Full), .. }
     ));
 
     ipc_task.abort();

@@ -76,6 +76,22 @@ impl SwarmooPaths {
         self.home.join("prompts")
     }
 
+    pub fn skills_dir(&self) -> PathBuf {
+        self.home.join("skills")
+    }
+
+    pub fn scenarios_dir(&self) -> PathBuf {
+        self.home.join("scenarios")
+    }
+
+    pub fn bundles_dir(&self) -> PathBuf {
+        self.home.join("bundles")
+    }
+
+    pub fn versions_dir(&self) -> PathBuf {
+        self.home.join(".versions")
+    }
+
     pub fn templates_dir(&self) -> PathBuf {
         self.home.join("templates")
     }
@@ -100,6 +116,10 @@ impl SwarmooPaths {
         self.home.join("logs")
     }
 
+    pub fn worker_logs_dir(&self) -> PathBuf {
+        self.logs_dir().join("workers")
+    }
+
     pub fn ensure_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.home)?;
         #[cfg(unix)]
@@ -109,12 +129,17 @@ impl SwarmooPaths {
         }
         for dir in [
             self.prompts_dir(),
+            self.skills_dir(),
+            self.scenarios_dir(),
+            self.bundles_dir(),
+            self.versions_dir(),
             self.templates_dir(),
             self.home.join("profiles"),
             self.home.join("shims"),
             self.home.join("worktrees"),
             self.backups_dir(),
             self.logs_dir(),
+            self.worker_logs_dir(),
         ] {
             fs::create_dir_all(dir)?;
         }

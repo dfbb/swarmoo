@@ -1,20 +1,21 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use swarmoo_core::{
-    BotRole, EngineKind, JrpgTheme, ModelSlot, ModelTieringConfig, ProjectSpec, SafetyMode,
-    redact_secrets,
+    AssetLayer, BotRole, EngineKind, JrpgTheme, ModelSlot, ModelTieringConfig, ProjectSpec,
+    SafetyMode, redact_secrets,
 };
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::{
-    PromptError, normalize_role, parse_frontmatter, validate_zip_entry_path, write_zip_atomic,
-};
+use crate::asset::{parse_prompt_markdown, validate_asset_id};
+use crate::version::unique_tmp_path;
+use crate::CapabilityError;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -119,6 +120,8 @@ pub struct ProjectExportSource {
     pub extra_files: BTreeMap<String, String>,
 }
 
+/// Imported project template whose `custom_prompts` are scoped strictly to the Project layer
+/// (never written into global `~/.swarmoo/prompts/`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedProjectTemplate {
     pub project: ProjectSpec,
@@ -155,6 +158,53 @@ fn pem_key_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("valid pem regex")
     })
+}
+
+fn validate_zip_entry_path(name: &str) -> Result<(), CapabilityError> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || name.contains('\\')
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(CapabilityError::InvalidArchive(format!(
+            "unsafe zip entry path: {name}"
+        )));
+    }
+    Ok(())
+}
+
+fn write_zip_atomic(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), CapabilityError> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive.zip");
+    let tmp_path = unique_tmp_path(parent, name);
+    let result = (|| -> Result<(), CapabilityError> {
+        let file = File::create(&tmp_path)?;
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (entry_name, bytes) in entries {
+            validate_zip_entry_path(entry_name)?;
+            writer.start_file(entry_name, opts)?;
+            writer.write_all(bytes)?;
+        }
+        writer.finish()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    fs::rename(&tmp_path, dest)?;
+    Ok(())
 }
 
 fn validate_forbidden_filename(name: &str, findings: &mut Vec<String>) {
@@ -210,14 +260,13 @@ fn validate_json_keys(label: &str, value: &serde_json::Value, findings: &mut Vec
 pub fn export_project_template(
     source: &ProjectExportSource,
     dest: &Path,
-) -> Result<PathBuf, PromptError> {
+) -> Result<PathBuf, CapabilityError> {
     let mut findings = Vec::new();
-
     let mut normalized_prompts = BTreeMap::new();
-    for (role, content) in &source.custom_prompts {
-        let canonical = normalize_role(role)?;
-        parse_frontmatter(content)?;
-        normalized_prompts.insert(canonical.to_string(), content.clone());
+    for (prompt_id, content) in &source.custom_prompts {
+        let canonical = validate_asset_id(prompt_id)?;
+        parse_prompt_markdown(&canonical, AssetLayer::Project, 1, content)?;
+        normalized_prompts.insert(canonical, content.clone());
     }
 
     let bots: Vec<TemplateBotConfig> = source
@@ -241,7 +290,6 @@ pub fn export_project_template(
 
     let template_yaml = serde_yaml::to_string(&template)?;
     let workspace_yaml = serde_yaml::to_string(&template.workspace)?;
-
     validate_text("template.yaml", &template_yaml, &mut findings);
     validate_text("workspace.yaml", &workspace_yaml, &mut findings);
 
@@ -253,8 +301,8 @@ pub fn export_project_template(
         ("workspace.yaml".to_string(), workspace_yaml.into_bytes()),
     ];
 
-    for (role, content) in &normalized_prompts {
-        let entry_name = format!("prompts/{role}.md");
+    for (prompt_id, content) in &normalized_prompts {
+        let entry_name = format!("prompts/{prompt_id}.md");
         validate_text(&entry_name, content, &mut findings);
         entries.push((entry_name, content.clone().into_bytes()));
     }
@@ -267,7 +315,7 @@ pub fn export_project_template(
     }
 
     if !findings.is_empty() {
-        return Err(PromptError::SanitizationFailed(findings));
+        return Err(CapabilityError::SanitizationFailed(findings));
     }
 
     write_zip_atomic(dest, &entries)?;
@@ -277,7 +325,7 @@ pub fn export_project_template(
 pub fn import_project_template(
     src: &Path,
     repo_path: &Path,
-) -> Result<ImportedProjectTemplate, PromptError> {
+) -> Result<ImportedProjectTemplate, CapabilityError> {
     let file = File::open(src)?;
     let mut archive = ZipArchive::new(file)?;
     let mut findings = Vec::new();
@@ -304,33 +352,33 @@ pub fn import_project_template(
         } else if let Some(rest) = name.strip_prefix("prompts/")
             && let Some(stem) = rest.strip_suffix(".md")
         {
-            let role = normalize_role(stem)?;
-            parse_frontmatter(&content)?;
-            prompts.insert(role.to_string(), content);
+            let prompt_id = validate_asset_id(stem)?;
+            parse_prompt_markdown(&prompt_id, AssetLayer::Project, 1, &content)?;
+            prompts.insert(prompt_id, content);
         }
     }
 
     if !findings.is_empty() {
-        return Err(PromptError::SanitizationFailed(findings));
+        return Err(CapabilityError::SanitizationFailed(findings));
     }
 
     let raw_template = template_yaml
-        .ok_or_else(|| PromptError::InvalidArchive("missing template.yaml".into()))?;
+        .ok_or_else(|| CapabilityError::InvalidArchive("missing template.yaml".into()))?;
     let mut template: ProjectTemplate = serde_yaml::from_str(&raw_template)?;
 
     if let Some(raw_workspace) = workspace_yaml {
         template.workspace = serde_yaml::from_str(&raw_workspace)?;
     }
-    for (role, content) in std::mem::take(&mut template.custom_prompts) {
-        let canonical = normalize_role(&role)?;
-        parse_frontmatter(&content)?;
-        prompts.entry(canonical.to_string()).or_insert(content);
+    for (prompt_id, content) in std::mem::take(&mut template.custom_prompts) {
+        let canonical = validate_asset_id(&prompt_id)?;
+        parse_prompt_markdown(&canonical, AssetLayer::Project, 1, &content)?;
+        prompts.entry(canonical).or_insert(content);
     }
 
     let bb_json = serde_json::to_value(&template.blackboard_keys)?;
     validate_json_keys("blackboard_keys", &bb_json, &mut findings);
     if !findings.is_empty() {
-        return Err(PromptError::SanitizationFailed(findings));
+        return Err(CapabilityError::SanitizationFailed(findings));
     }
 
     let source_name = src
@@ -351,6 +399,7 @@ pub fn import_project_template(
         jrpg_theme: template.jrpg_theme,
         template_source: source_name,
         config_json: Some(config_json),
+        spawn_admin: false,
     };
 
     Ok(ImportedProjectTemplate {

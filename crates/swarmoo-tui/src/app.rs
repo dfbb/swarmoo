@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use swarmoo_core::{Bot, BotState, IpcEvent, IpcRequest, Locale, WorkspaceSnapshot};
-use swarmoo_vt::{
-    ClientTerminal, KeyAction, KeyCode as VtKeyCode, KeyInput, Mods,
+use swarmoo_core::{
+    Bot, BotState, IpcEvent, IpcRequest, Locale, WorkerRunRecord, WorkspaceSnapshot,
 };
+use swarmoo_vt::{ClientTerminal, KeyAction, KeyCode as VtKeyCode, KeyInput, Mods};
 
 use crate::render;
 
@@ -25,13 +27,22 @@ impl BotPane {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TabTarget {
+    Bot(String),
+    WorkerRun(String),
+}
+
 pub struct TuiApp {
     pub(crate) viewport: (u16, u16),
     pub(crate) locale: Locale,
     pub(crate) bots: Vec<Bot>,
+    pub(crate) runs: Vec<WorkerRunRecord>,
     pub(crate) active_bot_id: Option<String>,
+    pub(crate) active_run_id: Option<String>,
     pub(crate) panes: HashMap<String, BotPane>,
-    pub(crate) tab_hits: Vec<(Rect, usize)>,
+    pub(crate) worker_panes: HashMap<String, BotPane>,
+    pub(crate) tab_hits: Vec<(Rect, TabTarget)>,
     pub(crate) lang_badge_hit: Option<Rect>,
     pub(crate) pty_area: Rect,
     should_quit: bool,
@@ -43,8 +54,11 @@ impl TuiApp {
             viewport: (cols.max(1), rows.max(1)),
             locale,
             bots: Vec::new(),
+            runs: Vec::new(),
             active_bot_id: None,
+            active_run_id: None,
             panes: HashMap::new(),
+            worker_panes: HashMap::new(),
             tab_hits: Vec::new(),
             lang_badge_hit: None,
             pty_area: Rect::default(),
@@ -54,6 +68,10 @@ impl TuiApp {
 
     pub fn active_bot_id(&self) -> Option<&str> {
         self.active_bot_id.as_deref()
+    }
+
+    pub fn active_run_id(&self) -> Option<&str> {
+        self.active_run_id.as_deref()
     }
 
     pub fn locale(&self) -> Locale {
@@ -82,6 +100,7 @@ impl TuiApp {
     }
 
     fn handle_paste(&mut self, text: &str) -> Vec<IpcRequest> {
+        // Worker Run terminal panes are strictly read-only.
         let Some(bot_id) = self.active_bot_id.clone() else {
             return Vec::new();
         };
@@ -101,6 +120,9 @@ impl TuiApp {
         self.viewport = (cols.max(1), rows.max(1));
         let (pty_cols, pty_rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
         for pane in self.panes.values_mut() {
+            pane.client.resize(pty_cols, pty_rows);
+        }
+        for pane in self.worker_panes.values_mut() {
             pane.client.resize(pty_cols, pty_rows);
         }
         let Some(bot_id) = self.active_bot_id.clone() else {
@@ -131,11 +153,11 @@ impl TuiApp {
 
         if alt_only {
             match key.code {
-                KeyCode::Left => return self.cycle_bot(-1),
-                KeyCode::Right => return self.cycle_bot(1),
+                KeyCode::Left => return self.cycle_tab(-1),
+                KeyCode::Right => return self.cycle_tab(1),
                 KeyCode::Char(c @ '1'..='9') => {
                     let idx = (c as usize) - ('1' as usize);
-                    return self.select_bot_index(idx);
+                    return self.select_tab_index(idx);
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l') => {
                     self.toggle_locale();
@@ -145,6 +167,7 @@ impl TuiApp {
             }
         }
 
+        // Ignore interactive input when inspecting a read-only Worker Run.
         let Some(bot_id) = self.active_bot_id.clone() else {
             return Vec::new();
         };
@@ -169,10 +192,11 @@ impl TuiApp {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.lang_badge_hit.is_some_and(|rect| rect.contains(pos)) {
                     self.toggle_locale();
-                } else if let Some((_, idx)) =
+                } else if let Some((_, target)) =
                     self.tab_hits.iter().find(|(rect, _)| rect.contains(pos))
                 {
-                    return self.select_bot_index(*idx);
+                    let target = target.clone();
+                    return self.select_tab(target);
                 }
             }
             MouseEventKind::ScrollUp if self.pty_area.contains(pos) => {
@@ -187,39 +211,82 @@ impl TuiApp {
     }
 
     fn scroll_active(&mut self, delta_from_bottom: isize) {
-        let Some(active_id) = self.active_bot_id.as_deref() else {
-            return;
-        };
-        let Some(pane) = self.panes.get_mut(active_id) else {
-            return;
-        };
-        pane.client.scroll_by(delta_from_bottom);
+        if let Some(active_id) = self.active_bot_id.as_deref()
+            && let Some(pane) = self.panes.get_mut(active_id)
+        {
+            pane.client.scroll_by(delta_from_bottom);
+        } else if let Some(run_id) = self.active_run_id.as_deref()
+            && let Some(pane) = self.worker_panes.get_mut(run_id)
+        {
+            pane.client.scroll_by(delta_from_bottom);
+        }
     }
 
-    fn cycle_bot(&mut self, delta: isize) -> Vec<IpcRequest> {
-        if self.bots.is_empty() {
+    fn all_targets(&self) -> Vec<TabTarget> {
+        let mut out = Vec::with_capacity(self.bots.len() + self.runs.len());
+        for bot in &self.bots {
+            out.push(TabTarget::Bot(bot.id.clone()));
+        }
+        for run in &self.runs {
+            out.push(TabTarget::WorkerRun(run.id.clone()));
+        }
+        out
+    }
+
+    fn cycle_tab(&mut self, delta: isize) -> Vec<IpcRequest> {
+        let targets = self.all_targets();
+        if targets.is_empty() {
             return Vec::new();
         }
-        let len = self.bots.len() as isize;
         let current = self
             .active_bot_id
             .as_deref()
-            .and_then(|id| self.bots.iter().position(|b| b.id == id))
+            .map(|id| TabTarget::Bot(id.to_string()))
+            .or_else(|| {
+                self.active_run_id
+                    .as_deref()
+                    .map(|id| TabTarget::WorkerRun(id.to_string()))
+            });
+        let cur_idx = current
+            .as_ref()
+            .and_then(|t| targets.iter().position(|x| x == t))
             .unwrap_or(0) as isize;
-        let next = (current + delta).rem_euclid(len) as usize;
-        self.select_bot_index(next)
+        let next = (cur_idx + delta).rem_euclid(targets.len() as isize) as usize;
+        self.select_tab(targets[next].clone())
     }
 
-    fn select_bot_index(&mut self, idx: usize) -> Vec<IpcRequest> {
-        let Some(bot_id) = self.bots.get(idx).map(|b| b.id.clone()) else {
+    fn select_tab_index(&mut self, idx: usize) -> Vec<IpcRequest> {
+        let targets = self.all_targets();
+        let Some(target) = targets.get(idx).cloned() else {
             return Vec::new();
         };
-        if self.active_bot_id.as_deref() == Some(bot_id.as_str()) {
-            return Vec::new();
-        }
-        self.active_bot_id = Some(bot_id.clone());
+        self.select_tab(target)
+    }
+
+    fn select_tab(&mut self, target: TabTarget) -> Vec<IpcRequest> {
         let (cols, rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
-        vec![IpcRequest::PtyAttach { bot_id, cols, rows }]
+        match target {
+            TabTarget::Bot(bot_id) => {
+                if self.active_bot_id.as_deref() == Some(bot_id.as_str())
+                    && self.active_run_id.is_none()
+                {
+                    return Vec::new();
+                }
+                self.active_bot_id = Some(bot_id.clone());
+                self.active_run_id = None;
+                vec![IpcRequest::PtyAttach { bot_id, cols, rows }]
+            }
+            TabTarget::WorkerRun(run_id) => {
+                if self.active_run_id.as_deref() == Some(run_id.as_str())
+                    && self.active_bot_id.is_none()
+                {
+                    return Vec::new();
+                }
+                self.active_bot_id = None;
+                self.active_run_id = Some(run_id.clone());
+                vec![IpcRequest::WorkerTerminalAttach { run_id, cols, rows }]
+            }
+        }
     }
 
     pub(crate) fn pty_size_for(cols: u16, rows: u16) -> (u16, u16) {
@@ -228,20 +295,35 @@ impl TuiApp {
 
     pub fn apply_snapshot(&mut self, snapshot: &WorkspaceSnapshot) -> Vec<IpcRequest> {
         self.bots = snapshot.bots.clone();
+        self.runs = snapshot.active_runs.clone();
         self.panes
             .retain(|id, _| self.bots.iter().any(|b| &b.id == id));
+        self.worker_panes
+            .retain(|id, _| self.runs.iter().any(|r| &r.id == id));
 
-        let keep_active = self
+        let keep_bot = self
             .active_bot_id
             .as_deref()
             .is_some_and(|id| self.bots.iter().any(|b| b.id == id));
+        let keep_run = self
+            .active_run_id
+            .as_deref()
+            .is_some_and(|id| self.runs.iter().any(|r| r.id == id));
 
-        if !keep_active {
-            self.active_bot_id = self.bots.first().map(|b| b.id.clone());
-            if let Some(bot_id) = self.active_bot_id.clone() {
-                let (cols, rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
+        if !keep_bot && !keep_run {
+            let (cols, rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
+            if let Some(bot_id) = self.bots.first().map(|b| b.id.clone()) {
+                self.active_bot_id = Some(bot_id.clone());
+                self.active_run_id = None;
                 return vec![IpcRequest::PtyAttach { bot_id, cols, rows }];
             }
+            if let Some(run_id) = self.runs.first().map(|r| r.id.clone()) {
+                self.active_bot_id = None;
+                self.active_run_id = Some(run_id.clone());
+                return vec![IpcRequest::WorkerTerminalAttach { run_id, cols, rows }];
+            }
+            self.active_bot_id = None;
+            self.active_run_id = None;
         }
         Vec::new()
     }
@@ -281,7 +363,38 @@ impl TuiApp {
                     bot.state = state;
                 }
             }
-            IpcEvent::InboxUpdated { .. } | IpcEvent::ChatMessageAdded(_) => {}
+            IpcEvent::WorkerRunUpdated(run) => {
+                if let Some(existing) = self.runs.iter_mut().find(|r| r.id == run.id) {
+                    *existing = run;
+                } else {
+                    self.runs.push(run);
+                }
+            }
+            IpcEvent::WorkerSnapshot {
+                run_id,
+                cols,
+                rows,
+                vt_replay,
+                ..
+            } => {
+                let pane = self
+                    .worker_panes
+                    .entry(run_id)
+                    .or_insert_with(|| BotPane::new(cols, rows));
+                pane.client.apply_snapshot(cols, rows, &vt_replay);
+            }
+            IpcEvent::WorkerOutput { run_id, data, .. } => {
+                let (cols, rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
+                let pane = self
+                    .worker_panes
+                    .entry(run_id)
+                    .or_insert_with(|| BotPane::new(cols, rows));
+                pane.client.apply_output(&data);
+            }
+            IpcEvent::InboxUpdated { .. }
+            | IpcEvent::ChatMessageAdded(_)
+            | IpcEvent::TaskUpdated(_)
+            | IpcEvent::SchedulerNotice { .. } => {}
         }
     }
 

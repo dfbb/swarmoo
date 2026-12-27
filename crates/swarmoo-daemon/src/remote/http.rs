@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-use crate::engine::DaemonCore;
+use crate::core::DaemonCore;
 use crate::remote::auth::SessionAuth;
 use crate::remote::protocol::{
     WS_TAG_PTY_INPUT, WS_TAG_PTY_OUTPUT, WS_TAG_PTY_SNAPSHOT, WsClientMsg, WsServerMsg,

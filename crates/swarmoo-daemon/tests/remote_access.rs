@@ -283,6 +283,7 @@ async fn test_remote_off_by_default_toggle_signed_bookmark_auth_ws_pty_and_inbox
             jrpg_theme: JrpgTheme::Office,
             template_source: None,
             config_json: None,
+            spawn_admin: false,
         }))
         .await;
     assert!(matches!(proj_resp, IpcResponse::Project(_)));

@@ -1,5 +1,6 @@
 pub mod delivery;
 pub mod detect;
+pub mod headless;
 pub mod profile;
 pub mod prompt;
 
@@ -8,6 +9,10 @@ pub use delivery::{
 };
 pub use detect::{
     EngineManifest, ManifestRule, RuleSource, StateDetector, load_embedded_manifest,
+};
+pub use headless::{
+    WorkerLaunchPlan, WorkerLaunchSpec, WorkerStreamEvent, build_worker_launch_plan,
+    parse_stream_json_line,
 };
 pub use profile::{
     AdapterError, CliCapabilities, LaunchPlan, ProfileSpec, build_launch_plan,

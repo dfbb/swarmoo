@@ -1,11 +1,16 @@
 use std::path::PathBuf;
 use swarmoo_core::{
-    BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, Config,
-    ConfigPatch, EngineKind, EventStatus, InboxCategory, InboxItem, InboxNew, InboxScope,
-    InboxStatus, JrpgTheme, LedgerBucket, LedgerSummary, Locale, MemoryTier, ModelSlot,
-    PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER, PowCommandResult, PowEvidence,
-    Project, ProjectSpec, PromptRecord, QuotaSnapshot, QuotaWindow, RemoteStatus, SafetyMode,
-    ScheduledEvent, SearchHit, TaskSpec, TaskStatus, WorkspaceSnapshot,
+    AssetLayer, BindOp, BindingScope, BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec,
+    BotState, CapabilityBinding, CapabilityKind, ChatMessage, Config, ConfigPatch,
+    DEFAULT_LIST_LIMIT, EngineKind, EventStatus, FindingAdjudication, InboxCategory, InboxItem,
+    InboxNew, InboxScope, InboxStatus, JrpgTheme, LedgerBucket, LedgerSummary, Locale, MemoryTier,
+    ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER, PowCommandResult, PowEvidence,
+    Project, ProjectSpec, QuotaSnapshot, QuotaWindow, RatchetResult, RatchetSpec,
+    RemoteStatus, RequestContext, ReviewFinding, ReviewReport, ReviewSeverity, RiskLane,
+    SafetyMode, ScheduledEvent, ScopeLeaseRecord, SearchHit, SkillActivationMode,
+    SkillBindingEntry, SkillScriptTrust, SkillTelemetryRecord, TaskExecutionMode, TaskSpec,
+    TaskStatus, VersionPin, WorkerRunRecord, WorkerRunRole, WorkerRunStatus, WorkspaceSnapshot,
+    validate_review_findings,
 };
 
 #[test]
@@ -15,12 +20,12 @@ fn priority_hierarchy_matches_locked_contract() {
     assert_eq!(PRIORITY_WORKER, 10);
     assert!(PRIORITY_HUMAN > PRIORITY_ADMIN);
     assert!(PRIORITY_ADMIN > PRIORITY_WORKER);
+    assert_eq!(DEFAULT_LIST_LIMIT, 20);
 }
 
 #[test]
-fn core_enums_round_trip_and_classify_tiers() {
+fn core_enums_round_trip_and_bot_role_rejects_human() {
     let roles = [
-        BotRole::Human,
         BotRole::Admin,
         BotRole::Planner,
         BotRole::Worker,
@@ -30,36 +35,58 @@ fn core_enums_round_trip_and_classify_tiers() {
         let json = serde_json::to_string(&role).unwrap();
         assert_eq!(serde_json::from_str::<BotRole>(&json).unwrap(), role);
     }
+    assert!(
+        serde_json::from_str::<BotRole>("\"human\"").is_err(),
+        "BotRole::Human must be rejected in clean break"
+    );
 
     assert_eq!(BotRole::Admin.default_model_slot(), ModelSlot::Planner);
     assert_eq!(BotRole::Planner.default_model_slot(), ModelSlot::Planner);
     assert_eq!(BotRole::Worker.default_model_slot(), ModelSlot::Coder);
     assert_eq!(BotRole::Reviewer.default_model_slot(), ModelSlot::Reviewer);
-    assert_eq!(BotRole::Human.default_model_slot(), ModelSlot::Coder);
 
     assert!(!BotRole::Admin.is_read_only());
     assert!(BotRole::Planner.is_read_only());
     assert!(!BotRole::Worker.is_read_only());
     assert!(BotRole::Reviewer.is_read_only());
-    assert!(!BotRole::Human.is_read_only());
 
     assert!(!BotRole::Admin.default_bare_profile());
     assert!(!BotRole::Planner.default_bare_profile());
     assert!(BotRole::Worker.default_bare_profile());
     assert!(BotRole::Reviewer.default_bare_profile());
-    assert!(!BotRole::Human.default_bare_profile());
 
     assert!(!BotRole::Admin.uses_worktree());
     assert!(!BotRole::Planner.uses_worktree());
     assert!(BotRole::Worker.uses_worktree());
     assert!(!BotRole::Reviewer.uses_worktree());
-    assert!(!BotRole::Human.uses_worktree());
 
-    assert_eq!(BotRole::Human.priority(), PRIORITY_HUMAN);
     assert_eq!(BotRole::Admin.priority(), PRIORITY_ADMIN);
     assert_eq!(BotRole::Planner.priority(), PRIORITY_WORKER);
     assert_eq!(BotRole::Worker.priority(), PRIORITY_WORKER);
     assert_eq!(BotRole::Reviewer.priority(), PRIORITY_WORKER);
+
+    // RiskLane severity ordering: Fast < Standard < Full.
+    assert!(RiskLane::Fast < RiskLane::Standard);
+    assert!(RiskLane::Standard < RiskLane::Full);
+    assert_eq!(RiskLane::default(), RiskLane::Standard);
+    assert_eq!(TaskExecutionMode::default(), TaskExecutionMode::Single);
+
+    let task_statuses = [
+        TaskStatus::Blocked,
+        TaskStatus::Pending,
+        TaskStatus::InProgress,
+        TaskStatus::Ratcheting,
+        TaskStatus::ReadyForReview,
+        TaskStatus::Reviewing,
+        TaskStatus::Rework,
+        TaskStatus::RaceJudging,
+        TaskStatus::Done,
+        TaskStatus::Escalated,
+    ];
+    for st in task_statuses {
+        let json = serde_json::to_string(&st).unwrap();
+        assert_eq!(serde_json::from_str::<TaskStatus>(&json).unwrap(), st);
+    }
 
     let states = [
         BotState::Idle,
@@ -129,6 +156,137 @@ fn core_enums_round_trip_and_classify_tiers() {
     assert!(!InboxCategory::Request.is_user_facing());
     assert!(!InboxCategory::Error.is_user_facing());
     assert!(!InboxCategory::Wake.is_user_facing());
+}
+
+#[test]
+fn capability_binding_bind_op_request_context_and_review_validation_contract() {
+    // BindOp collapsed strictly to Add and Disable.
+    let add = BindOp::Add {
+        mode: SkillActivationMode::Always,
+        version: VersionPin::Pinned(2),
+    };
+    let add_json = serde_json::to_string(&add).unwrap();
+    assert_eq!(serde_json::from_str::<BindOp>(&add_json).unwrap(), add);
+    assert!(add_json.contains("\"op\":\"add\""));
+
+    let disable = BindOp::Disable;
+    let disable_json = serde_json::to_string(&disable).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BindOp>(&disable_json).unwrap(),
+        disable
+    );
+    assert_eq!(disable_json, r#"{"op":"disable"}"#);
+    assert!(serde_json::from_str::<BindOp>(r#"{"op":"override","mode":"always"}"#).is_err());
+
+    // CapabilityBinding defaults project_id to "" for global scope.
+    let global_json = r#"{
+        "id": "bind-1",
+        "scope": { "scope_kind": "global" },
+        "prompt_override": null,
+        "updated_at": 1700000000
+    }"#;
+    let global_binding: CapabilityBinding = serde_json::from_str(global_json).unwrap();
+    assert_eq!(global_binding.project_id, "");
+    assert_eq!(global_binding.scope, BindingScope::Global);
+    assert_eq!(global_binding.prompt_version, VersionPin::Latest);
+
+    for kind in [
+        CapabilityKind::Prompt,
+        CapabilityKind::Skill,
+        CapabilityKind::Scenario,
+    ] {
+        let j = serde_json::to_string(&kind).unwrap();
+        assert_eq!(serde_json::from_str::<CapabilityKind>(&j).unwrap(), kind);
+    }
+    assert!(AssetLayer::Builtin < AssetLayer::Global);
+    assert!(AssetLayer::Global < AssetLayer::Project);
+    assert_eq!(SkillScriptTrust::default(), SkillScriptTrust::Untrusted);
+
+    // RequestContext maps human fallback cleanly to "human" with PRIORITY_HUMAN.
+    let human_ctx = RequestContext {
+        project_id: Some("proj-1".into()),
+        bot_id: None,
+        bundle_hash: Some("deadbeef".into()),
+        allow_human_fallback: true,
+    };
+    let actor = human_ctx.resolve_actor(None, "sender_id").unwrap();
+    assert_eq!(actor, "human");
+    assert_eq!(
+        human_ctx.resolve_actor_priority(&actor, None),
+        PRIORITY_HUMAN
+    );
+    assert_eq!(
+        human_ctx.resolve_inbox_priority(InboxScope::User, None),
+        PRIORITY_ADMIN
+    );
+    assert_eq!(
+        human_ctx.resolve_inbox_priority(InboxScope::Bot, None),
+        PRIORITY_WORKER
+    );
+    assert_eq!(
+        human_ctx.resolve_bb_namespace(None, None).unwrap(),
+        "project:proj-1"
+    );
+    assert_eq!(
+        human_ctx.resolve_bundle_hash(None).as_deref(),
+        Some("deadbeef")
+    );
+
+    let bot_ctx = RequestContext {
+        project_id: None,
+        bot_id: None,
+        bundle_hash: None,
+        allow_human_fallback: false,
+    };
+    assert!(bot_ctx.resolve_actor(None, "sender_id").is_err());
+
+    // Review finding validation enforces file + line >= 1 + rationale on Blocker only.
+    assert!(validate_review_findings(&[
+        ReviewFinding {
+            severity: ReviewSeverity::Blocker,
+            file: Some("src/lib.rs".into()),
+            line: Some(42),
+            rationale: "null deref on empty input".into(),
+            adjudication: Some(FindingAdjudication::Accept),
+            adjudication_note: None,
+        },
+        ReviewFinding {
+            severity: ReviewSeverity::Nit,
+            file: None,
+            line: None,
+            rationale: "consider renaming helper".into(),
+            adjudication: None,
+            adjudication_note: None,
+        },
+    ])
+    .is_ok());
+    assert!(validate_review_findings(&[ReviewFinding {
+        severity: ReviewSeverity::Blocker,
+        file: None,
+        line: Some(1),
+        rationale: "missing file".into(),
+        adjudication: None,
+        adjudication_note: None,
+    }])
+    .is_err());
+    assert!(validate_review_findings(&[ReviewFinding {
+        severity: ReviewSeverity::Blocker,
+        file: Some("src/lib.rs".into()),
+        line: Some(0),
+        rationale: "line zero invalid".into(),
+        adjudication: None,
+        adjudication_note: None,
+    }])
+    .is_err());
+    assert!(validate_review_findings(&[ReviewFinding {
+        severity: ReviewSeverity::Nit,
+        file: None,
+        line: None,
+        rationale: "   ".into(),
+        adjudication: None,
+        adjudication_note: None,
+    }])
+    .is_err());
 }
 
 #[test]
@@ -212,19 +370,90 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
         entry
     );
 
+    let run = WorkerRunRecord {
+        id: "run-1".into(),
+        project_id: "proj-1".into(),
+        task_id: "task-1".into(),
+        parent_run_id: None,
+        attempt: 1,
+        role: WorkerRunRole::Implementer,
+        engine: EngineKind::Codex,
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some("low".into()),
+        cli_session_id: Some("thr-123".into()),
+        worktree_path: PathBuf::from("/wt/task-1"),
+        branch: Some("feat/core".into()),
+        bundle_hash: "abc123".into(),
+        read_only: false,
+        status: WorkerRunStatus::Running,
+        exit_code: None,
+        input_tokens: 100,
+        output_tokens: 50,
+        fallback_warning: None,
+        error_summary: None,
+        started_at: 1_700_000_003,
+        finished_at: None,
+    };
+    let lease = ScopeLeaseRecord {
+        lease_id: "lease-1".into(),
+        project_id: "proj-1".into(),
+        task_id: "task-1".into(),
+        holder_run_id: "run-1".into(),
+        scope: "core".into(),
+        write_allowlist: vec!["crates/swarmoo-core/**".into()],
+        acquired_at: 1_700_000_003,
+    };
+
     let task = BlackboardTask {
         id: "task-1".into(),
         project_id: "proj-1".into(),
         swarm_id: Some("swarm-1".into()),
         title: "Bootstrap core".into(),
+        description: "v2 domain".into(),
         deps: vec![],
+        lane: RiskLane::Standard,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "core".into(),
+        write_allowlist: vec!["crates/swarmoo-core/**".into()],
+        scenarios: vec!["feature-standard".into()],
+        prompt_override: None,
+        skill_ops: vec![SkillBindingEntry {
+            skill_id: "tdd-seam".into(),
+            op: BindOp::Add {
+                mode: SkillActivationMode::OnDemand,
+                version: VersionPin::Latest,
+            },
+        }],
+        ratchets: vec![RatchetSpec {
+            id: "unit".into(),
+            command: "cargo".into(),
+            args: vec!["test".into()],
+            timeout_secs: 300,
+            working_subdir: None,
+        }],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec!["run-1".into()],
+        winner_run_id: None,
+        resolved_bundle_hash: Some("abc123".into()),
         assignee_bot_id: Some("bot-1".into()),
-        reviewer_bot_id: Some("rev-1".into()),
         branch: Some("feat/core".into()),
         status: TaskStatus::ReadyForReview,
         pow_status: Some("verified".into()),
         pow_evidence_json: Some("{}".into()),
         review_rounds: 1,
+        ratchet_attempts: 1,
+        review_reports: vec![ReviewReport {
+            round: 1,
+            reviewer_run_id: "run-rev-1".into(),
+            reviewer_engine: EngineKind::ClaudeCode,
+            is_final_audit: false,
+            winner_candidate: None,
+            approved: true,
+            summary: "clean".into(),
+            findings: vec![],
+            created_at: 1_700_000_010,
+        }],
     };
     assert_eq!(
         serde_json::from_str::<BlackboardTask>(&serde_json::to_string(&task).unwrap()).unwrap(),
@@ -253,6 +482,8 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
         bots: vec![bot],
         tasks: vec![task],
         user_inbox: vec![inbox],
+        active_runs: vec![run],
+        scope_leases: vec![lease],
         quota: QuotaSnapshot {
             captured_at: 1_700_000_004,
             windows: vec![QuotaWindow {
@@ -294,6 +525,11 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
         snapshot
     );
 
+    // Back-compat deserialization of older PowEvidence without `ratchets`.
+    let old_pow: PowEvidence =
+        serde_json::from_str(r#"{"commands":[],"diff_stat":"1 file","notes":null}"#).unwrap();
+    assert!(old_pow.ratchets.is_empty());
+
     let _ = (
         ProjectSpec {
             id: None,
@@ -304,6 +540,7 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
             jrpg_theme: JrpgTheme::Office,
             template_source: None,
             config_json: None,
+            spawn_admin: false,
         },
         BotSpawnSpec {
             id: None,
@@ -335,9 +572,20 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
             project_id: "proj-1".into(),
             swarm_id: None,
             title: "t".into(),
+            description: String::new(),
             deps: vec![],
+            lane: RiskLane::Standard,
+            execution_mode: TaskExecutionMode::Single,
+            scope: None,
+            write_allowlist: vec![],
+            scenarios: vec![],
+            prompt_override: None,
+            skill_ops: vec![],
+            ratchets: vec![],
+            spec_key: None,
+            race_engines: vec![],
             assignee_bot_id: None,
-            reviewer_bot_id: None,
+            actor_id: None,
             branch: None,
             status: Some(TaskStatus::Pending),
         },
@@ -349,16 +597,25 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
             }],
             diff_stat: "1 file changed".into(),
             notes: None,
+            ratchets: vec![RatchetResult {
+                ratchet_id: "unit".into(),
+                command: "cargo test".into(),
+                exit_code: 0,
+                timed_out: false,
+                duration_ms: 42,
+                summary: "ok".into(),
+                verified_by_daemon: true,
+            }],
+        },
+        SkillTelemetryRecord {
+            skill_id: "tdd-seam".into(),
+            hit_count: 3,
+            last_used_at: Some(1_700_000_010),
+            last_caller_id: Some("run-1".into()),
         },
         ConfigPatch {
             locale: Some(Locale::Zh),
             ..Default::default()
-        },
-        PromptRecord {
-            role: "worker".into(),
-            content: "# Worker".into(),
-            is_override: false,
-            frontmatter: serde_json::json!({}),
         },
         SearchHit {
             id: "mem-1".into(),

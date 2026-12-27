@@ -6,7 +6,8 @@ use ratatui::backend::{Backend, TestBackend};
 use ratatui::style::Color;
 use swarmoo_core::{
     Bot, BotRole, BotState, Config, EngineKind, IpcEvent, IpcRequest, LedgerSummary, Locale,
-    ModelSlot, QuotaSnapshot, RemoteStatus, WorkspaceSnapshot,
+    ModelSlot, QuotaSnapshot, RemoteStatus, WorkerRunRecord, WorkerRunRole, WorkerRunStatus,
+    WorkspaceSnapshot,
 };
 use swarmoo_tui::TuiApp;
 use unicode_width::UnicodeWidthStr;
@@ -35,6 +36,8 @@ fn make_snapshot(bots: Vec<Bot>) -> WorkspaceSnapshot {
         bots,
         tasks: vec![],
         user_inbox: vec![],
+        active_runs: vec![],
+        scope_leases: vec![],
         quota: QuotaSnapshot::default(),
         ledger: LedgerSummary::default(),
         remote: RemoteStatus::default(),
@@ -438,4 +441,122 @@ fn exposes_canonical_run_tui_entrypoint_signature() {
     {
     }
     assert_sig(swarmoo_tui::run_tui);
+}
+
+#[test]
+fn worker_run_tabs_attach_read_only_and_render_projected_output() {
+    let width = 100u16;
+    let height = 8u16;
+    let run = WorkerRunRecord {
+        id: "run-abcdef123456".into(),
+        project_id: "proj-1".into(),
+        task_id: "task-1".into(),
+        parent_run_id: None,
+        attempt: 1,
+        role: WorkerRunRole::Implementer,
+        engine: EngineKind::Codex,
+        model: Some("gpt-test".into()),
+        effort: None,
+        cli_session_id: Some("sid-1".into()),
+        worktree_path: "/tmp/wt".into(),
+        branch: Some("swarmoo/task-1".into()),
+        bundle_hash: "a".repeat(64),
+        read_only: false,
+        status: WorkerRunStatus::Running,
+        exit_code: None,
+        input_tokens: 10,
+        output_tokens: 20,
+        fallback_warning: None,
+        error_summary: None,
+        started_at: 1,
+        finished_at: None,
+    };
+    let mut snapshot = make_snapshot(vec![make_bot("b1", "Admin", BotState::Idle)]);
+    snapshot.active_runs = vec![run.clone()];
+
+    let mut app = TuiApp::new(width, height, Locale::En);
+    let init = app.apply_snapshot(&snapshot);
+    assert_eq!(
+        init,
+        vec![IpcRequest::PtyAttach {
+            bot_id: "b1".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+
+    // Alt+2 selects the read-only Worker Run tab and emits WorkerTerminalAttach.
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(app.active_bot_id(), None);
+    assert_eq!(app.active_run_id(), Some("run-abcdef123456"));
+    assert_eq!(
+        reqs,
+        vec![IpcRequest::WorkerTerminalAttach {
+            run_id: "run-abcdef123456".into(),
+            cols: width,
+            rows: height - 2,
+        }]
+    );
+
+    // Typing, Ctrl+C, Paste, and Resize on a Worker Run tab MUST NOT emit PtyInput or PtyResize.
+    assert!(
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )))
+        .is_empty()
+    );
+    assert!(
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )))
+        .is_empty()
+    );
+    assert!(app.handle_event(Event::Paste("rm -rf /".into())).is_empty());
+    assert!(app.handle_event(Event::Resize(120, 30)).is_empty());
+
+    // Stream snapshot + delta + status update and verify rendered tab/screen/[RO] badge.
+    app.apply_event(IpcEvent::WorkerSnapshot {
+        run_id: "run-abcdef123456".into(),
+        task_id: "task-1".into(),
+        cols: 120,
+        rows: 28,
+        vt_replay: b"[session] sid-1\r\n".to_vec(),
+    });
+    app.apply_event(IpcEvent::WorkerOutput {
+        run_id: "run-abcdef123456".into(),
+        task_id: "task-1".into(),
+        seq: 1,
+        data: b"[done] checks ok\r\n".to_vec(),
+    });
+    let mut updated = run;
+    updated.status = WorkerRunStatus::Succeeded;
+    app.apply_event(IpcEvent::WorkerRunUpdated(updated));
+    app.apply_event(IpcEvent::SchedulerNotice {
+        project_id: "proj-1".into(),
+        task_id: Some("task-1".into()),
+        code: "notice".into(),
+        message: "ok".into(),
+    });
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = RatatuiTerminal::new(backend).expect("test terminal");
+    terminal.draw(|f| app.render(f)).expect("draw worker run");
+
+    let top = row_text(terminal.backend(), 0);
+    let body = format!(
+        "{}\n{}",
+        row_text(terminal.backend(), 1),
+        row_text(terminal.backend(), 2)
+    );
+    let footer = row_text(terminal.backend(), height - 1);
+    assert!(top.contains("W:run-abcd"), "expected short worker id in top bar: {top}");
+    assert!(top.contains("Succeeded"), "expected updated status in top bar: {top}");
+    assert!(body.contains("[session] sid-1"), "expected session line: {body}");
+    assert!(body.contains("[done] checks ok"), "expected worker output delta: {body}");
+    assert!(footer.contains("[RO]"), "expected [RO] footer badge: {footer}");
 }

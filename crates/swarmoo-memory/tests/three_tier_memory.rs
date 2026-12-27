@@ -2,18 +2,20 @@ use std::fs;
 
 use serde_json::json;
 use swarmoo_core::{
-    BotRole, ChatMessage, EngineKind, JrpgTheme, MemoryTier, ModelSlot, PRIORITY_WORKER, Project,
-    SafetyMode,
+    AssetLayer, BotRole, ChatMessage, EnforcedRunPolicy, EngineKind, JrpgTheme, MemoryTier,
+    ModelSlot, PRIORITY_WORKER, Project, ResolvedCapabilityBundle, ResolvedSkillEntry, RiskLane,
+    SafetyMode, SkillActivationMode,
 };
 use swarmoo_memory::{
-    HOT_TOKEN_BUDGET, HotContextInput, compile_hot_context, compile_hot_context_from_store,
-    estimate_tokens, search_cold, search_warm,
+    BundleHotMemoryInput, HOT_TOKEN_BUDGET, HotContextInput, compile_hot_context,
+    compile_hot_context_from_store, compile_hot_memory, estimate_tokens, search_cold, search_warm,
 };
 use swarmoo_store::{CostLedgerEntry, MemoryEntry, SwarmooStore, project_namespace};
 use tempfile::tempdir;
 
 #[tokio::test]
-async fn hot_tier_is_deterministic_capped_at_1500_tokens_and_excludes_raw_chat() {
+async fn hot_tier_is_deterministic_capped_at_2500_tokens_and_excludes_raw_chat() {
+    assert_eq!(HOT_TOKEN_BUDGET, 2_500);
     let input = HotContextInput {
         project_constraints: vec!["No SSH".into(), "Use SQLite WAL".into()],
         blackboard_pointers: vec!["project:p1/task/t1@v2".into()],
@@ -27,7 +29,7 @@ async fn hot_tier_is_deterministic_capped_at_1500_tokens_and_excludes_raw_chat()
     assert!(out1.contains("Role: Worker"));
     assert!(estimate_tokens(&out1) <= HOT_TOKEN_BUDGET);
 
-    // Oversized input must still stay strictly <= 1,500 tokens.
+    // Oversized input must still stay strictly <= 2,500 tokens.
     let huge = HotContextInput {
         project_constraints: (0..200)
             .map(|i| format!("constraint-{i}: keep every module small and strictly bounded"))
@@ -195,4 +197,84 @@ async fn cold_tier_recalls_bounded_snippets_from_chat_audit_and_transcripts() {
 
     // Empty / punctuation-only queries return empty without scanning everything.
     assert!(search_cold(&store, "p1", "   ***  ", 10, 80).unwrap().is_empty());
+}
+
+#[test]
+fn bundle_hot_memory_truncates_large_always_skills_without_starving_on_demand_index() {
+    let huge_always_body = (0..600)
+        .map(|i| format!("rule-{i}: always keep invariants verified before completion"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let bundle = ResolvedCapabilityBundle {
+        bundle_hash: "a".repeat(64),
+        prompt_id: "worker".into(),
+        prompt_version: 2,
+        prompt_layer: AssetLayer::Global,
+        prompt_body: "# Worker\nDeliver minimal tested slices.".into(),
+        always_skills: vec![ResolvedSkillEntry {
+            id: "huge-always".into(),
+            layer: AssetLayer::Project,
+            version: 1,
+            mode: SkillActivationMode::Always,
+            description: "Huge always-on playbook".into(),
+            stripped_body: huge_always_body,
+            root_dir: None,
+        }],
+        on_demand_skills: vec![
+            ResolvedSkillEntry {
+                id: "check-changed".into(),
+                layer: AssetLayer::Builtin,
+                version: 1,
+                mode: SkillActivationMode::OnDemand,
+                description: "Run scoped checks for changed files and dependent callers.".into(),
+                stripped_body: "unused body".into(),
+                root_dir: None,
+            },
+            ResolvedSkillEntry {
+                id: "deslop".into(),
+                layer: AssetLayer::Builtin,
+                version: 1,
+                mode: SkillActivationMode::OnDemand,
+                description: "Strip redundant comments, speculative abstractions, and dead code."
+                    .into(),
+                stripped_body: "unused body".into(),
+                root_dir: None,
+            },
+        ],
+        effective_lane: RiskLane::Standard,
+        ratchets: vec![],
+        policy: EnforcedRunPolicy {
+            model_slot: ModelSlot::Coder,
+            read_only: false,
+            allowed_swarmoo_tools: vec!["skill_list".into(), "skill_read".into()],
+        },
+    };
+
+    let compiled = compile_hot_memory(
+        &BundleHotMemoryInput {
+            bundle: &bundle,
+            assignment_lines: vec!["task: t-101 (lane=standard, scope=capabilities)".into()],
+            project_constraints: vec!["Zero store coupling in capabilities".into()],
+            blackboard_pointers: vec!["project:p1/spec/skills@v3".into()],
+        },
+        HOT_TOKEN_BUDGET,
+    );
+
+    assert!(estimate_tokens(&compiled) <= HOT_TOKEN_BUDGET);
+    assert!(compiled.contains("## Role Prompt"));
+    assert!(compiled.contains("Deliver minimal tested slices."));
+    assert!(compiled.contains("## Assignment & Project Constraints"));
+    assert!(compiled.contains("task: t-101"));
+    assert!(compiled.contains("Zero store coupling in capabilities"));
+    assert!(compiled.contains("call skill_read(skill_id=\"huge-always\") for full instructions"));
+    assert!(compiled.contains(
+        "- check-changed@v1: Run scoped checks for changed files and dependent callers. -> pull via skill_read(skill_id=\"check-changed\")"
+    ));
+    assert!(compiled.contains(
+        "- deslop@v1: Strip redundant comments, speculative abstractions, and dead code. -> pull via skill_read(skill_id=\"deslop\")"
+    ));
+    assert!(compiled.contains("project:p1/spec/skills@v3"));
+    assert!(!compiled.starts_with("---"));
+    assert!(!compiled.contains("default_mode:"));
 }

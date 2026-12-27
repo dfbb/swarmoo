@@ -2,7 +2,9 @@ mod rotation;
 
 use std::path::Path;
 
-use swarmoo_core::{MemoryTier, SearchHit};
+use swarmoo_core::{
+    DEFAULT_HOT_TOKEN_BUDGET, MemoryTier, ResolvedCapabilityBundle, SearchHit,
+};
 use swarmoo_store::{StoreError, SwarmooStore, project_namespace};
 use thiserror::Error;
 use walkdir::{DirEntry, WalkDir};
@@ -12,7 +14,10 @@ pub use crate::rotation::{
     build_handoff_md, evaluate_rotation, format_sub_session_summary,
 };
 
-pub const HOT_TOKEN_BUDGET: usize = 1_500;
+pub const HOT_TOKEN_BUDGET: usize = DEFAULT_HOT_TOKEN_BUDGET;
+pub const ON_DEMAND_RESERVE_TOKENS: usize = 250;
+pub const BLACKBOARD_MIN_RESERVE_TOKENS: usize = 100;
+const MAX_ON_DEMAND_DESC_CHARS: usize = 120;
 const MAX_REPO_FILE_BYTES: u64 = 512 * 1024;
 
 pub type Result<T> = std::result::Result<T, MemoryError>;
@@ -28,6 +33,14 @@ pub struct HotContextInput {
     pub project_constraints: Vec<String>,
     pub blackboard_pointers: Vec<String>,
     pub role_card: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleHotMemoryInput<'a> {
+    pub bundle: &'a ResolvedCapabilityBundle,
+    pub assignment_lines: Vec<String>,
+    pub project_constraints: Vec<String>,
+    pub blackboard_pointers: Vec<String>,
 }
 
 /// Deterministic conservative token estimator (1 token per non-ASCII char,
@@ -80,6 +93,157 @@ fn clamp_chars(text: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 5-priority token-budgeted Hot Memory compiler consuming a stripped `ResolvedCapabilityBundle`.
+/// Reserves a protected floor for the `on_demand` 1-line Skill index so large `Always` skills
+/// truncate cleanly without starving progressive-disclosure discovery.
+pub fn compile_hot_memory(input: &BundleHotMemoryInput<'_>, max_tokens: usize) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+
+    let mut out = String::new();
+
+    // 1. Active stripped Role Prompt (up to 45% of total budget).
+    let prompt_body = input.bundle.prompt_body.trim();
+    if !prompt_body.is_empty() {
+        let prompt_cap = (max_tokens * 45) / 100;
+        let header = "## Role Prompt\n";
+        let header_tokens = estimate_tokens(header);
+        if prompt_cap > header_tokens {
+            out.push_str(header);
+            let body_cap = prompt_cap - header_tokens;
+            out.push_str(&truncate_to_tokens(prompt_body, body_cap));
+        }
+    }
+
+    // 2. Assignment & Project Constraints (up to 20% of total budget).
+    let constraint_items: Vec<String> = input
+        .assignment_lines
+        .iter()
+        .chain(&input.project_constraints)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !constraint_items.is_empty() {
+        let constraints_cap = (max_tokens * 20) / 100;
+        let section_budget = estimate_tokens(&out)
+            .saturating_add(constraints_cap)
+            .min(max_tokens);
+        append_section(
+            &mut out,
+            "## Assignment & Project Constraints",
+            &constraint_items,
+            section_budget,
+        );
+    }
+
+    // Pre-compute reserved floor for Priority 4 (on_demand index) and Priority 5 (Blackboard).
+    let on_demand_lines: Vec<String> = input
+        .bundle
+        .on_demand_skills
+        .iter()
+        .map(|s| {
+            let desc = clamp_chars(&one_line(&s.description), MAX_ON_DEMAND_DESC_CHARS);
+            format!(
+                "- {}@v{}: {} -> pull via skill_read(skill_id=\"{}\")",
+                s.id, s.version, desc, s.id
+            )
+        })
+        .collect();
+    let on_demand_header = "## Available On-Demand Skills (Progressive Disclosure)";
+    let on_demand_preview = if on_demand_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{on_demand_header}\n{}", on_demand_lines.join("\n"))
+    };
+    let on_demand_reserve = if on_demand_lines.is_empty() {
+        0
+    } else {
+        estimate_tokens(&on_demand_preview).min(ON_DEMAND_RESERVE_TOKENS)
+    };
+
+    let bb_items: Vec<String> = input
+        .blackboard_pointers
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let bb_reserve = if bb_items.is_empty() {
+        0
+    } else {
+        BLACKBOARD_MIN_RESERVE_TOKENS.min(max_tokens)
+    };
+
+    // 3. Always Skill bodies (capped so on_demand index and Blackboard keep their reserved floor).
+    let always_ceiling = max_tokens
+        .saturating_sub(on_demand_reserve)
+        .saturating_sub(bb_reserve);
+    if !input.bundle.always_skills.is_empty() {
+        let prefix = if out.is_empty() { "" } else { "\n\n" };
+        let section_header = format!("{prefix}## Active Skills (Always)");
+        if estimate_tokens(&out) + estimate_tokens(&section_header) < always_ceiling {
+            out.push_str(&section_header);
+            for skill in &input.bundle.always_skills {
+                let body = skill.stripped_body.trim();
+                let skill_header = format!("\n\n### Skill: {}@v{}\n", skill.id, skill.version);
+                let used = estimate_tokens(&out);
+                if used >= always_ceiling {
+                    break;
+                }
+                let rem = always_ceiling - used;
+                let header_tokens = estimate_tokens(&skill_header);
+                if header_tokens >= rem {
+                    break;
+                }
+                out.push_str(&skill_header);
+                let body_rem = rem - header_tokens;
+                if estimate_tokens(body) <= body_rem {
+                    out.push_str(body);
+                } else {
+                    let marker = format!(
+                        "\n...[truncated to fit Hot Memory; call skill_read(skill_id=\"{}\") for full instructions]",
+                        skill.id
+                    );
+                    let marker_tokens = estimate_tokens(&marker);
+                    if body_rem > marker_tokens {
+                        out.push_str(&truncate_to_tokens(body, body_rem - marker_tokens));
+                        out.push_str(&marker);
+                    } else {
+                        out.push_str(&truncate_to_tokens(&marker, body_rem));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. On-Demand 1-line Skill index (protected by on_demand_reserve).
+    if !on_demand_lines.is_empty() {
+        let on_demand_ceiling = max_tokens.saturating_sub(bb_reserve);
+        let prefix = if out.is_empty() { "" } else { "\n\n" };
+        let header = format!("{prefix}{on_demand_header}");
+        if estimate_tokens(&out) + estimate_tokens(&header) < on_demand_ceiling {
+            out.push_str(&header);
+            for line in &on_demand_lines {
+                let entry = format!("\n{line}");
+                if estimate_tokens(&out) + estimate_tokens(&entry) > on_demand_ceiling {
+                    break;
+                }
+                out.push_str(&entry);
+            }
+        }
+    }
+
+    // 5. Active Blackboard Pointers filling remaining budget up to max_tokens.
+    append_section(&mut out, "## Active Blackboard Pointers", &bb_items, max_tokens);
+
+    truncate_to_tokens(&out, max_tokens)
 }
 
 /// Deterministically compiles Project hard constraints, active Blackboard key
@@ -136,13 +300,10 @@ fn append_section(out: &mut String, title: &str, items: &[String], budget: usize
     }
 }
 
-/// Reads Project constraints and active Blackboard key pointers (never raw chat)
-/// from `store` and compiles them strictly within `HOT_TOKEN_BUDGET`.
-pub fn compile_hot_context_from_store(
+fn load_store_hot_inputs(
     store: &SwarmooStore,
     project_id: &str,
-    role_card: &str,
-) -> Result<String> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let project_constraints = store
         .get_project(project_id)?
         .and_then(|p| {
@@ -163,6 +324,17 @@ pub fn compile_hot_context_from_store(
         .map(|entry| format!("{ns}/{}@v{}", entry.key, entry.version))
         .collect();
 
+    Ok((project_constraints, blackboard_pointers))
+}
+
+/// Reads Project constraints and active Blackboard key pointers (never raw chat)
+/// from `store` and compiles them strictly within `HOT_TOKEN_BUDGET`.
+pub fn compile_hot_context_from_store(
+    store: &SwarmooStore,
+    project_id: &str,
+    role_card: &str,
+) -> Result<String> {
+    let (project_constraints, blackboard_pointers) = load_store_hot_inputs(store, project_id)?;
     Ok(compile_hot_context(
         &HotContextInput {
             project_constraints,
@@ -170,6 +342,26 @@ pub fn compile_hot_context_from_store(
             role_card: role_card.to_owned(),
         },
         HOT_TOKEN_BUDGET,
+    ))
+}
+
+/// Compiles a 5-priority Hot Memory snapshot from `store` and a resolved capability bundle.
+pub fn compile_hot_memory_from_store(
+    store: &SwarmooStore,
+    project_id: &str,
+    bundle: &ResolvedCapabilityBundle,
+    assignment_lines: Vec<String>,
+    max_tokens: usize,
+) -> Result<String> {
+    let (project_constraints, blackboard_pointers) = load_store_hot_inputs(store, project_id)?;
+    Ok(compile_hot_memory(
+        &BundleHotMemoryInput {
+            bundle,
+            assignment_lines,
+            project_constraints,
+            blackboard_pointers,
+        },
+        max_tokens,
     ))
 }
 

@@ -6,9 +6,10 @@ use serde_json::json;
 use swarmoo_core::{
     BlackboardTask, Bot, BotRole, BotState, ChatMessage, EngineKind, InboxCategory, InboxItem,
     InboxScope, InboxStatus, JrpgTheme, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN,
-    PRIORITY_WORKER, PowCommandResult, PowEvidence, Project, SafetyMode, TaskStatus,
+    PRIORITY_WORKER, PowCommandResult, PowEvidence, Project, RiskLane, SafetyMode,
+    TaskExecutionMode, TaskStatus,
 };
-use swarmoo_store::SwarmooStore;
+use swarmoo_store::{SCHEMA_VERSION, SwarmooStore};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -43,12 +44,26 @@ async fn opening_db_creates_all_nine_locked_tables_with_wal_and_key_columns() {
         "memory_entries",
         "memory_fts",
         "cost_ledger",
+        "worker_runs",
+        "scope_leases",
+        "capability_bindings",
+        "skill_script_trust",
+        "skill_telemetry",
     ] {
         assert!(
             tables.iter().any(|t| t == required),
             "missing table {required}, found: {tables:?}"
         );
     }
+    assert!(
+        !tables.iter().any(|t| t == "capability_fts"),
+        "capability_fts must not exist in v2 schema"
+    );
+    let user_version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, SCHEMA_VERSION);
+    assert_eq!(user_version, 2);
 
     let columns = |table: &str| -> Vec<(String, i64)> {
         let mut s = conn
@@ -69,8 +84,13 @@ async fn opening_db_creates_all_nine_locked_tables_with_wal_and_key_columns() {
     assert!(bot_cols.iter().any(|(n, _)| n == "mcp_enabled"));
 
     let task_cols = columns("blackboard_tasks");
-    assert!(task_cols.iter().any(|(n, _)| n == "reviewer_bot_id"));
+    assert!(!task_cols.iter().any(|(n, _)| n == "reviewer_bot_id"));
     assert!(task_cols.iter().any(|(n, _)| n == "pow_evidence_json"));
+    assert!(task_cols.iter().any(|(n, _)| n == "lane"));
+    assert!(task_cols.iter().any(|(n, _)| n == "execution_mode"));
+    assert!(task_cols.iter().any(|(n, _)| n == "scope"));
+    assert!(task_cols.iter().any(|(n, _)| n == "ratchet_attempts"));
+    assert!(task_cols.iter().any(|(n, _)| n == "review_reports_json"));
 }
 
 #[tokio::test]
@@ -174,20 +194,36 @@ async fn crud_round_trips_all_core_entities() {
         }],
         diff_stat: "1 file changed".into(),
         notes: None,
+        ratchets: vec![],
     };
     let task = BlackboardTask {
         id: "task-1".into(),
         project_id: "proj-1".into(),
         swarm_id: Some("swarm-1".into()),
         title: "Implement store".into(),
+        description: "v2 task".into(),
         deps: vec!["task-0".into()],
+        lane: RiskLane::Standard,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "store".into(),
+        write_allowlist: vec!["crates/swarmoo-store/**".into()],
+        scenarios: vec!["feature-standard".into()],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
         assignee_bot_id: Some("bot-1".into()),
-        reviewer_bot_id: Some("bot-rev".into()),
         branch: Some("feat/store".into()),
         status: TaskStatus::ReadyForReview,
         pow_status: Some("passed".into()),
         pow_evidence_json: Some(serde_json::to_string(&pow).unwrap()),
         review_rounds: 1,
+        ratchet_attempts: 0,
+        review_reports: vec![],
     };
     store.upsert_task(task.clone()).await.unwrap();
     assert_eq!(store.get_task("task-1").unwrap(), Some(task));

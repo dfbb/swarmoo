@@ -12,6 +12,8 @@ pub enum AdapterError {
     Io(#[from] io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("engine {0:?} does not support headless worker execution")]
+    UnsupportedHeadlessEngine(EngineKind),
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +41,7 @@ pub struct ProfileSpec {
 pub struct CliCapabilities {
     pub effective_mcp: bool,
     pub native_hot_memory: bool,
+    pub supports_headless: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +59,7 @@ pub fn is_bare_profile_default(role: BotRole) -> bool {
     role.default_bare_profile()
 }
 
-fn is_concrete_model(model: Option<&str>) -> Option<&str> {
+pub(crate) fn is_concrete_model(model: Option<&str>) -> Option<&str> {
     let raw = model?.trim();
     if raw.is_empty() {
         return None;
@@ -76,7 +79,7 @@ fn is_concrete_model(model: Option<&str>) -> Option<&str> {
     Some(raw)
 }
 
-fn is_concrete_effort(effort: Option<&str>) -> Option<&str> {
+pub(crate) fn is_concrete_effort(effort: Option<&str>) -> Option<&str> {
     let raw = effort?.trim();
     if raw.is_empty() {
         return None;
@@ -187,7 +190,7 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
                 // which triggers Plan Mode file-writes and blocks MCP task_review/inbox_send).
                 args.push("--allowedTools".into());
                 args.push(if spec.mcp_enabled {
-                    "Read,Glob,Grep,mcp__swarmoo__project_list,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into()
+                    "Read,Glob,Grep,mcp__swarmoo__skill_list,mcp__swarmoo__skill_read,mcp__swarmoo__project_list,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review".into()
                 } else {
                     "Read,Glob,Grep".into()
                 });
@@ -221,6 +224,7 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
             capabilities = CliCapabilities {
                 effective_mcp: spec.mcp_enabled && mcp_config_path.is_some(),
                 native_hot_memory: true,
+                supports_headless: true,
             };
             "claude".to_string()
         }
@@ -301,6 +305,7 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
             capabilities = CliCapabilities {
                 effective_mcp: spec.mcp_enabled,
                 native_hot_memory: true,
+                supports_headless: true,
             };
             "codex".to_string()
         }
@@ -332,8 +337,13 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
             }
             if let Some(pdir) = &profile_dir {
                 // Trust and add profile_dir in all modes so reading hot_context.md never prompts.
-                let settings_path =
-                    write_agy_settings(pdir, &spec.worktree_path, &spec.swarmoo_exe, spec.read_only)?;
+                let settings_path = write_agy_settings(
+                    pdir,
+                    &spec.worktree_path,
+                    &[],
+                    &spec.swarmoo_exe,
+                    spec.read_only,
+                )?;
                 args.push("--settings".into());
                 args.push(settings_path.to_string_lossy().into_owned());
                 args.push("--add-dir".into());
@@ -350,6 +360,11 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
                 args.push("--effort".into());
                 args.push(effort.to_string());
             }
+            capabilities = CliCapabilities {
+                effective_mcp: false,
+                native_hot_memory: false,
+                supports_headless: true,
+            };
             "agy".to_string()
         }
         EngineKind::OpenCode | EngineKind::Pi | EngineKind::DshTui => {
@@ -401,7 +416,7 @@ pub fn build_launch_plan(spec: &ProfileSpec) -> Result<LaunchPlan, AdapterError>
     })
 }
 
-fn toml_quote(s: &str) -> String {
+pub(crate) fn toml_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -419,22 +434,26 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
-fn write_claude_settings(profile_dir: &Path) -> Result<PathBuf, AdapterError> {
+pub(crate) fn write_claude_settings(profile_dir: &Path) -> Result<PathBuf, AdapterError> {
     let path = profile_dir.join("claude_settings.json");
     let body = json!({ "disableAllHooks": true });
     fs::write(&path, serde_json::to_string_pretty(&body)?)?;
     Ok(path)
 }
 
-fn write_agy_settings(
+pub(crate) fn write_agy_settings(
     profile_dir: &Path,
     worktree_path: &Path,
+    extra_read_dirs: &[PathBuf],
     swarmoo_exe: &Path,
     read_only: bool,
 ) -> Result<PathBuf, AdapterError> {
     let path = profile_dir.join("agy_settings.json");
     let mut trusted = Vec::new();
-    for dir in [worktree_path, profile_dir] {
+    for dir in [worktree_path, profile_dir]
+        .into_iter()
+        .chain(extra_read_dirs.iter().map(PathBuf::as_path))
+    {
         let raw = dir.to_string_lossy().into_owned();
         if !trusted.contains(&raw) {
             trusted.push(raw);
@@ -447,21 +466,60 @@ fn write_agy_settings(
         }
     }
     let allow: Vec<String> = if read_only {
-        [
-            "command(swarmoo project list)",
-            "command(swarmoo bb get)",
-            "command(swarmoo bb search)",
-            "command(swarmoo inbox)",
-            "command(swarmoo chat)",
-            "command(swarmoo msg)",
-            "command(swarmoo bot list)",
-            "command(swarmoo task list)",
-            "command(swarmoo task review)",
-            "command(swarmoo status)",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect()
+        const RO_SUBCOMMANDS: &[&str] = &[
+            "--help",
+            "project list",
+            "bot list",
+            "task --help",
+            "task list",
+            "task review",
+            "bb --help",
+            "bb get",
+            "bb list",
+            "bb search",
+            "inbox list",
+            "inbox send",
+            "inbox ack",
+            "chat list",
+            "chat post",
+            "msg",
+            "skill --help",
+            "skill list",
+            "skill read",
+            "status",
+        ];
+        const RO_INSPECT_COMMANDS: &[&str] = &[
+            "git status",
+            "git diff",
+            "git log",
+            "git show",
+            "git ls-files",
+            "ls",
+            "cat",
+            "head",
+            "tail",
+            "wc",
+            "grep",
+            "rg",
+        ];
+        let exe = swarmoo_exe.to_string_lossy();
+        let mut entries: Vec<String> = RO_SUBCOMMANDS
+            .iter()
+            .map(|sub| format!("command(swarmoo {sub})"))
+            .collect();
+        if !exe.is_empty() && exe != "swarmoo" {
+            entries.extend(
+                RO_SUBCOMMANDS
+                    .iter()
+                    .map(|sub| format!("command({exe} {sub})")),
+            );
+        }
+        entries.extend(
+            RO_INSPECT_COMMANDS
+                .iter()
+                .map(|cmd| format!("command({cmd})")),
+        );
+        entries
     } else {
         vec![
             "command(swarmoo)".into(),
@@ -476,7 +534,7 @@ fn write_agy_settings(
     Ok(path)
 }
 
-fn write_mcp_config(
+pub(crate) fn write_mcp_config(
     profile_dir: &Path,
     enabled: bool,
     swarmoo_exe: &Path,

@@ -1,8 +1,10 @@
 mod blackboard;
+mod capabilities;
 mod codec;
 mod error;
 mod queue;
 mod records;
+mod scheduler_store;
 mod schema;
 mod writer;
 
@@ -14,18 +16,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue};
 use swarmoo_core::{
-    BlackboardEntry, BlackboardTask, Bot, BotState, ChatMessage, InboxItem, InboxStatus,
-    LedgerBucket, LedgerSummary, MemoryTier, Project, ScheduledEvent, SearchHit,
+    AssetLayer, BlackboardEntry, BlackboardTask, Bot, BotState, CapabilityBinding, ChatMessage,
+    InboxItem, InboxStatus, LedgerBucket, LedgerSummary, MemoryTier, Project, ReviewReport,
+    RiskLane, ScheduledEvent, ScopeLeaseRecord, SearchHit, SkillScriptTrust, SkillTelemetryRecord,
+    TaskStatus, WorkerRunRecord, WorkerRunStatus,
 };
 
 pub use crate::blackboard::{
     CasResult, bot_namespace, issue_canonical_swarm_id, issue_canonical_task_id, issue_swarm_key,
     issue_task_key, project_namespace, swarm_namespace, validate_namespace,
 };
+pub use crate::capabilities::SkillScriptTrustRecord;
 use crate::codec::{enum_to_str, opt_str_to_enum, str_to_enum};
 pub use crate::error::{Result, StoreError};
 pub use crate::queue::{EnqueueResult, EventNew};
 pub use crate::records::{CostLedgerEntry, LedgerReport, MemoryEntry, UsageTotals, escape_fts5_query};
+pub use crate::scheduler_store::ReconcileReport;
+pub use crate::schema::SCHEMA_VERSION;
 use crate::writer::{GroupCommitWriter, row_to_event, row_to_inbox_item};
 
 const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -52,14 +59,25 @@ impl SwarmooStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        let writer_conn = Connection::open(&db_path)?;
+        let mut writer_conn = Connection::open(&db_path)?;
         let version: i32 = writer_conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if version == schema::SCHEMA_VERSION {
-            writer_conn.execute_batch(schema::WRITER_PRAGMA_SQL)?;
-        } else {
-            writer_conn.execute_batch(schema::INIT_SQL)?;
+        match version {
+            0 => {
+                let has_tasks: i64 = writer_conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'blackboard_tasks'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_tasks > 0 {
+                    schema::migrate_v1_to_v2(&mut writer_conn)?;
+                } else {
+                    writer_conn.execute_batch(schema::INIT_SQL)?;
+                }
+            }
+            1 => schema::migrate_v1_to_v2(&mut writer_conn)?,
+            _ => writer_conn.execute_batch(schema::WRITER_PRAGMA_SQL)?,
         }
 
         let mut readers = Vec::with_capacity(reader_count);
@@ -783,49 +801,220 @@ impl SwarmooStore {
 
     pub async fn upsert_task(&self, task: BlackboardTask) -> Result<()> {
         self.writer
-            .write(move |tx| writer::upsert_task(tx, &task))
+            .write(move |tx| scheduler_store::upsert_task(tx, &task))
+            .await
+    }
+
+    pub async fn update_task_progress(
+        &self,
+        task_id: &str,
+        status: TaskStatus,
+        review_rounds: u32,
+        ratchet_attempts: u32,
+        review_reports: Vec<ReviewReport>,
+        winner_run_id: Option<String>,
+    ) -> Result<()> {
+        let task_id = task_id.to_owned();
+        self.writer
+            .write(move |tx| {
+                scheduler_store::update_task_progress(
+                    tx,
+                    &task_id,
+                    status,
+                    review_rounds,
+                    ratchet_attempts,
+                    &review_reports,
+                    winner_run_id.as_deref(),
+                )
+            })
             .await
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<BlackboardTask>> {
         let conn = self.reader();
-        conn.query_row(
-            "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
-                    reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
-             FROM blackboard_tasks WHERE id = ?1",
-            params![id],
-            row_to_task,
-        )
-        .optional()
-        .map_err(StoreError::from)
-        .and_then(|opt| opt.transpose())
+        scheduler_store::get_task(&conn, id)
     }
 
     pub fn list_tasks(&self, project_id: Option<&str>) -> Result<Vec<BlackboardTask>> {
+        self.list_tasks_filtered(project_id, None, None, None, None)
+    }
+
+    pub fn list_tasks_filtered(
+        &self,
+        project_id: Option<&str>,
+        status: Option<TaskStatus>,
+        lane: Option<RiskLane>,
+        task_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BlackboardTask>> {
         let conn = self.reader();
-        let mut out = Vec::new();
-        if let Some(pid) = project_id {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
-                        reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
-                 FROM blackboard_tasks WHERE project_id = ?1
-                 ORDER BY CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC, rowid DESC",
-            )?;
-            for row in stmt.query_map(params![pid], row_to_task)? {
-                out.push(row??);
-            }
-        } else {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, project_id, swarm_id, title, deps_json, assignee_bot_id,
-                        reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
-                 FROM blackboard_tasks
-                 ORDER BY CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC, rowid DESC",
-            )?;
-            for row in stmt.query_map([], row_to_task)? {
-                out.push(row??);
-            }
-        }
-        Ok(out)
+        scheduler_store::list_tasks_filtered(&conn, project_id, status, lane, task_id, limit)
+    }
+
+    pub async fn upsert_worker_run(&self, run: WorkerRunRecord) -> Result<()> {
+        self.writer
+            .write(move |tx| scheduler_store::upsert_worker_run(tx, &run))
+            .await
+    }
+
+    pub fn get_worker_run(&self, run_id: &str) -> Result<Option<WorkerRunRecord>> {
+        let conn = self.reader();
+        scheduler_store::get_worker_run(&conn, run_id)
+    }
+
+    pub fn list_worker_runs(
+        &self,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        status: Option<WorkerRunStatus>,
+        limit: Option<usize>,
+    ) -> Result<Vec<WorkerRunRecord>> {
+        let conn = self.reader();
+        scheduler_store::list_worker_runs(&conn, project_id, task_id, status, limit)
+    }
+
+    pub async fn acquire_scope_lease(&self, lease: ScopeLeaseRecord) -> Result<()> {
+        self.writer
+            .write(move |tx| scheduler_store::acquire_scope_lease(tx, &lease))
+            .await
+    }
+
+    pub async fn release_scope_lease(&self, task_id: &str) -> Result<bool> {
+        let task_id = task_id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| scheduler_store::release_scope_lease(tx, &task_id))
+            .await?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_scope_lease_by_task(&self, task_id: &str) -> Result<Option<ScopeLeaseRecord>> {
+        let conn = self.reader();
+        scheduler_store::get_scope_lease_by_task(&conn, task_id)
+    }
+
+    pub fn list_scope_leases(&self, project_id: Option<&str>) -> Result<Vec<ScopeLeaseRecord>> {
+        let conn = self.reader();
+        scheduler_store::list_scope_leases(&conn, project_id)
+    }
+
+    pub async fn reconcile_crashed_runs_and_leases(
+        &self,
+        finished_at: i64,
+    ) -> Result<ReconcileReport> {
+        self.writer
+            .write(move |tx| scheduler_store::reconcile_crashed_runs_and_leases(tx, finished_at))
+            .await
+    }
+
+    pub async fn upsert_capability_binding(
+        &self,
+        binding: CapabilityBinding,
+    ) -> Result<CapabilityBinding> {
+        self.writer
+            .write(move |tx| capabilities::upsert_binding(tx, &binding))
+            .await
+    }
+
+    pub async fn delete_capability_binding(&self, binding_id: &str) -> Result<bool> {
+        let binding_id = binding_id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| capabilities::delete_binding(tx, &binding_id))
+            .await?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_capability_bindings(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<CapabilityBinding>> {
+        let conn = self.reader();
+        capabilities::list_bindings(&conn, project_id)
+    }
+
+    pub async fn set_skill_script_trust(
+        &self,
+        skill_id: &str,
+        layer: AssetLayer,
+        scripts_tree_sha256: &str,
+        trusted: bool,
+        updated_by: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let skill_id = skill_id.to_owned();
+        let digest = scripts_tree_sha256.to_owned();
+        let updated_by = updated_by.to_owned();
+        self.writer
+            .write(move |tx| {
+                capabilities::set_script_trust(
+                    tx,
+                    &skill_id,
+                    layer,
+                    &digest,
+                    trusted,
+                    &updated_by,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub fn get_skill_script_trust(
+        &self,
+        skill_id: &str,
+        layer: AssetLayer,
+    ) -> Result<Option<SkillScriptTrustRecord>> {
+        let conn = self.reader();
+        capabilities::get_script_trust(&conn, skill_id, layer)
+    }
+
+    pub fn list_skill_script_trust(&self) -> Result<Vec<SkillScriptTrustRecord>> {
+        let conn = self.reader();
+        capabilities::list_script_trust(&conn)
+    }
+
+    pub fn effective_skill_script_trust(
+        &self,
+        skill_id: &str,
+        layer: AssetLayer,
+        current_scripts_tree_sha256: &str,
+    ) -> Result<SkillScriptTrust> {
+        let conn = self.reader();
+        capabilities::effective_script_trust(
+            &conn,
+            skill_id,
+            layer,
+            current_scripts_tree_sha256,
+        )
+    }
+
+    pub async fn record_skill_hit(
+        &self,
+        skill_id: &str,
+        caller_id: Option<String>,
+        used_at: i64,
+    ) -> Result<SkillTelemetryRecord> {
+        let skill_id = skill_id.to_owned();
+        self.writer
+            .write(move |tx| {
+                capabilities::record_skill_hit(tx, &skill_id, caller_id.as_deref(), used_at)
+            })
+            .await
+    }
+
+    pub fn get_skill_telemetry(&self, skill_id: &str) -> Result<Option<SkillTelemetryRecord>> {
+        let conn = self.reader();
+        capabilities::get_skill_telemetry(&conn, skill_id)
+    }
+
+    pub fn list_skill_telemetry(
+        &self,
+        skill_id: Option<&str>,
+        caller_id: Option<&str>,
+    ) -> Result<Vec<SkillTelemetryRecord>> {
+        let conn = self.reader();
+        capabilities::list_skill_telemetry(&conn, skill_id, caller_id)
     }
 }
 
@@ -986,35 +1175,4 @@ fn row_to_blackboard_entry(r: &Row<'_>) -> rusqlite::Result<BlackboardEntry> {
         updated_by: r.get(4)?,
         updated_at: r.get(5)?,
     })
-}
-
-fn row_to_task(r: &Row<'_>) -> rusqlite::Result<Result<BlackboardTask>> {
-    let id: String = r.get(0)?;
-    let project_id: String = r.get(1)?;
-    let swarm_id: Option<String> = r.get(2)?;
-    let title: String = r.get(3)?;
-    let deps_json: String = r.get(4)?;
-    let assignee_bot_id: Option<String> = r.get(5)?;
-    let reviewer_bot_id: Option<String> = r.get(6)?;
-    let branch: Option<String> = r.get(7)?;
-    let status: String = r.get(8)?;
-    let pow_status: Option<String> = r.get(9)?;
-    let pow_evidence_json: Option<String> = r.get(10)?;
-    let review_rounds: i64 = r.get(11)?;
-    Ok((|| {
-        Ok(BlackboardTask {
-            id,
-            project_id,
-            swarm_id,
-            title,
-            deps: serde_json::from_str(&deps_json)?,
-            assignee_bot_id,
-            reviewer_bot_id,
-            branch,
-            status: str_to_enum(&status)?,
-            pow_status,
-            pow_evidence_json,
-            review_rounds: review_rounds.max(0) as u32,
-        })
-    })())
 }

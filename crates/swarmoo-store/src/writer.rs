@@ -4,7 +4,7 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use swarmoo_core::{
-    BlackboardEntry, BlackboardTask, Bot, BotState, ChatMessage, EventStatus, InboxItem, Project,
+    BlackboardEntry, Bot, BotState, ChatMessage, EventStatus, InboxItem, Project,
     ScheduledEvent,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -439,6 +439,9 @@ pub(crate) fn delete_project(tx: &Transaction<'_>, id: &str) -> Result<usize> {
     tx.execute("DELETE FROM chat_messages WHERE project_id = ?1", params![id])?;
     tx.execute("DELETE FROM inbox_items WHERE project_id = ?1", params![id])?;
     tx.execute("DELETE FROM blackboard_tasks WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM worker_runs WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM scope_leases WHERE project_id = ?1", params![id])?;
+    tx.execute("DELETE FROM capability_bindings WHERE project_id = ?1", params![id])?;
     tx.execute("DELETE FROM memory_entries WHERE project_id = ?1", params![id])?;
     tx.execute("DELETE FROM cost_ledger WHERE project_id = ?1", params![id])?;
     let changed = tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
@@ -608,42 +611,6 @@ pub(crate) fn upsert_memory_entry(tx: &Transaction<'_>, entry: &MemoryEntry) -> 
 pub(crate) fn delete_memory_entry(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM memory_entries WHERE id = ?1", params![id])?;
     tx.execute("DELETE FROM memory_fts WHERE entry_id = ?1", params![id])?;
-    Ok(())
-}
-
-pub(crate) fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()> {
-    tx.execute(
-        "INSERT INTO blackboard_tasks (
-            id, project_id, swarm_id, title, deps_json, assignee_bot_id,
-            reviewer_bot_id, branch, status, pow_status, pow_evidence_json, review_rounds
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-        ON CONFLICT(id) DO UPDATE SET
-            project_id = excluded.project_id,
-            swarm_id = excluded.swarm_id,
-            title = excluded.title,
-            deps_json = excluded.deps_json,
-            assignee_bot_id = excluded.assignee_bot_id,
-            reviewer_bot_id = excluded.reviewer_bot_id,
-            branch = excluded.branch,
-            status = excluded.status,
-            pow_status = excluded.pow_status,
-            pow_evidence_json = excluded.pow_evidence_json,
-            review_rounds = excluded.review_rounds",
-        params![
-            t.id,
-            t.project_id,
-            t.swarm_id,
-            t.title,
-            serde_json::to_string(&t.deps)?,
-            t.assignee_bot_id,
-            t.reviewer_bot_id,
-            t.branch,
-            enum_to_str(&t.status)?,
-            t.pow_status,
-            t.pow_evidence_json,
-            i64::from(t.review_rounds),
-        ],
-    )?;
     Ok(())
 }
 

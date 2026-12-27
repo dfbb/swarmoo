@@ -2,10 +2,13 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use swarmoo_core::{
-    BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage,
-    ConfigPatch, EngineKind, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent,
-    IpcRequest, IpcResponse, JrpgTheme, Locale, ModelSlot, PowEvidence, Project, ProjectSpec,
-    PromptRecord, SafetyMode, SearchHit, TaskSpec, TaskStatus, WorkspaceSnapshot, i18n,
+    AssetLayer, BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState,
+    CapabilityAsset, CapabilityBinding, CapabilityKind, CapabilityPreviewResult,
+    CapabilitySummary, CapabilityVersionRecord, ChatMessage, ConfigPatch, EngineKind,
+    FindingAdjudication, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent, IpcRequest,
+    IpcResponse, JrpgTheme, Locale, ModelSlot, PowEvidence, Project, ProjectSpec, ReviewFinding,
+    RiskLane, SafetyMode, SearchHit, SkillActivationMode, TaskExecutionMode, TaskSpec, TaskStatus,
+    VersionPin, WorkspaceSnapshot, i18n,
 };
 
 use crate::assets::BubbleKind;
@@ -41,20 +44,59 @@ impl NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSubTab {
     General,
-    Prompts,
+    Capabilities,
     Quota,
     Remote,
 }
 
 impl SettingsSubTab {
-    pub const ALL: [Self; 4] = [Self::General, Self::Prompts, Self::Quota, Self::Remote];
+    pub const ALL: [Self; 4] = [Self::General, Self::Capabilities, Self::Quota, Self::Remote];
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::General => "settings.general",
-            Self::Prompts => "nav.prompts",
+            Self::Capabilities => "nav.capabilities",
             Self::Quota => "nav.quota",
             Self::Remote => "nav.remote",
+        }
+    }
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Capabilities, Locale::En) => "Capabilities",
+            (Self::Capabilities, Locale::Zh) => "能力库",
+            _ => i18n::t(locale, self.i18n_key()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CapabilitiesSubTab {
+    #[default]
+    Skills,
+    Prompts,
+    Scenarios,
+}
+
+impl CapabilitiesSubTab {
+    pub const ALL: [Self; 3] = [Self::Skills, Self::Prompts, Self::Scenarios];
+
+    pub const fn kind(self) -> CapabilityKind {
+        match self {
+            Self::Skills => CapabilityKind::Skill,
+            Self::Prompts => CapabilityKind::Prompt,
+            Self::Scenarios => CapabilityKind::Scenario,
+        }
+    }
+
+    pub const fn label(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Skills, Locale::En) => "Skills",
+            (Self::Skills, Locale::Zh) => "技能",
+            (Self::Prompts, Locale::En) => "Prompts",
+            (Self::Prompts, Locale::Zh) => "提示词",
+            (Self::Scenarios, Locale::En) => "Scenarios",
+            (Self::Scenarios, Locale::Zh) => "场景模板",
         }
     }
 }
@@ -69,8 +111,11 @@ pub enum CloseAction {
 pub struct KanbanColumns<'a> {
     pub pending: Vec<&'a BlackboardTask>,
     pub in_progress: Vec<&'a BlackboardTask>,
+    pub ratcheting: Vec<&'a BlackboardTask>,
     pub ready_for_review: Vec<&'a BlackboardTask>,
+    pub reviewing: Vec<&'a BlackboardTask>,
     pub rework: Vec<&'a BlackboardTask>,
+    pub race_judging: Vec<&'a BlackboardTask>,
     pub done: Vec<&'a BlackboardTask>,
     pub blocked: Vec<&'a BlackboardTask>,
     pub escalated: Vec<&'a BlackboardTask>,
@@ -82,6 +127,7 @@ pub struct FormDrafts {
     pub proj_repo: String,
     pub proj_theme: Option<JrpgTheme>,
     pub proj_safety: Option<SafetyMode>,
+    pub proj_spawn_admin: bool,
     pub template_path: String,
     pub template_repo: String,
     pub bot_nickname: String,
@@ -95,20 +141,41 @@ pub struct FormDrafts {
     pub channel_input: String,
     pub inbox_note: String,
     pub task_title: String,
+    pub task_description: String,
+    pub task_lane: RiskLane,
+    pub task_execution_mode: TaskExecutionMode,
+    pub task_scope: String,
+    pub task_write_allowlist: String,
+    pub task_spec_key: String,
+    pub task_deps: String,
+    pub task_scenarios: String,
     pub pow_cmd: String,
     pub pow_summary: String,
     pub pow_diff: String,
     pub review_findings: String,
+    pub review_blocker_file: String,
+    pub review_blocker_line: String,
+    pub adjudication_note: String,
     pub bb_subtab: u8,
     pub bb_namespace: String,
     pub bb_key: String,
     pub bb_version: String,
     pub bb_value: String,
     pub bb_search_query: String,
-    pub prompt_role: String,
-    pub prompt_content: String,
-    pub prompt_zip_path: String,
-    pub prompt_backup_name: String,
+    pub cap_query: String,
+    pub cap_layer_filter: Option<AssetLayer>,
+    pub cap_selected_id: String,
+    pub cap_selected_layer: AssetLayer,
+    pub cap_editor_content: String,
+    pub cap_save_note: String,
+    pub cap_import_dir: String,
+    pub cap_skill_file_tab: u8,
+    pub cap_rollback_version: String,
+    pub bind_prompt_override: String,
+    pub bind_scenario_input: String,
+    pub bind_skill_id: String,
+    pub bind_skill_mode: SkillActivationMode,
+    pub bind_skill_version: String,
     pub remote_password: String,
     pub api_base_url: String,
     pub api_model: String,
@@ -127,6 +194,7 @@ impl Default for FormDrafts {
             proj_repo: String::new(),
             proj_theme: None,
             proj_safety: None,
+            proj_spawn_admin: false,
             template_path: String::new(),
             template_repo: String::new(),
             bot_nickname: String::new(),
@@ -140,20 +208,41 @@ impl Default for FormDrafts {
             channel_input: String::new(),
             inbox_note: String::new(),
             task_title: String::new(),
+            task_description: String::new(),
+            task_lane: RiskLane::Standard,
+            task_execution_mode: TaskExecutionMode::Single,
+            task_scope: String::new(),
+            task_write_allowlist: String::new(),
+            task_spec_key: String::new(),
+            task_deps: String::new(),
+            task_scenarios: String::new(),
             pow_cmd: "cargo test".into(),
             pow_summary: String::new(),
             pow_diff: String::new(),
             review_findings: String::new(),
+            review_blocker_file: String::new(),
+            review_blocker_line: "1".into(),
+            adjudication_note: String::new(),
             bb_subtab: 0,
             bb_namespace: "project:default".into(),
             bb_key: String::new(),
             bb_version: "0".into(),
             bb_value: "{}".into(),
             bb_search_query: String::new(),
-            prompt_role: "worker".into(),
-            prompt_content: String::new(),
-            prompt_zip_path: String::new(),
-            prompt_backup_name: String::new(),
+            cap_query: String::new(),
+            cap_layer_filter: None,
+            cap_selected_id: String::new(),
+            cap_selected_layer: AssetLayer::Global,
+            cap_editor_content: String::new(),
+            cap_save_note: String::new(),
+            cap_import_dir: String::new(),
+            cap_skill_file_tab: 0,
+            cap_rollback_version: String::new(),
+            bind_prompt_override: String::new(),
+            bind_scenario_input: String::new(),
+            bind_skill_id: String::new(),
+            bind_skill_mode: SkillActivationMode::OnDemand,
+            bind_skill_version: String::new(),
             remote_password: String::new(),
             api_base_url: String::new(),
             api_model: String::new(),
@@ -172,15 +261,23 @@ pub struct GuiController {
     pub locale: Locale,
     pub active_tab: NavTab,
     pub settings_subtab: SettingsSubTab,
+    pub capabilities_subtab: CapabilitiesSubTab,
     pub selected_project_id: Option<String>,
     pub selected_bot_id: Option<String>,
     pub selected_channel_id: String,
     pub selected_inbox_id: Option<String>,
     pub selected_task_id: Option<String>,
+    pub attached_run_id: Option<String>,
+    pub kanban_lane_filter: Option<RiskLane>,
     pub show_scene: bool,
     pub chat_messages: Vec<ChatMessage>,
-    pub prompts: Vec<PromptRecord>,
-    pub prompt_backups: Vec<String>,
+    pub capabilities: Vec<CapabilitySummary>,
+    pub selected_capability: Option<CapabilityAsset>,
+    pub capability_versions: Vec<CapabilityVersionRecord>,
+    pub capability_bindings: Vec<CapabilityBinding>,
+    pub capability_preview: Option<CapabilityPreviewResult>,
+    pub show_preview_modal: bool,
+    pub selected_skill_file: Option<(String, String, String)>,
     pub search_hits: Vec<SearchHit>,
     pub bb_entries: Vec<BlackboardEntry>,
     pub last_bb_entry: Option<BlackboardEntry>,
@@ -190,6 +287,7 @@ pub struct GuiController {
     pub anim_tick: u64,
     pub drafts: FormDrafts,
     pub terminals: HashMap<String, TerminalCanvasState>,
+    pub worker_terminals: HashMap<String, TerminalCanvasState>,
     pending_requests: VecDeque<IpcRequest>,
 }
 
@@ -206,15 +304,23 @@ impl GuiController {
             locale: Locale::En,
             active_tab: NavTab::Bots,
             settings_subtab: SettingsSubTab::General,
+            capabilities_subtab: CapabilitiesSubTab::Skills,
             selected_project_id: None,
             selected_bot_id: None,
             selected_channel_id: "main".into(),
             selected_inbox_id: None,
             selected_task_id: None,
+            attached_run_id: None,
+            kanban_lane_filter: None,
             show_scene: true,
             chat_messages: Vec::new(),
-            prompts: Vec::new(),
-            prompt_backups: Vec::new(),
+            capabilities: Vec::new(),
+            selected_capability: None,
+            capability_versions: Vec::new(),
+            capability_bindings: Vec::new(),
+            capability_preview: None,
+            show_preview_modal: false,
+            selected_skill_file: None,
             search_hits: Vec::new(),
             bb_entries: Vec::new(),
             last_bb_entry: None,
@@ -224,12 +330,11 @@ impl GuiController {
             anim_tick: 0,
             drafts: FormDrafts::default(),
             terminals: HashMap::new(),
+            worker_terminals: HashMap::new(),
             pending_requests: VecDeque::new(),
         }
     }
 
-    /// Applies an incoming live `IpcEvent` from the Daemon directly to headless GUI state,
-    /// updating per-Bot `TerminalCanvasState` replicas, statuses, chat, and refresh cascades.
     pub fn apply_event(&mut self, ev: IpcEvent) {
         match &ev {
             IpcEvent::PtySnapshot {
@@ -257,11 +362,47 @@ impl GuiController {
             IpcEvent::ChatMessageAdded(msg) => {
                 self.push_chat_message(msg.clone());
             }
+            IpcEvent::TaskUpdated(task) => {
+                if let Some(existing) = self.snapshot.tasks.iter_mut().find(|t| t.id == task.id) {
+                    *existing = task.clone();
+                } else {
+                    self.snapshot.tasks.push(task.clone());
+                }
+            }
+            IpcEvent::WorkerRunUpdated(run) => {
+                if let Some(existing) = self
+                    .snapshot
+                    .active_runs
+                    .iter_mut()
+                    .find(|r| r.id == run.id)
+                {
+                    *existing = run.clone();
+                } else {
+                    self.snapshot.active_runs.push(run.clone());
+                }
+            }
+            IpcEvent::WorkerSnapshot {
+                run_id, cols, rows, ..
+            } => {
+                self.worker_terminals
+                    .entry(run_id.clone())
+                    .or_insert_with(|| {
+                        TerminalCanvasState::new(*cols, *rows, DEFAULT_MAX_SCROLLBACK)
+                    })
+                    .apply_event(&ev);
+            }
+            IpcEvent::WorkerOutput { run_id, .. } => {
+                self.worker_terminals
+                    .entry(run_id.clone())
+                    .or_insert_with(|| TerminalCanvasState::new(100, 28, DEFAULT_MAX_SCROLLBACK))
+                    .apply_event(&ev);
+            }
+            IpcEvent::SchedulerNotice { code, message, .. } => {
+                self.status_banner = Some(format!("{code}: {message}"));
+            }
         }
     }
 
-    /// Applies a typed `IpcResponse` correlated with its originating `IpcRequest`,
-    /// updating controller data, form drafts, status banners, and follow-up refresh requests.
     pub fn apply_response(&mut self, request: IpcRequest, response: IpcResponse) {
         match response {
             IpcResponse::Snapshot(snap) => {
@@ -284,26 +425,115 @@ impl GuiController {
                     });
                 }
             }
-            IpcResponse::Prompts(list) => {
-                if let Some(first) = list.first()
-                    && self.drafts.prompt_content.is_empty()
-                {
-                    self.drafts.prompt_role = first.role.clone();
-                    self.drafts.prompt_content = first.content.clone();
+            IpcResponse::Capabilities(list) => {
+                self.capabilities = list;
+            }
+            IpcResponse::Capability(asset) => {
+                let (kind, id, layer, content) = match &asset {
+                    CapabilityAsset::Prompt(p) => (
+                        CapabilityKind::Prompt,
+                        p.id.clone(),
+                        p.layer,
+                        p.raw_markdown.clone(),
+                    ),
+                    CapabilityAsset::Skill(s) => (
+                        CapabilityKind::Skill,
+                        s.id.clone(),
+                        s.layer,
+                        s.raw_markdown.clone(),
+                    ),
+                    CapabilityAsset::Scenario(sc) => {
+                        let yaml = serde_json::to_string_pretty(sc).unwrap_or_default();
+                        (CapabilityKind::Scenario, sc.id.clone(), sc.layer, yaml)
+                    }
+                };
+                self.drafts.cap_selected_id = id.clone();
+                if matches!(layer, AssetLayer::Global | AssetLayer::Project) {
+                    self.drafts.cap_selected_layer = layer;
                 }
-                self.prompts = list;
-                if matches!(request, IpcRequest::PromptRollback { .. }) {
-                    self.status_banner = Some("ok: prompt rollback applied".into());
+                self.drafts.cap_editor_content = content;
+                self.selected_capability = Some(asset);
+                if matches!(request, IpcRequest::CapabilitySave { .. }) {
+                    self.status_banner = Some(format!("Saved {kind:?} '{id}'"));
+                    self.list_capabilities();
+                    self.list_capability_versions(kind, id, self.drafts.cap_selected_layer);
+                } else if matches!(request, IpcRequest::CapabilityRollback { .. }) {
+                    self.status_banner = Some(format!("Rolled back {kind:?} '{id}'"));
+                    self.list_capabilities();
+                    self.list_capability_versions(kind, id, self.drafts.cap_selected_layer);
                 }
             }
-            IpcResponse::Prompt(rec) => {
-                self.status_banner = Some(format!("ok: prompt `{}` updated", rec.role));
-                self.list_prompts();
+            IpcResponse::CapabilityVersions(versions) => {
+                self.capability_versions = versions;
+            }
+            IpcResponse::SkillImported(report) => {
+                let id = report.asset.id.clone();
+                let trust_note = if report.scripts_tree_sha256.is_some() {
+                    " (scripts untrusted until approved)"
+                } else {
+                    ""
+                };
+                self.drafts.cap_selected_id = id.clone();
+                self.drafts.cap_editor_content = report.asset.raw_markdown.clone();
+                self.selected_capability = Some(CapabilityAsset::Skill(report.asset));
+                self.status_banner = Some(format!("Imported skill '{id}'{trust_note}"));
+                self.list_capabilities();
+            }
+            IpcResponse::SkillFile {
+                skill_id,
+                subpath,
+                content,
+            } => {
+                self.selected_skill_file = Some((skill_id, subpath, content));
+            }
+            IpcResponse::SkillsForContext(_) => {}
+            IpcResponse::CapabilityBindings(bindings) => {
+                self.capability_bindings = bindings;
+            }
+            IpcResponse::CapabilityBinding(binding) => {
+                self.status_banner = Some(format!("Saved binding '{}'", binding.id));
+                self.list_capability_bindings();
+            }
+            IpcResponse::CapabilityPreview(preview) => {
+                self.capability_preview = Some(preview);
+                self.show_preview_modal = true;
+            }
+            IpcResponse::Tasks(tasks) => {
+                self.snapshot.tasks = tasks;
+            }
+            IpcResponse::RatchetResults(results) => {
+                let failed = results
+                    .iter()
+                    .filter(|r| r.exit_code != 0 || r.timed_out)
+                    .count();
+                self.status_banner = Some(format!(
+                    "Ratchets finished: {} passed, {} failed",
+                    results.len().saturating_sub(failed),
+                    failed
+                ));
+                self.refresh_snapshot();
+            }
+            IpcResponse::WorkerRuns(runs) => {
+                self.snapshot.active_runs = runs;
+            }
+            IpcResponse::WorkerRun(run) => {
+                self.status_banner = Some(format!("Worker run '{}' ({:?})", run.id, run.status));
+                if let Some(existing) = self
+                    .snapshot
+                    .active_runs
+                    .iter_mut()
+                    .find(|r| r.id == run.id)
+                {
+                    *existing = run;
+                } else {
+                    self.snapshot.active_runs.push(run);
+                }
+            }
+            IpcResponse::ScopeLeases(leases) => {
+                self.snapshot.scope_leases = leases;
             }
             IpcResponse::BackupResult { backup } => {
-                self.drafts.prompt_backup_name = backup.clone();
-                self.status_banner = Some(format!("ok: imported (backup={backup})"));
-                self.list_prompts();
+                self.status_banner = Some(format!("ok: backup={backup}"));
             }
             IpcResponse::BlackboardEntry(entry) => {
                 if let Some(entry) = entry {
@@ -358,7 +588,12 @@ impl GuiController {
             }
             IpcResponse::Task(task) => {
                 self.status_banner = Some(format!("Task '{}' ({:?})", task.title, task.status));
-                self.selected_task_id = Some(task.id);
+                self.selected_task_id = Some(task.id.clone());
+                if let Some(existing) = self.snapshot.tasks.iter_mut().find(|t| t.id == task.id) {
+                    *existing = task;
+                } else {
+                    self.snapshot.tasks.push(task);
+                }
                 self.refresh_snapshot();
             }
             IpcResponse::Config(_) => {
@@ -400,6 +635,10 @@ impl GuiController {
                     IpcRequest::BotTeardown { .. }
                         | IpcRequest::BotDelete { .. }
                         | IpcRequest::ProjectDelete { .. }
+                        | IpcRequest::CapabilityDeleteOverride { .. }
+                        | IpcRequest::CapabilityBindingDelete { .. }
+                        | IpcRequest::SkillSetScriptTrust { .. }
+                        | IpcRequest::WorkerRunCancel { .. }
                 ) {
                     if let IpcRequest::BotDelete { ref bot_id } = request
                         && self.selected_bot_id.as_deref() == Some(bot_id.as_str())
@@ -412,13 +651,21 @@ impl GuiController {
                         self.selected_project_id = None;
                         self.selected_bot_id = None;
                     }
-                    self.refresh_snapshot();
+                    match request {
+                        IpcRequest::CapabilityDeleteOverride { .. }
+                        | IpcRequest::SkillSetScriptTrust { .. } => self.list_capabilities(),
+                        IpcRequest::CapabilityBindingDelete { .. } => {
+                            self.list_capability_bindings()
+                        }
+                        _ => self.refresh_snapshot(),
+                    }
                 }
                 if !matches!(
                     request,
                     IpcRequest::PtyAttach { .. }
                         | IpcRequest::PtyInput { .. }
                         | IpcRequest::PtyResize { .. }
+                        | IpcRequest::WorkerTerminalAttach { .. }
                         | IpcRequest::Ping
                         | IpcRequest::SubscribeEvents
                 ) {
@@ -428,7 +675,7 @@ impl GuiController {
             IpcResponse::PathResult { path } => {
                 self.status_banner = Some(format!("ok: {}", path.display()));
             }
-            IpcResponse::InboxItems(_) => {}
+            IpcResponse::InboxItems(_) | IpcResponse::Projects(_) | IpcResponse::Bots(_) => {}
             IpcResponse::CasConflict {
                 current_version,
                 current_value_json,
@@ -540,8 +787,11 @@ impl GuiController {
                 }
             }
             NavTab::Settings => {
-                if self.settings_subtab == SettingsSubTab::Prompts && self.prompts.is_empty() {
-                    self.list_prompts();
+                if self.settings_subtab == SettingsSubTab::Capabilities
+                    && self.capabilities.is_empty()
+                {
+                    self.list_capabilities();
+                    self.list_capability_bindings();
                 }
             }
             NavTab::Kanban => {
@@ -556,9 +806,46 @@ impl GuiController {
 
     pub fn on_settings_subtab(&mut self, sub: SettingsSubTab) {
         self.settings_subtab = sub;
-        if sub == SettingsSubTab::Prompts && self.prompts.is_empty() {
-            self.list_prompts();
+        if sub == SettingsSubTab::Capabilities {
+            self.list_capabilities();
+            self.list_capability_bindings();
         }
+    }
+
+    pub fn on_capabilities_subtab(&mut self, sub: CapabilitiesSubTab) {
+        self.capabilities_subtab = sub;
+        self.selected_capability = None;
+        self.capability_versions.clear();
+        self.selected_skill_file = None;
+        self.drafts.cap_skill_file_tab = 0;
+        self.list_capabilities();
+    }
+
+    pub fn filtered_capabilities(&self) -> Vec<&CapabilitySummary> {
+        let target_kind = self.capabilities_subtab.kind();
+        let tokens: Vec<String> = self
+            .drafts
+            .cap_query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        self.capabilities
+            .iter()
+            .filter(|c| c.kind == target_kind)
+            .filter(|c| {
+                self.drafts
+                    .cap_layer_filter
+                    .is_none_or(|layer| c.layer == layer)
+            })
+            .filter(|c| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!("{} {} {}", c.id, c.display_name, c.description)
+                    .to_ascii_lowercase();
+                tokens.iter().all(|t| hay.contains(t))
+            })
+            .collect()
     }
 
     pub fn push_chat_message(&mut self, msg: ChatMessage) {
@@ -619,18 +906,23 @@ impl GuiController {
 
     pub fn kanban_columns(&self) -> KanbanColumns<'_> {
         let pid = self.active_project().map(|p| p.id.as_str());
+        let lane_filter = self.kanban_lane_filter;
         let mut cols = KanbanColumns::default();
         for task in self
             .snapshot
             .tasks
             .iter()
             .filter(|t| pid.is_none_or(|p| t.project_id == p))
+            .filter(|t| lane_filter.is_none_or(|l| t.lane == l))
         {
             match task.status {
                 TaskStatus::Pending => cols.pending.push(task),
                 TaskStatus::InProgress => cols.in_progress.push(task),
+                TaskStatus::Ratcheting => cols.ratcheting.push(task),
                 TaskStatus::ReadyForReview => cols.ready_for_review.push(task),
+                TaskStatus::Reviewing => cols.reviewing.push(task),
                 TaskStatus::Rework => cols.rework.push(task),
+                TaskStatus::RaceJudging => cols.race_judging.push(task),
                 TaskStatus::Done => cols.done.push(task),
                 TaskStatus::Blocked => cols.blocked.push(task),
                 TaskStatus::Escalated => cols.escalated.push(task),
@@ -772,6 +1064,7 @@ impl GuiController {
                 jrpg_theme: theme,
                 template_source: project.template_source,
                 config_json: Some(project.config_json),
+                spawn_admin: false,
             });
         }
     }
@@ -794,7 +1087,13 @@ impl GuiController {
         self.enqueue(IpcRequest::BotSpawn(spec));
     }
 
-    pub fn quick_spawn_bot(&mut self, project_id: impl Into<String>, engine: EngineKind, role: BotRole, slot: ModelSlot) {
+    pub fn quick_spawn_bot(
+        &mut self,
+        project_id: impl Into<String>,
+        engine: EngineKind,
+        role: BotRole,
+        slot: ModelSlot,
+    ) {
         let nickname = {
             let trimmed = self.drafts.bot_nickname.trim();
             if trimmed.is_empty() {
@@ -851,11 +1150,58 @@ impl GuiController {
         });
     }
 
-    pub fn submit_review(&mut self, task_id: impl Into<String>, approved: bool, findings: impl Into<String>) {
-        self.enqueue(IpcRequest::TaskReviewVerdict {
+    pub fn submit_review(
+        &mut self,
+        task_id: impl Into<String>,
+        winner_candidate: Option<String>,
+        summary: impl Into<String>,
+        findings: Vec<ReviewFinding>,
+    ) {
+        self.enqueue(IpcRequest::TaskReviewSubmit {
             task_id: task_id.into(),
-            approved,
-            findings: findings.into(),
+            reviewer_id: Some("human".into()),
+            winner_candidate,
+            summary: summary.into(),
+            findings,
+        });
+    }
+
+    pub fn adjudicate_finding(
+        &mut self,
+        task_id: impl Into<String>,
+        round: u32,
+        finding_index: usize,
+        adjudication: FindingAdjudication,
+        note: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::TaskAdjudicateFinding {
+            task_id: task_id.into(),
+            round,
+            finding_index,
+            adjudication,
+            note,
+        });
+    }
+
+    pub fn run_task_ratchets(&mut self, task_id: impl Into<String>) {
+        self.enqueue(IpcRequest::TaskRunRatchets {
+            task_id: task_id.into(),
+        });
+    }
+
+    pub fn attach_worker_terminal(&mut self, run_id: impl Into<String>, cols: u16, rows: u16) {
+        let id = run_id.into();
+        self.attached_run_id = Some(id.clone());
+        self.enqueue(IpcRequest::WorkerTerminalAttach {
+            run_id: id,
+            cols,
+            rows,
+        });
+    }
+
+    pub fn cancel_worker_run(&mut self, run_id: impl Into<String>) {
+        self.enqueue(IpcRequest::WorkerRunCancel {
+            run_id: run_id.into(),
         });
     }
 
@@ -879,7 +1225,12 @@ impl GuiController {
         });
     }
 
-    pub fn resolve_inbox(&mut self, item_id: impl Into<String>, approved: bool, note: Option<String>) {
+    pub fn resolve_inbox(
+        &mut self,
+        item_id: impl Into<String>,
+        approved: bool,
+        note: Option<String>,
+    ) {
         self.enqueue(IpcRequest::InboxResolve {
             item_id: item_id.into(),
             approved,
@@ -937,32 +1288,163 @@ impl GuiController {
         });
     }
 
-    pub fn list_prompts(&mut self) {
-        self.enqueue(IpcRequest::PromptList);
-    }
-
-    pub fn save_prompt(&mut self, role: impl Into<String>, content: impl Into<String>) {
-        self.enqueue(IpcRequest::PromptSave {
-            role: role.into(),
-            content: content.into(),
+    pub fn list_capabilities(&mut self) {
+        self.enqueue(IpcRequest::CapabilityList {
+            kind: Some(self.capabilities_subtab.kind()),
+            project_id: self.selected_project_id.clone(),
+            query: non_empty(&self.drafts.cap_query),
         });
     }
 
-    pub fn reset_prompt(&mut self, role: impl Into<String>) {
-        self.enqueue(IpcRequest::PromptReset { role: role.into() });
+    pub fn get_capability(&mut self, kind: CapabilityKind, id: impl Into<String>, version: VersionPin) {
+        self.enqueue(IpcRequest::CapabilityGet {
+            kind,
+            id: id.into(),
+            project_id: self.selected_project_id.clone(),
+            version,
+        });
     }
 
-    pub fn export_prompts_zip(&mut self, dest: PathBuf) {
-        self.enqueue(IpcRequest::PromptExportZip { dest });
+    pub fn save_capability(
+        &mut self,
+        kind: CapabilityKind,
+        id: impl Into<String>,
+        layer: AssetLayer,
+        content: impl Into<String>,
+        note: Option<String>,
+    ) {
+        let project_id = (layer == AssetLayer::Project)
+            .then(|| self.selected_project_id.clone())
+            .flatten();
+        self.enqueue(IpcRequest::CapabilitySave {
+            kind,
+            id: id.into(),
+            layer,
+            project_id,
+            content: content.into(),
+            note,
+        });
     }
 
-    pub fn import_prompts_zip(&mut self, src: PathBuf) {
-        self.enqueue(IpcRequest::PromptImportZip { src });
+    pub fn delete_capability_override(
+        &mut self,
+        kind: CapabilityKind,
+        id: impl Into<String>,
+        layer: AssetLayer,
+    ) {
+        let project_id = (layer == AssetLayer::Project)
+            .then(|| self.selected_project_id.clone())
+            .flatten();
+        self.enqueue(IpcRequest::CapabilityDeleteOverride {
+            kind,
+            id: id.into(),
+            layer,
+            project_id,
+        });
     }
 
-    pub fn rollback_prompts(&mut self, backup_name: impl Into<String>) {
-        self.enqueue(IpcRequest::PromptRollback {
-            backup_name: backup_name.into(),
+    pub fn list_capability_versions(
+        &mut self,
+        kind: CapabilityKind,
+        id: impl Into<String>,
+        layer: AssetLayer,
+    ) {
+        let project_id = (layer == AssetLayer::Project)
+            .then(|| self.selected_project_id.clone())
+            .flatten();
+        self.enqueue(IpcRequest::CapabilityVersions {
+            kind,
+            id: id.into(),
+            layer,
+            project_id,
+        });
+    }
+
+    pub fn rollback_capability(
+        &mut self,
+        kind: CapabilityKind,
+        id: impl Into<String>,
+        layer: AssetLayer,
+        target_version: u32,
+    ) {
+        let project_id = (layer == AssetLayer::Project)
+            .then(|| self.selected_project_id.clone())
+            .flatten();
+        self.enqueue(IpcRequest::CapabilityRollback {
+            kind,
+            id: id.into(),
+            layer,
+            project_id,
+            target_version,
+        });
+    }
+
+    pub fn import_skill_dir(&mut self, src_dir: PathBuf, layer: AssetLayer) {
+        let project_id = (layer == AssetLayer::Project)
+            .then(|| self.selected_project_id.clone())
+            .flatten();
+        self.enqueue(IpcRequest::SkillImportDir {
+            src_dir,
+            layer,
+            project_id,
+        });
+    }
+
+    pub fn set_skill_script_trust(
+        &mut self,
+        skill_id: impl Into<String>,
+        layer: AssetLayer,
+        trusted: bool,
+    ) {
+        let project_id = (layer == AssetLayer::Project)
+            .then(|| self.selected_project_id.clone())
+            .flatten();
+        self.enqueue(IpcRequest::SkillSetScriptTrust {
+            skill_id: skill_id.into(),
+            layer,
+            project_id,
+            trusted,
+        });
+    }
+
+    pub fn read_skill_file(&mut self, skill_id: impl Into<String>, subpath: Option<String>) {
+        self.enqueue(IpcRequest::SkillRead {
+            skill_id: skill_id.into(),
+            subpath,
+            project_id: self.selected_project_id.clone(),
+            caller_id: Some("human".into()),
+            bundle_hash: None,
+        });
+    }
+
+    pub fn list_capability_bindings(&mut self) {
+        self.enqueue(IpcRequest::CapabilityBindingList {
+            project_id: self.selected_project_id.clone(),
+        });
+    }
+
+    pub fn upsert_capability_binding(&mut self, binding: CapabilityBinding) {
+        self.enqueue(IpcRequest::CapabilityBindingUpsert(binding));
+    }
+
+    pub fn delete_capability_binding(&mut self, binding_id: impl Into<String>) {
+        self.enqueue(IpcRequest::CapabilityBindingDelete {
+            binding_id: binding_id.into(),
+        });
+    }
+
+    pub fn preview_capabilities(
+        &mut self,
+        project_id: impl Into<String>,
+        role: BotRole,
+        bot_id: Option<String>,
+        task_spec: Option<TaskSpec>,
+    ) {
+        self.enqueue(IpcRequest::CapabilityPreview {
+            project_id: project_id.into(),
+            role,
+            bot_id,
+            task_spec: task_spec.map(Box::new),
         });
     }
 
@@ -1010,4 +1492,25 @@ impl GuiController {
         self.enqueue(IpcRequest::DaemonStop);
         CloseAction::StopDaemonAndExit
     }
+}
+
+pub fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn parse_version_pin(raw: &str) -> VersionPin {
+    let trimmed = raw.trim().trim_start_matches(['@', 'v', 'V']);
+    match trimmed.parse::<u32>() {
+        Ok(v) if v >= 1 => VersionPin::Pinned(v),
+        _ => VersionPin::Latest,
+    }
+}
+
+fn non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }

@@ -7,10 +7,11 @@ use eframe::egui::{
     Margin, Panel, RichText, Stroke, Visuals,
 };
 use swarmoo_core::{
-    Bot, BotRole, BotState, ConfigPatch, CustomLlmApiConfig, EngineKind, InboxCategory, InboxItem,
-    InboxStatus, IpcRequest, JrpgTheme, Locale, ModelSlot, PowCommandResult, PowEvidence,
-    ProjectSpec, ResetCardHookConfig, SafetyMode, SwarmooPaths, TaskSpec, TaskStatus,
-    i18n as core_i18n,
+    BindingScope, Bot, BotRole, BotState, ConfigPatch, CustomLlmApiConfig, EngineKind,
+    FindingAdjudication, InboxCategory, InboxItem, InboxStatus, IpcRequest, JrpgTheme, Locale,
+    ModelSlot, PowCommandResult, PowEvidence, ProjectSpec, ResetCardHookConfig, ReviewFinding,
+    ReviewSeverity, RiskLane, SafetyMode, SwarmooPaths, TaskExecutionMode, TaskSpec, TaskStatus,
+    WorkerRunStatus, i18n as core_i18n,
 };
 
 use crate::assets::{JETBRAINS_MONO_BOLD, JETBRAINS_MONO_REGULAR, SpriteAtlas};
@@ -212,6 +213,10 @@ impl SwarmooGuiApp {
                                 });
                                 ui.end_row();
                             });
+                        ui.checkbox(
+                            &mut self.ctrl.drafts.proj_spawn_admin,
+                            "Spawn resident Admin Bot (optional)",
+                        );
                     });
 
                 ui.add_space(6.0);
@@ -230,7 +235,9 @@ impl SwarmooGuiApp {
                         .trim()
                         .to_string();
                     let repo = PathBuf::from(self.ctrl.drafts.proj_repo.trim());
+                    let spawn_admin = self.ctrl.drafts.proj_spawn_admin;
                     self.ctrl.drafts.proj_repo.clear();
+                    self.ctrl.drafts.proj_spawn_admin = false;
                     self.ctrl.upsert_project(ProjectSpec {
                         id: None,
                         name,
@@ -240,9 +247,21 @@ impl SwarmooGuiApp {
                         jrpg_theme: theme_val,
                         template_source: None,
                         config_json: None,
+                        spawn_admin,
                     });
                 }
             });
+
+            if let Some(pid) = self.ctrl.active_project().map(|p| p.id.clone()) {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Project Capabilities & Context").strong());
+                crate::capabilities_view::render_binding_chips_bar(
+                    &mut self.ctrl,
+                    ui,
+                    BindingScope::Project(pid.clone()),
+                    &pid,
+                );
+            }
 
             ui.add_space(10.0);
             egui::CollapsingHeader::new("Project Template ZIP (Export / Import)")
@@ -465,7 +484,25 @@ impl SwarmooGuiApp {
                         &mut self.ctrl.drafts.bot_mcp,
                         core_i18n::t(loc, "bots.mcp"),
                     );
+                    if let Some(pid) = active_proj.as_ref().map(|p| p.id.clone())
+                        && ui.small_button("Preview Effective Context").clicked()
+                    {
+                        self.ctrl.preview_capabilities(
+                            pid,
+                            role_val,
+                            self.ctrl.selected_bot_id.clone(),
+                            None,
+                        );
+                    }
                 });
+                if let Some(pid) = active_proj.as_ref().map(|p| p.id.clone()) {
+                    crate::capabilities_view::render_binding_chips_bar(
+                        &mut self.ctrl,
+                        ui,
+                        BindingScope::Role(role_val),
+                        &pid,
+                    );
+                }
             }
 
             self.ctrl.drafts.bot_engine = Some(engine_val);
@@ -971,14 +1008,38 @@ impl SwarmooGuiApp {
         ui.separator();
 
         if self.ctrl.drafts.bb_subtab == 0 {
-            // Clean 4-column board (Blocked/Escalated highlighted in To Do, Rework in Review).
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Risk Lane:").small());
+                ui.selectable_value(&mut self.ctrl.kanban_lane_filter, None, "All");
+                ui.selectable_value(
+                    &mut self.ctrl.kanban_lane_filter,
+                    Some(RiskLane::Fast),
+                    "Fast",
+                );
+                ui.selectable_value(
+                    &mut self.ctrl.kanban_lane_filter,
+                    Some(RiskLane::Standard),
+                    "Standard",
+                );
+                ui.selectable_value(
+                    &mut self.ctrl.kanban_lane_filter,
+                    Some(RiskLane::Full),
+                    "Full",
+                );
+            });
+            ui.add_space(4.0);
+
+            // Clean 4-column board grouping all 10 scheduler statuses.
             let (todo, in_prog, review, done) = {
                 let cols = self.ctrl.kanban_columns();
                 let mut todo: Vec<_> = cols.pending.into_iter().cloned().collect();
                 todo.extend(cols.blocked.into_iter().cloned());
                 todo.extend(cols.escalated.into_iter().cloned());
-                let in_prog: Vec<_> = cols.in_progress.into_iter().cloned().collect();
+                let mut in_prog: Vec<_> = cols.in_progress.into_iter().cloned().collect();
+                in_prog.extend(cols.ratcheting.into_iter().cloned());
                 let mut review: Vec<_> = cols.ready_for_review.into_iter().cloned().collect();
+                review.extend(cols.reviewing.into_iter().cloned());
+                review.extend(cols.race_judging.into_iter().cloned());
                 review.extend(cols.rework.into_iter().cloned());
                 let done: Vec<_> = cols.done.into_iter().cloned().collect();
                 (todo, in_prog, review, done)
@@ -991,7 +1052,7 @@ impl SwarmooGuiApp {
             ];
             let col_w = ((ui.available_width() - 128.0) / 4.0).clamp(160.0, 260.0);
             egui::ScrollArea::horizontal()
-                .max_height(280.0)
+                .max_height(260.0)
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         for (name, tasks) in columns {
@@ -1017,6 +1078,17 @@ impl SwarmooGuiApp {
                                             if ui.selectable_label(sel, &t.title).clicked() {
                                                 self.ctrl.selected_task_id = Some(t.id.clone());
                                             }
+                                            let lane_color = match t.lane {
+                                                RiskLane::Fast => Color32::from_rgb(52, 211, 153),
+                                                RiskLane::Standard => {
+                                                    Color32::from_rgb(96, 165, 250)
+                                                }
+                                                RiskLane::Full => Color32::from_rgb(192, 132, 252),
+                                            };
+                                            badge(ui, format!("{:?}", t.lane), lane_color);
+                                            if t.execution_mode == TaskExecutionMode::Race {
+                                                badge(ui, "Race", Color32::from_rgb(244, 114, 182));
+                                            }
                                             if matches!(
                                                 t.status,
                                                 TaskStatus::Blocked | TaskStatus::Escalated
@@ -1026,10 +1098,16 @@ impl SwarmooGuiApp {
                                                     format!("{:?}", t.status),
                                                     Color32::from_rgb(248, 113, 113),
                                                 );
-                                            } else if t.status == TaskStatus::Rework {
+                                            } else if matches!(
+                                                t.status,
+                                                TaskStatus::Rework
+                                                    | TaskStatus::Ratcheting
+                                                    | TaskStatus::Reviewing
+                                                    | TaskStatus::RaceJudging
+                                            ) {
                                                 badge(
                                                     ui,
-                                                    "Rework",
+                                                    format!("{:?}", t.status),
                                                     Color32::from_rgb(245, 158, 11),
                                                 );
                                             }
@@ -1044,13 +1122,46 @@ impl SwarmooGuiApp {
             ui.add_space(8.0);
             card_frame(false).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("New Task:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.ctrl.drafts.task_title)
-                            .desired_width(380.0)
+                            .desired_width(260.0)
                             .hint_text("Task title..."),
                     );
+                    egui::ComboBox::from_id_salt("task_lane_sel")
+                        .width(86.0)
+                        .selected_text(format!("{:?}", self.ctrl.drafts.task_lane))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.ctrl.drafts.task_lane,
+                                RiskLane::Fast,
+                                "Fast",
+                            );
+                            ui.selectable_value(
+                                &mut self.ctrl.drafts.task_lane,
+                                RiskLane::Standard,
+                                "Standard",
+                            );
+                            ui.selectable_value(
+                                &mut self.ctrl.drafts.task_lane,
+                                RiskLane::Full,
+                                "Full",
+                            );
+                        });
+                    if self.ctrl.drafts.task_lane == RiskLane::Full {
+                        let mut is_race =
+                            self.ctrl.drafts.task_execution_mode == TaskExecutionMode::Race;
+                        if ui.checkbox(&mut is_race, "Race (2 Engines)").changed() {
+                            self.ctrl.drafts.task_execution_mode = if is_race {
+                                TaskExecutionMode::Race
+                            } else {
+                                TaskExecutionMode::Single
+                            };
+                        }
+                    } else {
+                        self.ctrl.drafts.task_execution_mode = TaskExecutionMode::Single;
+                    }
                     let can_add = !self.ctrl.drafts.task_title.trim().is_empty()
                         && self.ctrl.active_project().is_some();
                     if ui
@@ -1061,19 +1172,80 @@ impl SwarmooGuiApp {
                         let title = std::mem::take(&mut self.ctrl.drafts.task_title)
                             .trim()
                             .to_string();
+                        let description = std::mem::take(&mut self.ctrl.drafts.task_description);
+                        let scope_raw = self.ctrl.drafts.task_scope.trim().to_string();
+                        let spec_raw = self.ctrl.drafts.task_spec_key.trim().to_string();
                         self.ctrl.upsert_task(TaskSpec {
                             id: None,
                             project_id: pid,
                             swarm_id: None,
                             title,
-                            deps: vec![],
+                            description,
+                            deps: crate::controller::parse_csv(&self.ctrl.drafts.task_deps),
+                            lane: self.ctrl.drafts.task_lane,
+                            execution_mode: self.ctrl.drafts.task_execution_mode,
+                            scope: (!scope_raw.is_empty()).then_some(scope_raw),
+                            write_allowlist: crate::controller::parse_csv(
+                                &self.ctrl.drafts.task_write_allowlist,
+                            ),
+                            scenarios: crate::controller::parse_csv(
+                                &self.ctrl.drafts.task_scenarios,
+                            ),
+                            prompt_override: None,
+                            skill_ops: vec![],
+                            ratchets: vec![],
+                            spec_key: (!spec_raw.is_empty()).then_some(spec_raw),
+                            race_engines: vec![],
                             assignee_bot_id: None,
-                            reviewer_bot_id: None,
+                            actor_id: None,
                             branch: None,
                             status: Some(TaskStatus::Pending),
                         });
                     }
                 });
+                egui::CollapsingHeader::new(core_i18n::t(loc, "ui.advanced"))
+                    .id_salt("task_composer_adv")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Scope:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl.drafts.task_scope)
+                                    .desired_width(120.0)
+                                    .hint_text("repo-root"),
+                            );
+                            ui.label("Allowlist:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.ctrl.drafts.task_write_allowlist,
+                                )
+                                .desired_width(200.0)
+                                .hint_text("src/**, docs/**"),
+                            );
+                            ui.label("Deps:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl.drafts.task_deps)
+                                    .desired_width(140.0)
+                                    .hint_text("t-1, t-2"),
+                            );
+                            ui.label("Scenarios:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl.drafts.task_scenarios)
+                                    .desired_width(150.0)
+                                    .hint_text("feature-standard"),
+                            );
+                            if self.ctrl.drafts.task_lane == RiskLane::Full {
+                                ui.label("Spec Key:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.ctrl.drafts.task_spec_key,
+                                    )
+                                    .desired_width(150.0)
+                                    .hint_text("spec/change-1"),
+                                );
+                            }
+                        });
+                    });
             });
 
             if let Some(tid) = self.ctrl.selected_task_id.clone() {
@@ -1091,39 +1263,286 @@ impl SwarmooGuiApp {
                 ui.add_space(6.0);
                 card_frame(true).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&title).strong());
                         if let Some(t) = &task_meta {
                             badge(ui, format!("{:?}", t.status), Color32::from_rgb(56, 189, 248));
+                            badge(ui, format!("{:?}", t.lane), Color32::from_rgb(167, 139, 250));
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(accent_button(core_i18n::t(loc, "action.approve")))
-                                .clicked()
-                            {
-                                self.ctrl.submit_review(tid.clone(), true, "");
-                            }
-                            if ui.button("Request Rework").clicked() {
-                                let f = self.ctrl.drafts.review_findings.clone();
-                                self.ctrl.submit_review(tid.clone(), false, f);
+                        if ui.small_button("Run Ratchets").clicked() {
+                            self.ctrl.run_task_ratchets(tid.clone());
+                        }
+                        if let Some(t) = &task_meta
+                            && ui.small_button("Preview Context").clicked()
+                        {
+                            self.ctrl.preview_capabilities(
+                                t.project_id.clone(),
+                                BotRole::Worker,
+                                None,
+                                None,
+                            );
+                        }
+                    });
+
+                    // DAG dependency chips.
+                    if let Some(t) = &task_meta
+                        && !t.deps.is_empty()
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Depends on:").small());
+                            for dep in &t.deps {
+                                if ui.small_button(dep).clicked() {
+                                    self.ctrl.selected_task_id = Some(dep.clone());
+                                }
                             }
                         });
-                    });
+                    }
+
+                    // Active & historical Worker Runs for this task.
+                    let runs: Vec<_> = self
+                        .ctrl
+                        .snapshot
+                        .active_runs
+                        .iter()
+                        .filter(|r| r.task_id == tid)
+                        .cloned()
+                        .collect();
+                    if !runs.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(format!("Worker Runs ({})", runs.len())).strong());
+                        for run in runs {
+                            ui.horizontal_wrapped(|ui| {
+                                badge(
+                                    ui,
+                                    format!("{:?}", run.role),
+                                    Color32::from_rgb(96, 165, 250),
+                                );
+                                badge(
+                                    ui,
+                                    engine_short(run.engine),
+                                    Color32::from_rgb(148, 163, 184),
+                                );
+                                badge(
+                                    ui,
+                                    format!("{:?}", run.status),
+                                    match run.status {
+                                        WorkerRunStatus::Succeeded => {
+                                            Color32::from_rgb(52, 211, 153)
+                                        }
+                                        WorkerRunStatus::Failed
+                                        | WorkerRunStatus::TimedOut
+                                        | WorkerRunStatus::Cancelled => {
+                                            Color32::from_rgb(248, 113, 113)
+                                        }
+                                        _ => Color32::from_rgb(56, 189, 248),
+                                    },
+                                );
+                                if let Some(sid) = &run.cli_session_id {
+                                    ui.label(RichText::new(format!("session:{sid}")).small());
+                                }
+                                if ui.small_button("Terminal").clicked() {
+                                    self.ctrl.attach_worker_terminal(run.id.clone(), 100, 24);
+                                }
+                                if matches!(
+                                    run.status,
+                                    WorkerRunStatus::Queued | WorkerRunStatus::Running
+                                ) && ui.small_button("Cancel").clicked()
+                                {
+                                    self.ctrl.cancel_worker_run(run.id.clone());
+                                }
+                            });
+                        }
+                    }
+
+                    // Read-only Worker Run terminal drawer (input/resize ignored).
+                    if let Some(attached_id) = self.ctrl.attached_run_id.clone()
+                        && let Some(term) = self.ctrl.worker_terminals.get_mut(&attached_id)
+                    {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            badge(
+                                ui,
+                                format!("Read-Only Worker Terminal: {attached_id}"),
+                                Color32::from_rgb(56, 189, 248),
+                            );
+                            if ui.small_button("Close").clicked() {
+                                self.ctrl.attached_run_id = None;
+                            }
+                        });
+                        let _ignored = render_terminal_canvas(ui, term, 12.0);
+                    }
+
+                    // Daemon Ratchet badges from pow_evidence_json.
+                    if let Some(t) = &task_meta
+                        && let Some(raw_pow) = &t.pow_evidence_json
+                        && let Ok(pow) = serde_json::from_str::<PowEvidence>(raw_pow)
+                        && !pow.ratchets.is_empty()
+                    {
+                        ui.separator();
+                        ui.label(RichText::new("Ratchets").strong());
+                        for r in &pow.ratchets {
+                            let ok = r.exit_code == 0 && !r.timed_out;
+                            ui.horizontal_wrapped(|ui| {
+                                badge(
+                                    ui,
+                                    format!(
+                                        "{}: {}",
+                                        r.ratchet_id,
+                                        if ok { "PASS" } else { "FAIL" }
+                                    ),
+                                    if ok {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else {
+                                        Color32::from_rgb(248, 113, 113)
+                                    },
+                                );
+                                ui.label(RichText::new(&r.summary).small());
+                            });
+                        }
+                    }
+
+                    // Structured BLOCKER (with Accept/Drop) vs collapsible NIT review findings.
+                    if let Some(t) = &task_meta
+                        && !t.review_reports.is_empty()
+                    {
+                        ui.separator();
+                        for report in &t.review_reports {
+                            let blockers: Vec<(usize, &ReviewFinding)> = report
+                                .findings
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, f)| f.severity == ReviewSeverity::Blocker)
+                                .collect();
+                            let nits: Vec<&ReviewFinding> = report
+                                .findings
+                                .iter()
+                                .filter(|f| f.severity == ReviewSeverity::Nit)
+                                .collect();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Review Round {} ({})",
+                                    report.round, report.summary
+                                ))
+                                .strong(),
+                            );
+                            for (idx, f) in blockers {
+                                ui.horizontal_wrapped(|ui| {
+                                    badge(ui, "BLOCKER", Color32::from_rgb(248, 113, 113));
+                                    let loc_txt = match (&f.file, f.line) {
+                                        (Some(file), Some(line)) => format!("{file}:{line}"),
+                                        (Some(file), None) => file.clone(),
+                                        _ => String::new(),
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{loc_txt} — {}", f.rationale))
+                                            .small(),
+                                    );
+                                    if let Some(adj) = f.adjudication {
+                                        badge(
+                                            ui,
+                                            format!("{adj:?}"),
+                                            Color32::from_rgb(148, 163, 184),
+                                        );
+                                    }
+                                    if ui.small_button("Accept").clicked() {
+                                        self.ctrl.adjudicate_finding(
+                                            tid.clone(),
+                                            report.round,
+                                            idx,
+                                            FindingAdjudication::Accept,
+                                            None,
+                                        );
+                                    }
+                                    if ui.small_button("Drop").clicked() {
+                                        self.ctrl.adjudicate_finding(
+                                            tid.clone(),
+                                            report.round,
+                                            idx,
+                                            FindingAdjudication::Drop,
+                                            None,
+                                        );
+                                    }
+                                });
+                            }
+                            if !nits.is_empty() {
+                                egui::CollapsingHeader::new(format!("NITs ({})", nits.len()))
+                                    .id_salt(format!("nits_{tid}_{}", report.round))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        for nit in nits {
+                                            ui.label(RichText::new(&nit.rationale).small());
+                                        }
+                                    });
+                            }
+                        }
+                    }
+
                     egui::CollapsingHeader::new(core_i18n::t(loc, "ui.advanced"))
                         .id_salt(format!("task_adv_{tid}"))
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Review note:");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("File:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.ctrl.drafts.review_blocker_file,
+                                    )
+                                    .desired_width(140.0)
+                                    .hint_text("src/lib.rs"),
+                                );
+                                ui.label("Line:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.ctrl.drafts.review_blocker_line,
+                                    )
+                                    .desired_width(48.0),
+                                );
+                                ui.label("Rationale:");
                                 ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.ctrl.drafts.review_findings,
                                     )
-                                    .desired_width(340.0)
-                                    .hint_text("file.rs:42 reason (for rework)"),
+                                    .desired_width(220.0),
                                 );
+                                if ui
+                                    .add(accent_button(core_i18n::t(loc, "action.approve")))
+                                    .clicked()
+                                {
+                                    self.ctrl.submit_review(tid.clone(), None, "approved", vec![]);
+                                }
+                                if ui.button("Submit Blocker").clicked() {
+                                    let line = self
+                                        .ctrl
+                                        .drafts
+                                        .review_blocker_line
+                                        .trim()
+                                        .parse::<u32>()
+                                        .unwrap_or(1)
+                                        .max(1);
+                                    let finding = ReviewFinding {
+                                        severity: ReviewSeverity::Blocker,
+                                        file: Some(
+                                            self.ctrl.drafts.review_blocker_file.trim().to_string(),
+                                        ),
+                                        line: Some(line),
+                                        rationale: self
+                                            .ctrl
+                                            .drafts
+                                            .review_findings
+                                            .trim()
+                                            .to_string(),
+                                        adjudication: None,
+                                        adjudication_note: None,
+                                    };
+                                    self.ctrl.submit_review(
+                                        tid.clone(),
+                                        None,
+                                        "rework requested",
+                                        vec![finding],
+                                    );
+                                }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("PoW cmd:");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.ctrl.drafts.pow_cmd)
@@ -1150,6 +1569,7 @@ impl SwarmooGuiApp {
                                             }],
                                             diff_stat: self.ctrl.drafts.pow_diff.clone(),
                                             notes: None,
+                                            ratchets: vec![],
                                         },
                                     );
                                 }
@@ -1304,106 +1724,8 @@ impl SwarmooGuiApp {
         }
     }
 
-    fn render_prompts_panel(&mut self, ui: &mut egui::Ui) {
-        let loc = self.ctrl.locale;
-
-        // Role selector strip + Refresh.
-        ui.horizontal_wrapped(|ui| {
-            for rec in self.ctrl.prompts.clone() {
-                let sel = self.ctrl.drafts.prompt_role == rec.role;
-                let lbl = if rec.is_override {
-                    format!("{} *", rec.role)
-                } else {
-                    rec.role.clone()
-                };
-                if ui.selectable_label(sel, lbl).clicked() {
-                    self.ctrl.drafts.prompt_role = rec.role;
-                    self.ctrl.drafts.prompt_content = rec.content;
-                }
-            }
-            if ui.small_button(core_i18n::t(loc, "status.refresh")).clicked() {
-                self.ctrl.list_prompts();
-            }
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Role:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.ctrl.drafts.prompt_role)
-                    .desired_width(180.0),
-            );
-            if ui.add(accent_button(core_i18n::t(loc, "action.save"))).clicked() {
-                self.ctrl.save_prompt(
-                    self.ctrl.drafts.prompt_role.clone(),
-                    self.ctrl.drafts.prompt_content.clone(),
-                );
-            }
-            if ui.button(core_i18n::t(loc, "action.reset")).clicked() {
-                self.ctrl.reset_prompt(self.ctrl.drafts.prompt_role.clone());
-            }
-        });
-
-        ui.add_space(4.0);
-        let editor_h = (ui.available_height() - 52.0).max(160.0);
-        egui::ScrollArea::vertical()
-            .max_height(editor_h)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.ctrl.drafts.prompt_content)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(18),
-                );
-            });
-
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new(format!("{} (ZIP Export / Import / Rollback)", core_i18n::t(loc, "ui.advanced")))
-            .id_salt("prompts_zip_adv")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("prompts.zip:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ctrl.drafts.prompt_zip_path)
-                            .desired_width(280.0)
-                            .hint_text("/path/to/prompts.zip"),
-                    );
-                    if ui.button(core_i18n::t(loc, "action.browse")).clicked()
-                        && let Some(file) = rfd::FileDialog::new().pick_file()
-                    {
-                        self.ctrl.drafts.prompt_zip_path = file.display().to_string();
-                    }
-                    if ui.button(core_i18n::t(loc, "action.export")).clicked()
-                        && !self.ctrl.drafts.prompt_zip_path.trim().is_empty()
-                    {
-                        self.ctrl.export_prompts_zip(PathBuf::from(
-                            self.ctrl.drafts.prompt_zip_path.trim(),
-                        ));
-                    }
-                    if ui.button(core_i18n::t(loc, "action.import")).clicked()
-                        && !self.ctrl.drafts.prompt_zip_path.trim().is_empty()
-                    {
-                        self.ctrl.import_prompts_zip(PathBuf::from(
-                            self.ctrl.drafts.prompt_zip_path.trim(),
-                        ));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Backup:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ctrl.drafts.prompt_backup_name)
-                            .desired_width(260.0),
-                    );
-                    if ui.button(core_i18n::t(loc, "action.rollback")).clicked()
-                        && !self.ctrl.drafts.prompt_backup_name.trim().is_empty()
-                    {
-                        self.ctrl.rollback_prompts(
-                            self.ctrl.drafts.prompt_backup_name.trim().to_string(),
-                        );
-                    }
-                });
-            });
+    fn render_capabilities_panel(&mut self, ui: &mut egui::Ui) {
+        crate::capabilities_view::render_capabilities_panel(&mut self.ctrl, ui);
     }
 
     fn render_quota_panel(&mut self, ui: &mut egui::Ui) {
@@ -1765,10 +2087,7 @@ impl SwarmooGuiApp {
             ui.separator();
             for sub in SettingsSubTab::ALL {
                 let sel = self.ctrl.settings_subtab == sub;
-                if ui
-                    .selectable_label(sel, core_i18n::t(loc, sub.i18n_key()))
-                    .clicked()
-                {
+                if ui.selectable_label(sel, sub.label(loc)).clicked() {
                     self.ctrl.on_settings_subtab(sub);
                 }
             }
@@ -1777,7 +2096,7 @@ impl SwarmooGuiApp {
 
         match self.ctrl.settings_subtab {
             SettingsSubTab::General => self.render_settings_general(ui),
-            SettingsSubTab::Prompts => self.render_prompts_panel(ui),
+            SettingsSubTab::Capabilities => self.render_capabilities_panel(ui),
             SettingsSubTab::Quota => self.render_quota_panel(ui),
             SettingsSubTab::Remote => self.render_remote_panel(ui),
         }
@@ -2075,7 +2394,7 @@ impl eframe::App for SwarmooGuiApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                // 3. GLOBAL (Workspace-wide Inbox + unified Settings containing Prompts/Quota/Remote).
+                // 3. GLOBAL (Workspace-wide Inbox + unified Settings containing Capabilities/Quota/Remote).
                 ui.label(
                     RichText::new(core_i18n::t(loc, "sidebar.global"))
                         .small()
@@ -2117,11 +2436,12 @@ impl eframe::App for SwarmooGuiApp {
                 NavTab::Settings => self.render_settings_panel(ui),
             });
 
+        crate::capabilities_view::render_preview_modal(&mut self.ctrl, &ctx);
         self.flush_requests();
     }
 }
 
-fn card_frame(highlighted: bool) -> Frame {
+pub(crate) fn card_frame(highlighted: bool) -> Frame {
     Frame::new()
         .fill(Color32::from_rgb(24, 30, 41))
         .stroke(Stroke::new(
@@ -2136,11 +2456,11 @@ fn card_frame(highlighted: bool) -> Frame {
         .inner_margin(Margin::same(10))
 }
 
-fn accent_button(text: impl Into<String>) -> egui::Button<'static> {
+pub(crate) fn accent_button(text: impl Into<String>) -> egui::Button<'static> {
     accent_button_if(text, true)
 }
 
-fn accent_button_if(text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
+pub(crate) fn accent_button_if(text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
     if enabled {
         egui::Button::new(RichText::new(text.into()).color(Color32::WHITE).strong())
             .fill(Color32::from_rgb(37, 99, 235))
@@ -2152,7 +2472,7 @@ fn accent_button_if(text: impl Into<String>, enabled: bool) -> egui::Button<'sta
     }
 }
 
-fn badge(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) {
+pub(crate) fn badge(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) {
     Frame::new()
         .fill(color.linear_multiply(0.18))
         .stroke(Stroke::new(1.0, color.linear_multiply(0.55)))

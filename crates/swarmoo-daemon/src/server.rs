@@ -7,7 +7,7 @@ use swarmoo_core::{
 };
 use tokio::sync::{broadcast, watch};
 
-use crate::engine::{DaemonCore, DaemonDeps, DaemonOptions};
+use crate::core::{DaemonCore, DaemonDeps, DaemonOptions};
 
 pub async fn run_daemon(paths: SwarmooPaths) -> anyhow::Result<()> {
     run_daemon_with_options(paths, DaemonOptions::default()).await
@@ -68,7 +68,12 @@ pub async fn run_server_loop(
         None
     };
 
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut maintenance = tokio::time::interval(core.maintenance_interval());
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Kick once on boot so any persisted Pending/ReadyForReview tasks dispatch immediately.
+    core.notify_scheduler();
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -76,8 +81,11 @@ pub async fn run_server_loop(
                     break;
                 }
             }
-            _ = tick.tick() => {
-                core.tick(Utc::now().timestamp()).await;
+            _ = core.scheduler_notify().notified() => {
+                core.dispatch_scheduler(Utc::now().timestamp()).await;
+            }
+            _ = maintenance.tick() => {
+                core.maintenance_tick(Utc::now().timestamp()).await;
             }
             accepted = listener.accept() => {
                 let Ok(stream) = accepted else {
@@ -107,6 +115,7 @@ async fn handle_connection(core: Arc<DaemonCore>, mut stream: swarmoo_core::IpcS
     let mut rx = core.subscribe_events();
     let mut subscribed = false;
     let mut active_bot_id: Option<String> = None;
+    let mut active_run_id: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -142,6 +151,27 @@ async fn handle_connection(core: Arc<DaemonCore>, mut stream: swarmoo_core::IpcS
                                     break;
                                 }
                             }
+                            IpcRequest::WorkerTerminalAttach { run_id, .. } => {
+                                subscribed = true;
+                                active_run_id = Some(run_id.clone());
+                                let snap = core.worker_snapshot_event(&run_id);
+                                let resp = if snap.is_some() {
+                                    IpcResponse::ack(format!("attached_worker:{run_id}"))
+                                } else {
+                                    IpcResponse::Error {
+                                        code: "not_found".into(),
+                                        message: format!("no terminal stream for worker run: {run_id}"),
+                                    }
+                                };
+                                if write_frame(&mut stream, &IpcFrame::Response { id, resp }).await.is_err() {
+                                    break;
+                                }
+                                if let Some(ev) = snap
+                                    && write_frame(&mut stream, &IpcFrame::Event(ev)).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
                             other => {
                                 let resp = core.handle_request(other).await;
                                 if write_frame(&mut stream, &IpcFrame::Response { id, resp }).await.is_err() {
@@ -161,6 +191,10 @@ async fn handle_connection(core: Arc<DaemonCore>, mut stream: swarmoo_core::IpcS
                             IpcEvent::PtyOutput { bot_id: id, .. }
                             | IpcEvent::PtySnapshot { bot_id: id, .. } => {
                                 active_bot_id.as_deref() == Some(id.as_str())
+                            }
+                            IpcEvent::WorkerOutput { run_id: id, .. }
+                            | IpcEvent::WorkerSnapshot { run_id: id, .. } => {
+                                active_run_id.as_deref() == Some(id.as_str())
                             }
                             _ => true,
                         };

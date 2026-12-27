@@ -2,11 +2,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Paragraph;
-use swarmoo_core::{BotState, Locale, i18n};
+use swarmoo_core::{BotState, Locale, WorkerRunStatus, i18n};
 use swarmoo_vt::{RenderCell, Rgb, UnderlineStyle};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::TuiApp;
+use crate::app::{TabTarget, TuiApp};
 
 pub(crate) fn state_color(state: BotState) -> Color {
     match state {
@@ -21,6 +21,41 @@ pub(crate) fn state_color(state: BotState) -> Color {
         BotState::Error => Color::Red,
         BotState::Sleeping => Color::DarkGray,
     }
+}
+
+fn run_status_color(status: WorkerRunStatus) -> Color {
+    match status {
+        WorkerRunStatus::Queued => Color::Gray,
+        WorkerRunStatus::Running => Color::Cyan,
+        WorkerRunStatus::Succeeded => Color::Green,
+        WorkerRunStatus::Failed | WorkerRunStatus::TimedOut | WorkerRunStatus::Cancelled => {
+            Color::Red
+        }
+        WorkerRunStatus::RateLimited => Color::Yellow,
+    }
+}
+
+fn run_status_label(locale: Locale, status: WorkerRunStatus) -> &'static str {
+    match (locale, status) {
+        (Locale::En, WorkerRunStatus::Queued) => "Queued",
+        (Locale::En, WorkerRunStatus::Running) => "Running",
+        (Locale::En, WorkerRunStatus::Succeeded) => "Succeeded",
+        (Locale::En, WorkerRunStatus::Failed) => "Failed",
+        (Locale::En, WorkerRunStatus::Cancelled) => "Cancelled",
+        (Locale::En, WorkerRunStatus::TimedOut) => "Timed Out",
+        (Locale::En, WorkerRunStatus::RateLimited) => "Rate Limited",
+        (Locale::Zh, WorkerRunStatus::Queued) => "排队中",
+        (Locale::Zh, WorkerRunStatus::Running) => "运行中",
+        (Locale::Zh, WorkerRunStatus::Succeeded) => "成功",
+        (Locale::Zh, WorkerRunStatus::Failed) => "失败",
+        (Locale::Zh, WorkerRunStatus::Cancelled) => "已取消",
+        (Locale::Zh, WorkerRunStatus::TimedOut) => "超时",
+        (Locale::Zh, WorkerRunStatus::RateLimited) => "限流",
+    }
+}
+
+fn short_id(id: &str) -> &str {
+    if id.len() <= 8 { id } else { &id[..8] }
 }
 
 fn lang_badge(locale: Locale) -> &'static str {
@@ -82,8 +117,74 @@ pub(crate) fn render_app(app: &mut TuiApp, frame: &mut Frame<'_>) {
     app.pty_area = pty_area;
 
     render_top_bar(app, frame, top_area);
-    render_pty_pane(app, frame, pty_area);
+    render_active_pane(app, frame, pty_area);
     render_footer(app, frame, footer_area);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab(
+    buf: &mut ratatui::buffer::Buffer,
+    y: u16,
+    x: &mut u16,
+    max_tab_x: u16,
+    active: bool,
+    dot_fg: Color,
+    prefix_part: &str,
+    state_part: &str,
+) -> Option<Rect> {
+    if *x >= max_tab_x {
+        return None;
+    }
+    let suffix_part = "] ";
+    let full_w = (UnicodeWidthStr::width(prefix_part)
+        + UnicodeWidthStr::width(state_part)
+        + UnicodeWidthStr::width(suffix_part)) as u16;
+    let avail = max_tab_x.saturating_sub(*x);
+    let draw_w = full_w.min(avail);
+    let tab_bg = if active { Color::White } else { Color::Black };
+    let tab_fg = if active { Color::Black } else { Color::White };
+
+    let base_style = if active {
+        Style::default()
+            .bg(tab_bg)
+            .fg(tab_fg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().bg(tab_bg).fg(tab_fg)
+    };
+    let badge_style = if active {
+        Style::default()
+            .bg(tab_bg)
+            .fg(if dot_fg == Color::White {
+                Color::Black
+            } else {
+                dot_fg
+            })
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .bg(tab_bg)
+            .fg(dot_fg)
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let mut cx = *x;
+    for (seg, st) in [
+        (prefix_part, base_style),
+        (state_part, badge_style),
+        (suffix_part, base_style),
+    ] {
+        if cx >= max_tab_x {
+            break;
+        }
+        let remaining = max_tab_x.saturating_sub(cx) as usize;
+        buf.set_stringn(cx, y, seg, remaining, st);
+        cx = cx.saturating_add(UnicodeWidthStr::width(seg) as u16);
+    }
+
+    let rect = Rect::new(*x, y, draw_w, 1);
+    *x = (*x).saturating_add(draw_w).saturating_add(1);
+    Some(rect)
 }
 
 fn render_top_bar(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
@@ -111,9 +212,7 @@ fn render_top_bar(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
         app.lang_badge_hit = None;
     }
 
-    let max_tab_x = app
-        .lang_badge_hit
-        .map_or(right_limit, |r| r.x);
+    let max_tab_x = app.lang_badge_hit.map_or(right_limit, |r| r.x);
 
     let mut x = area.x;
     let prefix = format!(" {}: ", i18n::t(app.locale, "nav.bots"));
@@ -129,83 +228,74 @@ fn render_top_bar(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
     }
 
     for (idx, bot) in app.bots.iter().enumerate() {
-        let active = app.active_bot_id.as_deref() == Some(bot.id.as_str());
+        let active =
+            app.active_bot_id.as_deref() == Some(bot.id.as_str()) && app.active_run_id.is_none();
         let state_lbl = i18n::bot_state_label(app.locale, bot.state);
-        let label = format!(" {}:{} [{}] ", idx + 1, bot.nickname, state_lbl);
-        let w = UnicodeWidthStr::width(label.as_str()) as u16;
-        if x >= max_tab_x {
-            break;
-        }
-        let avail = max_tab_x.saturating_sub(x);
-        let draw_w = w.min(avail);
-        let tab_bg = if active { Color::White } else { Color::Black };
-        let tab_fg = if active { Color::Black } else { Color::White };
-        let dot_fg = state_color(bot.state);
-
         let prefix_part = format!(" {}:{} [", idx + 1, bot.nickname);
-        let state_part = state_lbl;
-        let suffix_part = "] ";
-        let mut cx = x;
-
-        let base_style = if active {
-            Style::default()
-                .bg(tab_bg)
-                .fg(tab_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().bg(tab_bg).fg(tab_fg)
-        };
-        let badge_style = if active {
-            Style::default()
-                .bg(tab_bg)
-                .fg(if dot_fg == Color::White {
-                    Color::Black
-                } else {
-                    dot_fg
-                })
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .bg(tab_bg)
-                .fg(dot_fg)
-                .add_modifier(Modifier::BOLD)
-        };
-
-        for (seg, st) in [
-            (prefix_part.as_str(), base_style),
-            (state_part, badge_style),
-            (suffix_part, base_style),
-        ] {
-            if cx >= max_tab_x {
-                break;
-            }
-            let remaining = max_tab_x.saturating_sub(cx) as usize;
-            buf.set_stringn(cx, area.y, seg, remaining, st);
-            cx = cx.saturating_add(UnicodeWidthStr::width(seg) as u16);
+        if let Some(rect) = draw_tab(
+            buf,
+            area.y,
+            &mut x,
+            max_tab_x,
+            active,
+            state_color(bot.state),
+            &prefix_part,
+            state_lbl,
+        ) {
+            app.tab_hits.push((rect, TabTarget::Bot(bot.id.clone())));
         }
+    }
 
-        app.tab_hits.push((Rect::new(x, area.y, draw_w, 1), idx));
-        x = x.saturating_add(draw_w).saturating_add(1);
+    let base_idx = app.bots.len();
+    for (offset, run) in app.runs.iter().enumerate() {
+        let active =
+            app.active_run_id.as_deref() == Some(run.id.as_str()) && app.active_bot_id.is_none();
+        let state_lbl = run_status_label(app.locale, run.status);
+        let prefix_part = format!(" {}:W:{} [", base_idx + offset + 1, short_id(&run.id));
+        if let Some(rect) = draw_tab(
+            buf,
+            area.y,
+            &mut x,
+            max_tab_x,
+            active,
+            run_status_color(run.status),
+            &prefix_part,
+            state_lbl,
+        ) {
+            app.tab_hits
+                .push((rect, TabTarget::WorkerRun(run.id.clone())));
+        }
     }
 }
 
-fn render_pty_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
+fn render_active_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let Some(active_id) = app.active_bot_id.as_deref() else {
+    let (pane, attaching_label, show_cursor) = if let Some(active_id) = app.active_bot_id.as_deref()
+    {
+        let label = app
+            .bots
+            .iter()
+            .find(|b| b.id == active_id)
+            .map_or(active_id, |b| b.nickname.as_str())
+            .to_string();
+        (app.panes.get_mut(active_id), Some(label), true)
+    } else if let Some(run_id) = app.active_run_id.as_deref() {
+        (
+            app.worker_panes.get_mut(run_id),
+            Some(format!("W:{}", short_id(run_id))),
+            false,
+        )
+    } else {
         let msg = swarmoo_core::i18n::t(app.locale, "tui.no_bots");
         frame.render_widget(Paragraph::new(msg), area);
         return;
     };
 
-    let Some(pane) = app.panes.get_mut(active_id) else {
-        let name = app
-            .bots
-            .iter()
-            .find(|b| b.id == active_id)
-            .map_or(active_id, |b| b.nickname.as_str());
+    let Some(pane) = pane else {
+        let name = attaching_label.unwrap_or_default();
         let msg = match app.locale {
             Locale::En => format!("Attaching to {name}..."),
             Locale::Zh => format!("正在连接 {name}..."),
@@ -254,7 +344,11 @@ fn render_pty_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
         }
     }
 
-    if rf.cursor.viewport_visible && rf.cursor.col < area.width && rf.cursor.row < area.height {
+    if show_cursor
+        && rf.cursor.viewport_visible
+        && rf.cursor.col < area.width
+        && rf.cursor.row < area.height
+    {
         frame.set_cursor_position((area.x + rf.cursor.col, area.y + rf.cursor.row));
     }
 }
@@ -272,6 +366,11 @@ fn render_footer(app: &TuiApp, frame: &mut Frame<'_>, area: Rect) {
         .active_bot_id
         .as_deref()
         .and_then(|id| app.panes.get(id))
+        .or_else(|| {
+            app.active_run_id
+                .as_deref()
+                .and_then(|id| app.worker_panes.get(id))
+        })
         .map(|p| (p.client.scroll_offset(), p.client.scrollback_len()))
         .filter(|(offset, _)| *offset > 0)
         .map(|(offset, total)| match app.locale {
@@ -279,10 +378,31 @@ fn render_footer(app: &TuiApp, frame: &mut Frame<'_>, area: Rect) {
             Locale::Zh => format!(" 滚动+{offset}/{total} "),
         });
 
-    let right_limit = area.x.saturating_add(area.width);
+    let ro_tag = app.active_run_id.as_ref().map(|_| match app.locale {
+        Locale::En => " [RO] ",
+        Locale::Zh => " [只读] ",
+    });
+
+    let mut right_limit = area.x.saturating_add(area.width);
+    if let Some(tag) = ro_tag {
+        let tw = UnicodeWidthStr::width(tag) as u16;
+        if tw <= right_limit.saturating_sub(area.x) {
+            let tx = right_limit.saturating_sub(tw);
+            buf.set_string(
+                tx,
+                area.y,
+                tag,
+                Style::default()
+                    .bg(Color::Cyan)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            );
+            right_limit = tx;
+        }
+    }
     let hints_limit = if let Some(tag) = scroll_tag.as_deref() {
         let tw = UnicodeWidthStr::width(tag) as u16;
-        if tw <= area.width {
+        if tw <= right_limit.saturating_sub(area.x) {
             let tx = right_limit.saturating_sub(tw);
             buf.set_string(
                 tx,

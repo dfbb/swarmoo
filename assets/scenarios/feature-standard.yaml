@@ -1,0 +1,26 @@
+display_name: Feature (Standard)
+description: Lane B standard workflow combining TDD seams, scoped verification, and pre-review deslop cleanup.
+default_lane: standard
+prompt_override: null
+prompt_version:
+  kind: latest
+skills:
+  - skill_id: tdd-seam
+    op:
+      op: add
+      mode: always
+      version:
+        kind: latest
+  - skill_id: check-changed
+    op:
+      op: add
+      mode: on_demand
+      version:
+        kind: latest
+  - skill_id: deslop
+    op:
+      op: add
+      mode: on_demand
+      version:
+        kind: latest
+ratchets: []

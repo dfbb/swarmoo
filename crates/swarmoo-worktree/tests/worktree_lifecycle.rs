@@ -259,3 +259,54 @@ fn merge_branch_merges_worker_commits_and_aborts_cleanly_on_conflict() {
     assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
     mgr.teardown(&repo, &wt2.path, true).unwrap();
 }
+
+#[test]
+fn worktree_changed_files_ignores_sibling_commits_merged_into_main() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let paths = SwarmooPaths::from_home(tmp.path().join("swarmoo"));
+    let mgr = WorktreeManager::new(paths);
+
+    // Parallel sibling T1 and T2 both fork from initial HEAD.
+    let wt1 = mgr
+        .create(&WorktreeCreateOptions {
+            project_id: "proj-dag".into(),
+            slug: "p8-t1".into(),
+            primary_repo: repo.clone(),
+            branch: Some("swarmoo/p8-t1".into()),
+            base_ref: "HEAD".into(),
+        })
+        .unwrap();
+    let wt2 = mgr
+        .create(&WorktreeCreateOptions {
+            project_id: "proj-dag".into(),
+            slug: "p8-t2".into(),
+            primary_repo: repo.clone(),
+            branch: Some("swarmoo/p8-t2".into()),
+            base_ref: "HEAD".into(),
+        })
+        .unwrap();
+
+    // T1 commits collect.sh and merges into primary repo (advancing HEAD).
+    fs::write(wt1.path.join("collect.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    git(&wt1.path, &["add", "collect.sh"]);
+    git(&wt1.path, &["commit", "-m", "t1 collect"]);
+    assert!(mgr.merge_branch(&repo, "swarmoo/p8-t1", "Merge t1").unwrap());
+
+    // T2 only writes run.sh (both committed and uncommitted checked against moved primary HEAD).
+    fs::write(wt2.path.join("run.sh"), "#!/bin/sh\necho run\n").unwrap();
+    let moved_main_head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let changed = swarmoo_worktree::worktree_changed_files(&wt2.path, Some(&moved_main_head)).unwrap();
+    assert_eq!(changed, vec!["run.sh".to_string()], "sibling collect.sh must not appear in T2 diff");
+
+    git(&wt2.path, &["add", "run.sh"]);
+    git(&wt2.path, &["commit", "-m", "t2 run"]);
+    let changed_committed =
+        swarmoo_worktree::worktree_changed_files(&wt2.path, Some(&moved_main_head)).unwrap();
+    assert_eq!(changed_committed, vec!["run.sh".to_string()]);
+
+    mgr.teardown(&repo, &wt1.path, true).unwrap();
+    mgr.teardown(&repo, &wt2.path, true).unwrap();
+}

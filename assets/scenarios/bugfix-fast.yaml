@@ -1,0 +1,14 @@
+display_name: Bugfix (Fast)
+description: Lane A fast path for small isolated fixes verified by scoped check-changed checks and Daemon Ratchets.
+default_lane: fast
+prompt_override: null
+prompt_version:
+  kind: latest
+skills:
+  - skill_id: check-changed
+    op:
+      op: add
+      mode: on_demand
+      version:
+        kind: latest
+ratchets: []

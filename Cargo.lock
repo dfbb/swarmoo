@@ -4213,6 +4213,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "swarmoo-capabilities"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "swarmoo-core",
+ "tempfile",
+ "thiserror 2.0.24",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
 name = "swarmoo-cli-adapter"
 version = "0.1.0"
 dependencies = [
@@ -4266,10 +4283,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "swarmoo-capabilities",
  "swarmoo-cli-adapter",
  "swarmoo-core",
  "swarmoo-memory",
- "swarmoo-prompts",
  "swarmoo-pty",
  "swarmoo-quota",
  "swarmoo-store",
@@ -4332,22 +4349,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "walkdir",
-]
-
-[[package]]
-name = "swarmoo-prompts"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "flate2",
- "regex",
- "serde",
- "serde_json",
- "serde_yaml",
- "swarmoo-core",
- "tempfile",
- "thiserror 2.0.24",
- "zip",
 ]
 
 [[package]]

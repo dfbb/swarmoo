@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::engine::DaemonCore;
+use crate::core::DaemonCore;
 use crate::remote::auth::SessionAuth;
 use crate::remote::http::{DaemonTunnelOrigin, RemoteHttpState, run_http_server};
 

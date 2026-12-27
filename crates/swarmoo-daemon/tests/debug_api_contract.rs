@@ -124,6 +124,26 @@ async fn create_project(addr: SocketAddr, id: &str, name: &str, repo: &Path) -> 
     resp.json()
 }
 
+async fn create_project_with_admin(addr: SocketAddr, id: &str, name: &str, repo: &Path) -> Value {
+    let resp = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/projects",
+        None,
+        Some(json!({
+            "id": id,
+            "name": name,
+            "primary_repo_path": repo,
+            "jrpg_theme": "office",
+            "safety_mode": "tiered",
+            "spawn_admin": true
+        })),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    resp.json()
+}
+
 #[tokio::test]
 async fn discovery_health_snapshot_ipc_and_events_sse() {
     let dir = TempDir::new().unwrap();
@@ -797,20 +817,41 @@ async fn chat_inbox_tasks_and_blackboard_routes() {
     )
     .await;
     assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
-    assert_eq!(pow.json()["status"], "ready_for_review");
+    // Track-2 headless tasks (assignee_bot_id = null) record PoW metadata without bypassing Ratcheting.
+    assert_eq!(pow.json()["status"], "pending");
+    assert!(pow.json()["pow_evidence_json"].is_string());
+
+    let ready = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "id": task_id,
+            "project_id": "proj-collab",
+            "title": "Build editor",
+            "status": "ready_for_review",
+            "deps": []
+        })),
+    )
+    .await;
+    assert_eq!(ready.status, StatusCode::OK, "{}", ready.text());
 
     let review_no_evidence = http_req(
         addr,
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": false, "findings": "needs docs" })),
+        Some(json!({
+            "summary": "needs docs",
+            "findings": [{ "severity": "blocker", "rationale": "needs docs" }]
+        })),
     )
     .await;
     assert_eq!(review_no_evidence.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         review_no_evidence.json()["error"]["code"],
-        "review_evidence_missing"
+        "invalid_blocker_finding"
     );
 
     let review_reject = http_req(
@@ -818,18 +859,45 @@ async fn chat_inbox_tasks_and_blackboard_routes() {
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": false, "findings": "src/lib.rs:1 needs docs" })),
+        Some(json!({
+            "summary": "needs docs",
+            "findings": [{
+                "severity": "blocker",
+                "file": "src/lib.rs",
+                "line": 1,
+                "rationale": "needs docs"
+            }]
+        })),
     )
     .await;
     assert_eq!(review_reject.status, StatusCode::OK, "{}", review_reject.text());
     assert_eq!(review_reject.json()["status"], "rework");
+
+    let ready_again = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "id": task_id,
+            "project_id": "proj-collab",
+            "title": "Build editor",
+            "status": "ready_for_review",
+            "deps": []
+        })),
+    )
+    .await;
+    assert_eq!(ready_again.status, StatusCode::OK, "{}", ready_again.text());
 
     let review_approve = http_req(
         addr,
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": true, "findings": "lgtm" })),
+        Some(json!({
+            "summary": "lgtm",
+            "findings": [{ "severity": "nit", "rationale": "nice cleanup" }]
+        })),
     )
     .await;
     assert_eq!(review_approve.status, StatusCode::OK, "{}", review_approve.text());
@@ -952,75 +1020,183 @@ async fn config_llm_prompts_quota_sleepytoken_and_remote_routes() {
     assert_eq!(llm.status, StatusCode::BAD_REQUEST, "{}", llm.text());
     assert_eq!(llm.json()["error"]["code"], "bad_request");
 
-    // Prompts: list, save, export, reset, import (captures backup), rollback.
-    let prompts_list = http_req(addr, Method::GET, "/api/v1/prompts", None, None).await;
-    assert_eq!(prompts_list.status, StatusCode::OK);
-    let plist = prompts_list.json();
-    let plist_arr = plist.as_array().unwrap();
-    assert!(plist_arr.len() >= 6);
-    let worker_prompt = plist_arr
-        .iter()
-        .find(|p| p["role"] == "worker")
-        .unwrap()["content"]
-        .as_str()
-        .unwrap();
-    let edited_prompt = format!("{worker_prompt}\n\n# custom override\n");
+    // Legacy /api/v1/prompts* routes are deleted outright (404 Not Found).
+    let old_prompts = http_req(addr, Method::GET, "/api/v1/prompts", None, None).await;
+    assert_eq!(old_prompts.status, StatusCode::NOT_FOUND);
+    let old_admin_prompt = http_req(addr, Method::GET, "/api/v1/prompts/admin", None, None).await;
+    assert_eq!(old_admin_prompt.status, StatusCode::NOT_FOUND);
 
-    let save_override = http_req(
+    // Unified Capability Library: list, filter, get, save v1/v2, versions, rollback v3, delete override.
+    let cap_list = http_req(addr, Method::GET, "/api/v1/capabilities?kind=skill&q=blocker", None, None).await;
+    assert_eq!(cap_list.status, StatusCode::OK, "{}", cap_list.text());
+    let filtered = cap_list.json();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["id"], "adversarial-review");
+
+    let get_worker = http_req(addr, Method::GET, "/api/v1/capabilities/prompt/worker", None, None).await;
+    assert_eq!(get_worker.status, StatusCode::OK, "{}", get_worker.text());
+    assert_eq!(get_worker.json()["asset"]["layer"], "builtin");
+
+    let save_v1 = http_req(
         addr,
-        Method::POST,
-        "/api/v1/prompts/worker",
+        Method::PUT,
+        "/api/v1/capabilities/prompt/worker",
         None,
-        Some(json!({ "content": edited_prompt })),
+        Some(json!({
+            "layer": "global",
+            "content": "---\nrole: worker\nmodel_slot: coder\n---\n# Worker V1\n",
+            "note": "v1"
+        })),
     )
     .await;
-    assert_eq!(save_override.status, StatusCode::OK, "{}", save_override.text());
-    assert_eq!(save_override.json()["is_override"], true);
+    assert_eq!(save_v1.status, StatusCode::OK, "{}", save_v1.text());
+    assert_eq!(save_v1.json()["asset"]["version"], 1);
 
-    let export = http_req(
+    let save_v2 = http_req(
         addr,
-        Method::POST,
-        "/api/v1/prompts/export",
+        Method::PUT,
+        "/api/v1/capabilities/prompt/worker",
         None,
-        Some(json!({ "dest": prompts_zip })),
+        Some(json!({
+            "layer": "global",
+            "content": "---\nrole: worker\nmodel_slot: coder\n---\n# Worker V2\n",
+            "note": "v2"
+        })),
     )
     .await;
-    assert_eq!(export.status, StatusCode::OK, "{}", export.text());
-    assert!(prompts_zip.exists());
+    assert_eq!(save_v2.status, StatusCode::OK, "{}", save_v2.text());
+    assert_eq!(save_v2.json()["asset"]["version"], 2);
 
-    let reset = http_req(
+    let vers = http_req(
         addr,
-        Method::POST,
-        "/api/v1/prompts/worker/reset",
+        Method::GET,
+        "/api/v1/capabilities/prompt/worker/versions?layer=global",
         None,
         None,
     )
     .await;
-    assert_eq!(reset.status, StatusCode::OK, "{}", reset.text());
-    assert_eq!(reset.json()["is_override"], false);
-
-    let import = http_req(
-        addr,
-        Method::POST,
-        "/api/v1/prompts/import",
-        None,
-        Some(json!({ "src": prompts_zip })),
-    )
-    .await;
-    assert_eq!(import.status, StatusCode::OK, "{}", import.text());
-    let backup = import.json()["backup"].as_str().unwrap().to_string();
-    assert!(!backup.is_empty());
+    assert_eq!(vers.status, StatusCode::OK, "{}", vers.text());
+    assert_eq!(vers.json().as_array().unwrap().len(), 2);
 
     let rollback = http_req(
         addr,
         Method::POST,
-        "/api/v1/prompts/rollback",
+        "/api/v1/capabilities/prompt/worker/rollback",
         None,
-        Some(json!({ "backup_name": backup })),
+        Some(json!({ "layer": "global", "target_version": 1 })),
     )
     .await;
     assert_eq!(rollback.status, StatusCode::OK, "{}", rollback.text());
-    assert!(rollback.json().is_array());
+    assert_eq!(rollback.json()["asset"]["version"], 3);
+
+    let pin_v2 = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/capabilities/prompt/worker?version=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(pin_v2.status, StatusCode::OK);
+    assert!(pin_v2.json()["asset"]["stripped_body"].as_str().unwrap().contains("Worker V2"));
+
+    // Import real 3rd/orca-flow skill, trust scripts, read on demand, check telemetry & preview.
+    let orca_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../3rd/orca-flow");
+    let imported = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/skills/import",
+        None,
+        Some(json!({ "src_dir": orca_dir, "layer": "global" })),
+    )
+    .await;
+    assert_eq!(imported.status, StatusCode::OK, "{}", imported.text());
+    assert_eq!(imported.json()["asset"]["id"], "orca-flow");
+    assert!(imported.json()["scripts_tree_sha256"].is_string());
+
+    let trust = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/skills/orca-flow/trust",
+        None,
+        Some(json!({ "layer": "global", "trusted": true })),
+    )
+    .await;
+    assert_eq!(trust.status, StatusCode::OK, "{}", trust.text());
+
+    let skill_read = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/skills/orca-flow/read",
+        None,
+        Some(json!({ "subpath": "references/worker-rules.md", "caller_id": "test-run" })),
+    )
+    .await;
+    assert_eq!(skill_read.status, StatusCode::OK, "{}", skill_read.text());
+    assert!(skill_read.json()["content"].as_str().unwrap().contains("Worker"));
+
+    let bind = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/bindings",
+        None,
+        Some(json!({
+            "id": "b-proj-cfg",
+            "project_id": "proj-cfg",
+            "scope": { "scope_kind": "project", "scope_id": "proj-cfg" },
+            "prompt_override": null,
+            "prompt_version": { "kind": "latest" },
+            "scenarios": ["feature-standard"],
+            "skill_ops": [],
+            "updated_at": 1
+        })),
+    )
+    .await;
+    assert_eq!(bind.status, StatusCode::OK, "{}", bind.text());
+
+    let bind_list = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/capabilities/bindings?project_id=proj-cfg",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bind_list.status, StatusCode::OK);
+    assert!(bind_list.json().as_array().unwrap().iter().any(|b| b["id"] == "b-proj-cfg"));
+
+    let preview = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/preview",
+        None,
+        Some(json!({ "project_id": "proj-cfg", "role": "worker" })),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
+    assert_eq!(preview.json()["budget_tokens"], 2500);
+    assert!(!preview.json()["hot_context_md"].as_str().unwrap().starts_with("---"));
+
+    let del_bind = http_req(
+        addr,
+        Method::DELETE,
+        "/api/v1/capabilities/bindings/b-proj-cfg",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_bind.status, StatusCode::OK);
+
+    let del_override = http_req(
+        addr,
+        Method::DELETE,
+        "/api/v1/capabilities/prompt/worker?layer=global",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_override.status, StatusCode::OK);
+    let _ = prompts_zip;
 
     // Quota, Sleepytoken & Remote
     let quota_get = http_req(addr, Method::GET, "/api/v1/quota", None, None).await;
@@ -1388,32 +1564,36 @@ async fn worker_auto_worktree_pow_review_merges_branch_and_waiting_human_escalat
     )
     .await;
     assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
-    assert_eq!(pow.json()["reviewer_bot_id"], "admin-proj-wt");
+    assert_eq!(pow.json()["status"], "ratcheting");
 
-    // Reviewer receives Bot Inbox wake carrying both Inbox item id and PoW evidence.
-    let now = harness.core().now_utc_ts() + 5;
-    let dispatched = harness.core().dispatch_next_event(now).await.unwrap();
-    assert!(dispatched.is_some());
-    let rev_sent = String::from_utf8_lossy(&harness.pty().sent_bytes("admin-proj-wt")).into_owned();
-    assert!(
-        rev_sent.contains("id=inb-") && rev_sent.contains("PoW:") && rev_sent.contains("1 passed"),
-        "reviewer wake missing inbox id or PoW: {rev_sent}"
-    );
+    let ready = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "id": task_id,
+            "project_id": "proj-wt",
+            "title": "Add note module",
+            "assignee_bot_id": bot_id,
+            "status": "ready_for_review"
+        })),
+    )
+    .await;
+    assert_eq!(ready.status, StatusCode::OK, "{}", ready.text());
 
     let review = http_req(
         addr,
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": true, "findings": "clean merge" })),
+        Some(json!({ "summary": "clean merge", "findings": [] })),
     )
     .await;
     assert_eq!(review.status, StatusCode::OK, "{}", review.text());
     assert_eq!(review.json()["status"], "done");
-    assert!(
-        repo.join("src/note.rs").is_file(),
-        "approved review must merge worker branch into primary repo"
-    );
+    assert!(repo.join("src/note.rs").is_file(), "completed task branch must merge into primary repo");
+    assert!(wt_path.join("src/note.rs").is_file(), "resident Track-1 bot worktree must stay intact");
 
     harness.shutdown().await;
 }
@@ -1942,8 +2122,8 @@ async fn ansi_spinner_redraws_do_not_trigger_rotation_and_waiting_human_deduplic
     harness.tick().await;
     let wake_bytes = String::from_utf8_lossy(&harness.pty().sent_bytes(&bot_id)[before_deliv..]).to_string();
     assert!(
-        wake_bytes.contains("#main") && wake_bytes.contains("chat_post"),
-        "deliverable wakeup must remind bot to notify #main: {wake_bytes}"
+        wake_bytes.contains("[Inbox Deliverable id=inb-") && wake_bytes.contains("\"task\":\"t1\""),
+        "deliverable wakeup missing expected payload: {wake_bytes}"
     );
 
     harness.shutdown().await;
@@ -2047,6 +2227,7 @@ async fn context_rotation_tracks_ansi_scrollback_and_short_alt_screen_turn_compl
             jrpg_theme: swarmoo_core::JrpgTheme::Office,
             template_source: None,
             config_json: None,
+            spawn_admin: false,
         }))
         .await
     {
@@ -2286,6 +2467,7 @@ async fn bot_inbox_requires_valid_target_supports_project_wide_listing_and_gates
             jrpg_theme: swarmoo_core::JrpgTheme::Office,
             template_source: None,
             config_json: None,
+            spawn_admin: false,
         }))
         .await;
     let b_to = match h_to
@@ -2341,9 +2523,9 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
     let (harness, addr) =
         DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
             .await;
-    create_project(addr, "proj-rev", "RevProj", &repo).await;
+    create_project_with_admin(addr, "proj-rev", "RevProj", &repo).await;
 
-    let admin_id = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-rev", None, None)
+    let _admin_id = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-rev", None, None)
         .await
         .json()
         .as_array()
@@ -2371,7 +2553,7 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
         .to_string();
 
     // Pre-spawn a single heterogeneous Reviewer (Claude) for the project.
-    let rev_id = http_req(
+    let _rev_id = http_req(
         addr,
         Method::POST,
         "/api/v1/bots",
@@ -2397,7 +2579,8 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
         Some(json!({
             "project_id": "proj-rev",
             "title": "Check reuse",
-            "assignee_bot_id": worker_id
+            "assignee_bot_id": worker_id,
+            "status": "in_progress"
         })),
     )
     .await
@@ -2406,7 +2589,6 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
         .unwrap()
         .to_string();
 
-    let before_rev = harness.pty().sent_bytes(&rev_id).len();
     let pow = http_req(
         addr,
         Method::POST,
@@ -2419,14 +2601,23 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
     )
     .await;
     assert_eq!(pow.status, StatusCode::OK, "{}", pow.text());
-    assert_eq!(pow.json()["reviewer_bot_id"], rev_id, "must reuse existing heterogeneous Reviewer");
-    harness.tick().await;
-    let rev_wake =
-        String::from_utf8_lossy(&harness.pty().sent_bytes(&rev_id)[before_rev..]).to_string();
-    assert!(
-        rev_wake.contains("Headless Reviewer") && rev_wake.contains("MCP task_review"),
-        "review_pow wake must tell MCP-enabled Reviewer to submit task_review autonomously: {rev_wake}"
-    );
+    assert_eq!(pow.json()["status"], "ratcheting", "Track-1 PoW must transition into ratcheting");
+
+    let ready = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "id": task_id,
+            "project_id": "proj-rev",
+            "title": "Check reuse",
+            "assignee_bot_id": worker_id,
+            "status": "ready_for_review"
+        })),
+    )
+    .await;
+    assert_eq!(ready.status, StatusCode::OK, "{}", ready.text());
 
     let bots_after = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-rev", None, None)
         .await
@@ -2436,23 +2627,16 @@ async fn submit_task_pow_reuses_heterogeneous_reviewer_and_approval_wakes_admin(
         .len();
     assert_eq!(bots_after, 3, "must not spawn duplicate Reviewer");
 
-    let before_admin = harness.pty().sent_bytes(&admin_id).len();
     let approved = http_req(
         addr,
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": true, "findings": "lgtm" })),
+        Some(json!({ "summary": "lgtm", "findings": [] })),
     )
     .await;
     assert_eq!(approved.status, StatusCode::OK, "{}", approved.text());
-    harness.tick().await;
-    let admin_wake =
-        String::from_utf8_lossy(&harness.pty().sent_bytes(&admin_id)[before_admin..]).to_string();
-    assert!(
-        admin_wake.contains("approved") && admin_wake.contains("#main"),
-        "task approval must wake Admin with #main summary hint: {admin_wake}"
-    );
+    assert_eq!(approved.json()["status"], "done");
 
     harness.shutdown().await;
 }
@@ -2745,7 +2929,7 @@ async fn cjk_mentions_wake_exact_targets_and_done_task_review_is_idempotent() {
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": true, "findings": "lgtm" })),
+        Some(json!({ "summary": "lgtm", "findings": [] })),
     )
     .await;
     assert_eq!(first_ok.status, StatusCode::OK, "{}", first_ok.text());
@@ -2785,7 +2969,7 @@ async fn cjk_mentions_wake_exact_targets_and_done_task_review_is_idempotent() {
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": true, "findings": "duplicate ok" })),
+        Some(json!({ "summary": "duplicate ok", "findings": [] })),
     )
     .await;
     assert_eq!(second_ok.status, StatusCode::OK, "{}", second_ok.text());
@@ -2827,10 +3011,138 @@ async fn cjk_mentions_wake_exact_targets_and_done_task_review_is_idempotent() {
         Method::POST,
         &format!("/api/v1/tasks/{task_id}/review"),
         None,
-        Some(json!({ "approved": false, "findings": "file.rs:1 too late" })),
+        Some(json!({
+            "summary": "too late",
+            "findings": [{ "severity": "blocker", "file": "file.rs", "line": 1, "rationale": "too late" }]
+        })),
     )
     .await;
     assert_eq!(reject_done.status, StatusCode::CONFLICT, "{}", reject_done.text());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn api_v2_scheduler_workers_leases_and_api_md_parity() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+
+    // Default ProjectUpsert spawns zero resident Admin bots.
+    create_project(addr, "proj-v2", "V2", &repo).await;
+    let bots = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-v2", None, None)
+        .await
+        .json();
+    assert_eq!(bots.as_array().unwrap().len(), 0);
+
+    // Lane C without spec_key returns 400 spec_required_for_full_lane.
+    let bad_lane_c = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({ "project_id": "proj-v2", "title": "Critical", "lane": "full" })),
+    )
+    .await;
+    assert_eq!(bad_lane_c.status, StatusCode::BAD_REQUEST, "{}", bad_lane_c.text());
+    assert_eq!(bad_lane_c.json()["error"]["code"], "spec_required_for_full_lane");
+
+    // DAG cycle returns 400 invalid_dag_cycle.
+    let t_a = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({ "id": "cyc-a", "project_id": "proj-v2", "title": "A" })),
+    )
+    .await;
+    assert_eq!(t_a.status, StatusCode::OK);
+    let t_b = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({ "id": "cyc-b", "project_id": "proj-v2", "title": "B", "deps": ["cyc-a"] })),
+    )
+    .await;
+    assert_eq!(t_b.status, StatusCode::OK);
+    let cyc = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({ "id": "cyc-a", "project_id": "proj-v2", "title": "A", "deps": ["cyc-b"] })),
+    )
+    .await;
+    assert_eq!(cyc.status, StatusCode::BAD_REQUEST, "{}", cyc.text());
+    assert_eq!(cyc.json()["error"]["code"], "invalid_dag_cycle");
+
+    // Structured review blocker -> adjudicate drop -> auto-complete Done!
+    let t_rev = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({ "id": "rev-1", "project_id": "proj-v2", "title": "Reviewable", "status": "ready_for_review" })),
+    )
+    .await;
+    assert_eq!(t_rev.status, StatusCode::OK);
+    let rev = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks/rev-1/review",
+        None,
+        Some(json!({
+            "summary": "one blocker",
+            "findings": [{ "severity": "blocker", "file": "src/lib.rs", "line": 1, "rationale": "fp" }]
+        })),
+    )
+    .await;
+    assert_eq!(rev.status, StatusCode::OK, "{}", rev.text());
+    let adj = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks/rev-1/findings/1/0/adjudicate",
+        None,
+        Some(json!({ "adjudication": "drop", "note": "false positive" })),
+    )
+    .await;
+    assert_eq!(adj.status, StatusCode::OK, "{}", adj.text());
+    assert_eq!(adj.json()["status"], "done");
+
+    // Ratchets, workers, leases routes respond cleanly.
+    let ratchets = http_req(addr, Method::POST, "/api/v1/tasks/rev-1/ratchets/run", None, None).await;
+    assert_eq!(ratchets.status, StatusCode::OK, "{}", ratchets.text());
+    let workers = http_req(addr, Method::GET, "/api/v1/workers?project_id=proj-v2", None, None).await;
+    assert_eq!(workers.status, StatusCode::OK);
+    let missing_term = http_req(addr, Method::GET, "/api/v1/workers/no-such-run/terminal", None, None).await;
+    assert_eq!(missing_term.status, StatusCode::NOT_FOUND);
+    let missing_cancel = http_req(addr, Method::POST, "/api/v1/workers/no-such-run/cancel", None, None).await;
+    assert_eq!(missing_cancel.status, StatusCode::NOT_FOUND);
+    let leases = http_req(addr, Method::GET, "/api/v1/leases?project_id=proj-v2", None, None).await;
+    assert_eq!(leases.status, StatusCode::OK);
+
+    // Embedded /api.md parity check.
+    let api_md = http_req(addr, Method::GET, "/api.md", None, None).await.text();
+    for route in [
+        "/api/v1/capabilities",
+        "/api/v1/capabilities/bindings",
+        "/api/v1/capabilities/preview",
+        "/api/v1/capabilities/skills/import",
+        "/api/v1/tasks/:task_id/findings/:round/:idx/adjudicate",
+        "/api/v1/tasks/:task_id/ratchets/run",
+        "/api/v1/workers",
+        "/api/v1/workers/:run_id/terminal",
+        "/api/v1/workers/:run_id/cancel",
+        "/api/v1/leases",
+    ] {
+        assert!(api_md.contains(route), "docs/api.md missing {route}");
+    }
+    assert!(!api_md.contains("### `GET /api/v1/prompts`"));
+    assert!(!api_md.contains("### `POST /api/v1/prompts/"));
 
     harness.shutdown().await;
 }
@@ -2846,8 +3158,8 @@ async fn cross_project_inbox_and_chat_mentions_route_and_normalize_canonically()
     let (harness, addr) =
         DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
             .await;
-    create_project(addr, "proj-a", "Alpha", &repo_a).await;
-    create_project(addr, "proj-b", "Beta", &repo_b).await;
+    create_project_with_admin(addr, "proj-a", "Alpha", &repo_a).await;
+    create_project_with_admin(addr, "proj-b", "Beta", &repo_b).await;
 
     let admin_a = http_req(addr, Method::GET, "/api/v1/bots?project_id=proj-a", None, None)
         .await

@@ -386,7 +386,14 @@ pub fn worktree_changed_files(
     }
 
     if let Some(base) = base_ref {
-        let base_out = run_git(Some(worktree_path), &["diff", "--name-only", base])?;
+        // Diff against the worktree's fork point (`merge-base(base, HEAD)`) so parallel
+        // sibling tasks that advance `base` (e.g. `main`) do not appear as spurious deletions.
+        let diff_base = run_git(Some(worktree_path), &["merge-base", base, "HEAD"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base.to_string());
+        let base_out = run_git(Some(worktree_path), &["diff", "--name-only", &diff_base])?;
         for line in String::from_utf8_lossy(&base_out.stdout).lines() {
             if !line.is_empty() {
                 changed.insert(normalize_rel_path(&unquote_git_path(line)));

@@ -1,7 +1,8 @@
 use std::path::Path;
 use swarmoo_core::{
-    Config, ConfigPatch, CustomLlmApiConfig, EngineKind, Locale, ResetCardHookConfig, SafetyMode,
-    SwarmooPaths,
+    Config, ConfigPatch, CustomLlmApiConfig, DEFAULT_HOT_TOKEN_BUDGET,
+    DEFAULT_MAINTENANCE_INTERVAL_SECS, DEFAULT_MAX_CONCURRENT_WORKERS, EngineKind, Locale,
+    ResetCardHookConfig, SafetyMode, SchedulerConfig, SwarmooPaths,
 };
 
 #[test]
@@ -13,6 +14,10 @@ fn resolves_default_home_and_all_locked_subpaths() {
     assert_eq!(paths.db_file(), Path::new("/fake/home/.swarmoo/swarmoo.db"));
     assert_eq!(paths.pid_file(), Path::new("/fake/home/.swarmoo/daemon.pid"));
     assert_eq!(paths.prompts_dir(), Path::new("/fake/home/.swarmoo/prompts"));
+    assert_eq!(paths.skills_dir(), Path::new("/fake/home/.swarmoo/skills"));
+    assert_eq!(paths.scenarios_dir(), Path::new("/fake/home/.swarmoo/scenarios"));
+    assert_eq!(paths.bundles_dir(), Path::new("/fake/home/.swarmoo/bundles"));
+    assert_eq!(paths.versions_dir(), Path::new("/fake/home/.swarmoo/.versions"));
     assert_eq!(paths.templates_dir(), Path::new("/fake/home/.swarmoo/templates"));
     assert_eq!(
         paths.profile_dir("bot-1"),
@@ -28,6 +33,10 @@ fn resolves_default_home_and_all_locked_subpaths() {
     );
     assert_eq!(paths.backups_dir(), Path::new("/fake/home/.swarmoo/backups"));
     assert_eq!(paths.logs_dir(), Path::new("/fake/home/.swarmoo/logs"));
+    assert_eq!(
+        paths.worker_logs_dir(),
+        Path::new("/fake/home/.swarmoo/logs/workers")
+    );
     #[cfg(unix)]
     assert_eq!(
         paths.ipc_socket(),
@@ -59,9 +68,14 @@ fn respects_swarmoo_home_override_and_produces_absolute_paths_from_root() {
     for dir in [
         paths.home().to_path_buf(),
         paths.prompts_dir(),
+        paths.skills_dir(),
+        paths.scenarios_dir(),
+        paths.bundles_dir(),
+        paths.versions_dir(),
         paths.templates_dir(),
         paths.backups_dir(),
         paths.logs_dir(),
+        paths.worker_logs_dir(),
     ] {
         assert!(dir.is_dir(), "missing dir: {}", dir.display());
     }
@@ -89,10 +103,26 @@ fn config_defaults_match_spec_and_round_trip_toml() {
     assert!(cfg.sleepytoken.tier1_only);
     assert!(cfg.custom_llm_api.is_none());
     assert!(cfg.reset_card_hooks.is_empty());
+    assert_eq!(cfg.hot_token_budget, DEFAULT_HOT_TOKEN_BUDGET);
+    assert_eq!(cfg.hot_token_budget, 2_500);
+    assert_eq!(
+        cfg.scheduler.max_concurrent_workers,
+        DEFAULT_MAX_CONCURRENT_WORKERS
+    );
+    assert_eq!(
+        cfg.scheduler.maintenance_interval_secs,
+        DEFAULT_MAINTENANCE_INTERVAL_SECS
+    );
 
     let mut patched = cfg.clone();
     patched.apply_patch(ConfigPatch {
         locale: Some(Locale::Zh),
+        hot_token_budget: Some(3_000),
+        scheduler: Some(SchedulerConfig {
+            max_concurrent_workers: 6,
+            maintenance_interval_secs: 5,
+            default_ratchet_timeout_secs: 600,
+        }),
         custom_llm_api: Some(Some(CustomLlmApiConfig {
             base_url: "http://127.0.0.1:8080/v1".into(),
             model: "local-small".into(),

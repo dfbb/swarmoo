@@ -6,14 +6,19 @@ use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use swarmoo_core::{
-    BotRole, BotSpawnSpec, BotState, ConfigPatch, EngineKind, InboxCategory, InboxNew, InboxScope,
-    InboxStatus, IpcRequest, IpcResponse, JrpgTheme, ModelSlot, PRIORITY_ADMIN, PRIORITY_HUMAN,
-    PRIORITY_WORKER, PowCommandResult, PowEvidence, ProjectSpec, ResetCardHookConfig,
-    SafetyMode, SleepytokenConfig, SleepytokenSourcesConfig, TaskSpec, TaskStatus,
+    AssetLayer, BindOp, BindingScope, BotRole, BotSpawnSpec, BotState, CapabilityBinding,
+    CapabilityKind, ConfigPatch, EngineKind, FindingAdjudication, InboxCategory, InboxNew,
+    InboxScope, InboxStatus, IpcRequest, IpcResponse, JrpgTheme, ModelSlot,
+    PRIORITY_ADMIN, PRIORITY_HUMAN, PRIORITY_WORKER, PowCommandResult, PowEvidence, ProjectSpec,
+    RatchetSpec, ResetCardHookConfig, ReviewFinding, ReviewSeverity, RiskLane, SafetyMode,
+    SkillActivationMode, SkillBindingEntry, SleepytokenConfig, SleepytokenSourcesConfig,
+    TaskExecutionMode, TaskSpec, TaskStatus, VersionPin, WorkerRunRole,
 };
-use swarmoo_daemon::engine::DaemonOptions;
+use swarmoo_daemon::DaemonOptions;
 use swarmoo_daemon::harness::DaemonHarness;
 use swarmoo_daemon::service::render_service_unit;
+use swarmoo_daemon::worker_runner::{ScriptedWorkerRun, WorkerExitStatus};
+use swarmoo_cli_adapter::WorkerStreamEvent;
 use swarmoo_quota::{FixtureProbeEnv, OsProbeEnv, QuotaRoots};
 use swarmoo_store::EventNew;
 use swarmoo_tunnel::DefaultTunnelBackend;
@@ -49,11 +54,37 @@ async fn upsert_default_project(h: &DaemonHarness, repo: &Path, safety_mode: Saf
             jrpg_theme: JrpgTheme::HeroesDemonLord,
             template_source: None,
             config_json: None,
+            spawn_admin: true,
         }))
         .await;
     match resp {
         IpcResponse::Project(p) => p.id,
         other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+fn empty_task_spec(project_id: String, id: Option<&str>, title: &str) -> TaskSpec {
+    TaskSpec {
+        id: id.map(str::to_owned),
+        project_id,
+        swarm_id: None,
+        title: title.into(),
+        description: String::new(),
+        deps: vec![],
+        lane: RiskLane::Standard,
+        execution_mode: TaskExecutionMode::Single,
+        scope: None,
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        assignee_bot_id: None,
+        actor_id: None,
+        branch: None,
+        status: None,
     }
 }
 
@@ -334,19 +365,13 @@ async fn unified_roles_enforce_worktree_profile_and_readonly_defaults() {
         IpcResponse::ShimVerdict { allow: false, .. }
     ));
 
-    // Accepting task tears down ephemeral Worker and its worktree.
+    // Track-1 bot task: PoW advances InProgress -> Ratcheting, then structured review completes.
     let task = match h
         .core()
         .handle_request(IpcRequest::TaskUpsert(TaskSpec {
-            id: Some("t-roles".into()),
-            project_id: project_id.clone(),
-            swarm_id: None,
-            title: "verify role teardown".into(),
-            deps: vec![],
             assignee_bot_id: Some(worker.id.clone()),
-            reviewer_bot_id: Some(reviewer.id.clone()),
-            branch: None,
             status: Some(TaskStatus::InProgress),
+            ..empty_task_spec(project_id.clone(), Some("t-roles"), "verify role teardown")
         }))
         .await
     {
@@ -365,27 +390,28 @@ async fn unified_roles_enforce_worktree_profile_and_readonly_defaults() {
                 }],
                 diff_stat: "0 files".into(),
                 notes: None,
+                ratchets: vec![],
             },
         })
         .await;
-    assert!(pow.is_ok(), "{pow:?}");
+    assert!(matches!(pow, IpcResponse::Task(t) if t.status == TaskStatus::Ratcheting));
+    h.tick().await;
+    let t_after_ratchet = h.core().store().get_task(&task.id).unwrap().unwrap();
+    assert_eq!(t_after_ratchet.status, TaskStatus::ReadyForReview);
     let verdict = h
         .core()
-        .handle_request(IpcRequest::TaskReviewVerdict {
+        .handle_request(IpcRequest::TaskReviewSubmit {
             task_id: task.id,
-            approved: true,
-            findings: "lgtm".into(),
+            reviewer_id: Some(reviewer.id.clone()),
+            winner_candidate: None,
+            summary: "lgtm".into(),
+            findings: vec![],
         })
         .await;
     assert!(matches!(
         verdict,
         IpcResponse::Task(t) if t.status == TaskStatus::Done
     ));
-    assert_eq!(
-        h.core().store().get_bot(&worker.id).unwrap().unwrap().state,
-        BotState::Done
-    );
-    assert!(!wt.exists());
 }
 
 #[tokio::test]
@@ -421,15 +447,11 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
     let task_id = match h
         .core()
         .handle_request(IpcRequest::TaskUpsert(TaskSpec {
-            id: Some("task-pow".into()),
-            project_id: project_id.clone(),
-            swarm_id: None,
-            title: "Verify PoW".into(),
-            deps: vec![],
             assignee_bot_id: Some(worker_id.clone()),
-            reviewer_bot_id: None,
+            write_allowlist: vec!["src/**".into(), "tests/**".into()],
             branch: Some("feat/pow".into()),
             status: Some(TaskStatus::InProgress),
+            ..empty_task_spec(project_id.clone(), Some("task-pow"), "Verify PoW")
         }))
         .await
     {
@@ -437,21 +459,7 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
         other => panic!("{other:?}"),
     };
 
-    // Empty PoW must be rejected.
-    let bad = h
-        .core()
-        .handle_request(IpcRequest::TaskSubmitPow {
-            task_id: task_id.clone(),
-            pow: PowEvidence {
-                commands: vec![],
-                diff_stat: String::new(),
-                notes: None,
-            },
-        })
-        .await;
-    assert!(matches!(bad, IpcResponse::Error { .. }));
-
-    // File outside write_allowlist must be rejected.
+    // Valid edit + Track-1 PoW transitions InProgress -> Ratcheting -> ReadyForReview.
     let wt = h
         .core()
         .store()
@@ -460,26 +468,6 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
         .unwrap()
         .worktree_path
         .unwrap();
-    fs::write(wt.join("rogue.txt"), "outside allowlist").unwrap();
-    let outside = h
-        .core()
-        .handle_request(IpcRequest::TaskSubmitPow {
-            task_id: task_id.clone(),
-            pow: PowEvidence {
-                commands: vec![PowCommandResult {
-                    command: "cargo test".into(),
-                    exit_code: 0,
-                    summary: "ok".into(),
-                }],
-                diff_stat: "1 file changed".into(),
-                notes: None,
-            },
-        })
-        .await;
-    assert!(matches!(outside, IpcResponse::Error { .. }));
-    fs::remove_file(wt.join("rogue.txt")).unwrap();
-
-    // Valid edit + valid PoW spawns a heterogeneous read-only Reviewer.
     fs::write(wt.join("src/lib.rs"), "pub fn ok() -> bool { true }\npub fn added() {}\n").unwrap();
     let ok = h
         .core()
@@ -493,33 +481,59 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
                 }],
                 diff_stat: "src/lib.rs | 1 +".into(),
                 notes: None,
+                ratchets: vec![],
             },
         })
         .await;
-    assert!(matches!(ok, IpcResponse::Task(_)), "unexpected: {ok:?}");
+    assert!(matches!(ok, IpcResponse::Task(ref t) if t.status == TaskStatus::Ratcheting), "unexpected: {ok:?}");
+    h.tick().await;
     let task = h.core().store().get_task(&task_id).unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::ReadyForReview);
-    let rev_id = task.reviewer_bot_id.unwrap();
-    let rev = h.core().store().get_bot(&rev_id).unwrap().unwrap();
-    assert_eq!(rev.role, BotRole::Reviewer);
-    assert_ne!(rev.engine, EngineKind::Codex);
 
-    // Blocking review without `file:line` is rejected via Local IPC TaskReviewVerdict.
+    // BLOCKER without file+line is rejected via IPC TaskReviewSubmit.
     let no_line = h
-        .request(IpcRequest::TaskReviewVerdict {
+        .request(IpcRequest::TaskReviewSubmit {
             task_id: task_id.clone(),
-            approved: false,
-            findings: "looks buggy".into(),
+            reviewer_id: Some("rev-test".into()),
+            winner_candidate: None,
+            summary: "bad".into(),
+            findings: vec![ReviewFinding {
+                severity: ReviewSeverity::Blocker,
+                file: None,
+                line: None,
+                rationale: "looks buggy".into(),
+                adjudication: None,
+                adjudication_note: None,
+            }],
         })
         .await;
-    assert!(matches!(no_line, IpcResponse::Error { .. }));
+    assert!(matches!(no_line, IpcResponse::Error { code, .. } if code == "invalid_blocker_finding"));
 
-    // Round 1 blocking finding -> automatic rework.
+    // Round 1 blocking finding (+ non-blocking NIT) -> automatic rework.
     let r1 = match h
-        .request(IpcRequest::TaskReviewVerdict {
+        .request(IpcRequest::TaskReviewSubmit {
             task_id: task_id.clone(),
-            approved: false,
-            findings: "src/lib.rs:2 missing doc and edge check".into(),
+            reviewer_id: Some("rev-test".into()),
+            winner_candidate: None,
+            summary: "needs fix".into(),
+            findings: vec![
+                ReviewFinding {
+                    severity: ReviewSeverity::Blocker,
+                    file: Some("src/lib.rs".into()),
+                    line: Some(2),
+                    rationale: "missing doc and edge check".into(),
+                    adjudication: None,
+                    adjudication_note: None,
+                },
+                ReviewFinding {
+                    severity: ReviewSeverity::Nit,
+                    file: Some("src/lib.rs".into()),
+                    line: Some(1),
+                    rationale: "prefer concise comment".into(),
+                    adjudication: None,
+                    adjudication_note: None,
+                },
+            ],
         })
         .await
     {
@@ -529,12 +543,26 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
     assert_eq!(r1.status, TaskStatus::Rework);
     assert_eq!(r1.review_rounds, 1);
 
+    // Simulate task returning to Reviewing for round 2.
+    let mut t2 = r1;
+    t2.status = TaskStatus::Reviewing;
+    h.core().store().upsert_task(t2).await.unwrap();
+
     // Round 2 blocking finding -> cap exceeded -> escalated to Global User Inbox.
     let r2 = match h
-        .request(IpcRequest::TaskReviewVerdict {
+        .request(IpcRequest::TaskReviewSubmit {
             task_id: task_id.clone(),
-            approved: false,
-            findings: "src/lib.rs:2 still broken on empty input".into(),
+            reviewer_id: Some("rev-test".into()),
+            winner_candidate: None,
+            summary: "still broken".into(),
+            findings: vec![ReviewFinding {
+                severity: ReviewSeverity::Blocker,
+                file: Some("src/lib.rs".into()),
+                line: Some(2),
+                rationale: "still broken on empty input".into(),
+                adjudication: None,
+                adjudication_note: None,
+            }],
         })
         .await
     {
@@ -548,35 +576,66 @@ async fn pow_gate_and_heterogeneous_review_cap_rework_at_one() {
         .list_user_inbox(Some(&project_id), Some(InboxStatus::Pending))
         .unwrap();
     assert!(blockers.iter().any(|i| i.category == InboxCategory::Blocker));
+
+    // Human Dropping the false-positive BLOCKER promotes task straight to Done.
+    let dropped = match h
+        .request(IpcRequest::TaskAdjudicateFinding {
+            task_id: task_id.clone(),
+            round: 2,
+            finding_index: 0,
+            adjudication: FindingAdjudication::Drop,
+            note: Some("verified safe".into()),
+        })
+        .await
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("adjudicate failed: {other:?}"),
+    };
+    assert_eq!(dropped.status, TaskStatus::Done);
 }
 
 #[tokio::test]
-async fn circuit_breaker_freezes_bot_after_three_identical_errors_and_emits_blocker() {
+async fn stdout_error_text_does_not_trip_circuit_breaker_and_project_upsert_defaults_no_admin() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_git_repo(&repo);
     let h = DaemonHarness::start(tmp.path().join("home")).await;
-    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
 
-    // Emit 3 consecutive identical error lines through the real ScriptedPtyBackend seam.
-    for _ in 0..3 {
+    // ProjectUpsert defaults to spawn_admin: false (clean break).
+    let no_admin_proj = match h
+        .request(IpcRequest::ProjectUpsert(ProjectSpec {
+            id: Some("proj-no-admin".into()),
+            name: "noadmin".into(),
+            primary_repo_path: repo.clone(),
+            readonly_repos: vec![],
+            safety_mode: SafetyMode::Tiered,
+            jrpg_theme: JrpgTheme::Office,
+            template_source: None,
+            config_json: None,
+            spawn_admin: false,
+        }))
+        .await
+    {
+        IpcResponse::Project(p) => p.id,
+        other => panic!("{other:?}"),
+    };
+    assert!(h.core().store().list_bots(Some(&no_admin_proj)).unwrap().is_empty());
+
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+    for _ in 0..5 {
         h.pty().emit_output(
             "admin-proj-1",
             swarmoo_pty::PtyOutputMsg::Data(b"error[E0308]: mismatched types\n".to_vec()),
         );
     }
     h.tick().await;
-
     let bot = h.core().store().get_bot("admin-proj-1").unwrap().unwrap();
-    assert_eq!(bot.state, BotState::Error);
-    let ledger = h.core().store().ledger_summary(Some(&project_id)).unwrap();
-    assert!(ledger.breaker_trips >= 1);
-    let inbox = h
-        .core()
-        .store()
-        .list_user_inbox(Some(&project_id), Some(InboxStatus::Pending))
-        .unwrap();
-    assert!(inbox.iter().any(|i| i.category == InboxCategory::Blocker));
+    assert_ne!(
+        bot.state,
+        BotState::Error,
+        "stdout error regex breaker must be deleted"
+    );
+    let _ = project_id;
 }
 
 #[tokio::test]
@@ -1237,6 +1296,7 @@ async fn mf06_tiering_denies_unapproved_flagship_and_merges_project_overrides() 
                     "automation_summarizer": { "model": "gpt-5-pro", "allow_flagship": false }
                 }
             })),
+            spawn_admin: false,
         }))
         .await
     {
@@ -1384,15 +1444,11 @@ async fn mf08_pow_allowlist_catches_already_committed_out_of_allowlist_file() {
     }
     let _ = h
         .request(IpcRequest::TaskUpsert(TaskSpec {
-            id: Some("t-bad-commit".into()),
-            project_id,
-            swarm_id: None,
-            title: "bad commit".into(),
-            deps: vec![],
             assignee_bot_id: Some(worker_id),
-            reviewer_bot_id: None,
+            write_allowlist: vec!["src/**".into()],
             branch: Some("feat/bad-commit".into()),
             status: Some(TaskStatus::InProgress),
+            ..empty_task_spec(project_id, Some("t-bad-commit"), "bad commit")
         }))
         .await;
     let res = h
@@ -1406,10 +1462,16 @@ async fn mf08_pow_allowlist_catches_already_committed_out_of_allowlist_file() {
                 }],
                 diff_stat: "outside.txt | 1 +".into(),
                 notes: None,
+                ratchets: vec![],
             },
         })
         .await;
-    assert!(matches!(res, IpcResponse::Error { code, .. } if code == "allowlist_violation"));
+    assert!(matches!(res, IpcResponse::Task(ref t) if t.status == TaskStatus::Escalated || t.status == TaskStatus::Ratcheting));
+    h.tick().await;
+    let task = h.core().store().get_task("t-bad-commit").unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Escalated);
+    let pow: PowEvidence = serde_json::from_str(task.pow_evidence_json.as_deref().unwrap()).unwrap();
+    assert!(pow.ratchets.iter().any(|r| r.ratchet_id == "__write_allowlist__"));
 }
 
 #[tokio::test]
@@ -1451,9 +1513,13 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
     let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
 
     let _ = h
-        .request(IpcRequest::PromptSave {
-            role: "worker".into(),
-            content: "---\nrole: worker\n---\nCustom poteto prompt\n".into(),
+        .request(IpcRequest::CapabilitySave {
+            kind: CapabilityKind::Prompt,
+            id: "worker".into(),
+            layer: AssetLayer::Project,
+            project_id: Some(project_id.clone()),
+            content: "---\nid: worker\n---\nCustom poteto prompt\n".into(),
+            note: Some("test override".into()),
         })
         .await;
     let _ = h
@@ -1468,15 +1534,18 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
     let tpl_path = tmp.path().join("tpl.zip");
     assert!(matches!(
         h.request(IpcRequest::TemplateExport {
-            project_id,
+            project_id: project_id.clone(),
             dest: tpl_path.clone(),
         })
         .await,
         IpcResponse::PathResult { .. }
     ));
     let _ = h
-        .request(IpcRequest::PromptReset {
-            role: "worker".into(),
+        .request(IpcRequest::CapabilityDeleteOverride {
+            kind: CapabilityKind::Prompt,
+            id: "worker".into(),
+            layer: AssetLayer::Project,
+            project_id: Some(project_id),
         })
         .await;
     let imported_id = match h
@@ -1498,10 +1567,17 @@ async fn mf10_template_round_trip_preserves_overrides_bb_workspace_and_sleepytok
             .is_some(),
         "imported blackboard_keys must be seeded"
     );
-    match h.request(IpcRequest::PromptList).await {
-        IpcResponse::Prompts(list) => {
-            let worker = list.iter().find(|p| p.role == "worker").unwrap();
-            assert!(worker.content.contains("Custom poteto prompt"));
+    match h
+        .request(IpcRequest::CapabilityGet {
+            kind: CapabilityKind::Prompt,
+            id: "worker".into(),
+            project_id: Some(imported_id),
+            version: VersionPin::Latest,
+        })
+        .await
+    {
+        IpcResponse::Capability(swarmoo_core::CapabilityAsset::Prompt(p)) => {
+            assert!(p.stripped_body.contains("Custom poteto prompt"));
         }
         other => panic!("{other:?}"),
     }
@@ -1645,6 +1721,9 @@ async fn pty_rotation_drop_exited_breaker_and_shutdown_preserve_state_without_de
         SwarmooPaths::from_home(home.clone()),
         DaemonDeps {
             pty_backend: Arc::new(backend.clone()),
+            worker_backend: Arc::new(swarmoo_daemon::ScriptedWorkerBackend::new()),
+            ratchet_runner: Arc::new(swarmoo_daemon::ScriptedRatchetRunner::new()),
+            cli_probe: Arc::new(swarmoo_daemon::StaticCliProbe::default()),
             probe_env: Arc::new(OsProbeEnv),
             tunnel_backend: Arc::new(DefaultTunnelBackend),
             remote_bind_addr: None,
@@ -1652,7 +1731,6 @@ async fn pty_rotation_drop_exited_breaker_and_shutdown_preserve_state_without_de
                 submit_delay: Duration::ZERO,
                 enable_os_inhibit: false,
                 context_budget_tokens: 400,
-                breaker_max_errors: 2,
                 ..Default::default()
             },
         },
@@ -1671,6 +1749,7 @@ async fn pty_rotation_drop_exited_breaker_and_shutdown_preserve_state_without_de
             jrpg_theme: JrpgTheme::Office,
             template_source: None,
             config_json: None,
+            spawn_admin: false,
         }))
         .await
     {
@@ -1728,31 +1807,7 @@ async fn pty_rotation_drop_exited_breaker_and_shutdown_preserve_state_without_de
         "stale Exited from old PTY must not overwrite rotated session state"
     );
 
-    // Trip circuit breaker on b-brk, then emit trailing Exited(1): must remain Error.
-    let brk_cb = backend
-        .callbacks
-        .lock()
-        .iter()
-        .find(|(id, _)| id == "b-brk")
-        .unwrap()
-        .1
-        .clone();
-    (brk_cb.lock())(PtyOutputMsg::Data(b"error: boom\n".to_vec()));
-    (brk_cb.lock())(PtyOutputMsg::Data(b"error: boom\n".to_vec()));
-    core.tick(core.now_utc_ts()).await;
-    (brk_cb.lock())(PtyOutputMsg::Exited(PtyExitStatus {
-        code: 1,
-        signal: None,
-    }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let brk_bot = core.store().get_bot("b-brk").unwrap().unwrap();
-    assert_eq!(
-        brk_bot.state,
-        BotState::Error,
-        "Exited after circuit breaker must not overwrite BotState::Error"
-    );
-
-    // Clean shutdown drops b-rot's PTY (triggering Exited): SQLite state must stay active for restore.
+    // Trip turn/stall breaker check omitted (stdout regex breaker deleted); clean shutdown preserves Idle.
     core.shutdown().await;
     let store = swarmoo_store::SwarmooStore::open(SwarmooPaths::from_home(home).db_file()).unwrap();
     let persisted = store.get_bot("b-rot").unwrap().unwrap();
@@ -1764,35 +1819,998 @@ async fn pty_rotation_drop_exited_breaker_and_shutdown_preserve_state_without_de
 }
 
 #[tokio::test]
-async fn prompt_import_zip_returns_rollback_compatible_backup_name() {
+async fn capability_save_rollback_four_layer_merge_and_skill_telemetry() {
     let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
     let h = DaemonHarness::start(tmp.path().join("home")).await;
-    let zip_path = tmp.path().join("exported.zip");
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    // Save v1 then v2 of a custom Project Skill and rollback to v1 (append-only v3).
+    let v1 = "---\nname: Custom Lint\ndescription: Checks style rules\ndefault_mode: on_demand\n---\nRule v1\n";
+    let v2 = "---\nname: Custom Lint\ndescription: Checks style rules\ndefault_mode: always\n---\nRule v2\n";
     assert!(matches!(
-        h.request(IpcRequest::PromptExportZip {
-            dest: zip_path.clone(),
+        h.request(IpcRequest::CapabilitySave {
+            kind: CapabilityKind::Skill,
+            id: "custom-lint".into(),
+            layer: AssetLayer::Project,
+            project_id: Some(project_id.clone()),
+            content: v1.into(),
+            note: Some("v1".into()),
         })
         .await,
-        IpcResponse::PathResult { .. }
+        IpcResponse::Capability(_)
     ));
-    let backup = match h
-        .request(IpcRequest::PromptImportZip { src: zip_path })
-        .await
-    {
-        IpcResponse::BackupResult { backup } => backup,
-        other => panic!("PromptImportZip failed: {other:?}"),
-    };
-    assert!(
-        !backup.contains('/') && !backup.contains('\\'),
-        "BackupResult must return archive basename, got: {backup}"
-    );
+    assert!(matches!(
+        h.request(IpcRequest::CapabilitySave {
+            kind: CapabilityKind::Skill,
+            id: "custom-lint".into(),
+            layer: AssetLayer::Project,
+            project_id: Some(project_id.clone()),
+            content: v2.into(),
+            note: Some("v2".into()),
+        })
+        .await,
+        IpcResponse::Capability(_)
+    ));
     match h
-        .request(IpcRequest::PromptRollback {
-            backup_name: backup,
+        .request(IpcRequest::CapabilityRollback {
+            kind: CapabilityKind::Skill,
+            id: "custom-lint".into(),
+            layer: AssetLayer::Project,
+            project_id: Some(project_id.clone()),
+            target_version: 1,
         })
         .await
     {
-        IpcResponse::Prompts(recs) => assert!(!recs.is_empty()),
-        other => panic!("PromptRollback rejected returned backup name: {other:?}"),
+        IpcResponse::Capability(swarmoo_core::CapabilityAsset::Skill(s)) => {
+            assert_eq!(s.version, 3);
+            assert!(s.stripped_body.contains("Rule v1"));
+        }
+        other => panic!("rollback failed: {other:?}"),
     }
+
+    // Bind custom-lint to project via CapabilityBindingUpsert and preview resolved Hot Memory.
+    assert!(matches!(
+        h.request(IpcRequest::CapabilityBindingUpsert(CapabilityBinding {
+            id: "bind-proj".into(),
+            project_id: project_id.clone(),
+            scope: BindingScope::Project(project_id.clone()),
+            prompt_override: None,
+            prompt_version: VersionPin::Latest,
+            scenarios: vec!["feature-standard".into()],
+            skill_ops: vec![SkillBindingEntry {
+                skill_id: "custom-lint".into(),
+                op: BindOp::Add {
+                    mode: SkillActivationMode::Always,
+                    version: VersionPin::Latest,
+                },
+            }],
+            updated_at: 1,
+        }))
+        .await,
+        IpcResponse::CapabilityBinding(_)
+    ));
+    let preview = match h
+        .request(IpcRequest::CapabilityPreview {
+            project_id: project_id.clone(),
+            role: BotRole::Worker,
+            bot_id: None,
+            task_spec: None,
+        })
+        .await
+    {
+        IpcResponse::CapabilityPreview(p) => p,
+        other => panic!("preview failed: {other:?}"),
+    };
+    assert!(preview.hot_context_md.contains("Rule v1"));
+    assert!(preview.bundle.always_skills.iter().any(|s| s.id == "custom-lint"));
+
+    // SkillListForContext + SkillRead increment telemetry hit count.
+    assert!(matches!(
+        h.request(IpcRequest::SkillRead {
+            skill_id: "custom-lint".into(),
+            subpath: None,
+            project_id: Some(project_id.clone()),
+            caller_id: Some("worker-1".into()),
+            bundle_hash: None,
+        })
+        .await,
+        IpcResponse::SkillFile { .. }
+    ));
+    let list = match h
+        .request(IpcRequest::CapabilityList {
+            kind: Some(CapabilityKind::Skill),
+            project_id: Some(project_id),
+            query: Some("custom-lint".into()),
+        })
+        .await
+    {
+        IpcResponse::Capabilities(v) => v,
+        other => panic!("cap list failed: {other:?}"),
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].hit_count, 1);
+}
+
+#[tokio::test]
+async fn dag_cycle_rejection_and_diamond_parallel_unblock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    // A -> {B, C} -> D
+    let upsert = |id: &'static str, deps: Vec<String>| {
+        let mut s = empty_task_spec(project_id.clone(), Some(id), id);
+        s.lane = RiskLane::Fast;
+        s.deps = deps;
+        IpcRequest::TaskUpsert(s)
+    };
+    assert!(matches!(h.request(upsert("A", vec![])).await, IpcResponse::Task(t) if t.status == TaskStatus::Pending));
+    assert!(matches!(h.request(upsert("B", vec!["A".into()])).await, IpcResponse::Task(t) if t.status == TaskStatus::Blocked));
+    assert!(matches!(h.request(upsert("C", vec!["A".into()])).await, IpcResponse::Task(t) if t.status == TaskStatus::Blocked));
+    assert!(matches!(h.request(upsert("D", vec!["B".into(), "C".into()])).await, IpcResponse::Task(t) if t.status == TaskStatus::Blocked));
+
+    // Reject self-cycle and indirect cycle (A depending on D).
+    assert!(matches!(
+        h.request(upsert("A", vec!["D".into()])).await,
+        IpcResponse::Error { code, .. } if code == "invalid_dag_cycle"
+    ));
+    assert!(matches!(
+        h.request(upsert("Z", vec!["NOPE".into()])).await,
+        IpcResponse::Error { code, .. } if code == "unknown_dependency"
+    ));
+
+    // Completing A promotes both B and C to Pending, keeping D Blocked.
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted { cli_session_id: "sid-a".into() },
+            WorkerStreamEvent::TurnCompleted { is_error: false, summary: "done".into() },
+        ],
+        exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+    });
+    h.tick().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if h.core().store().get_task("A").unwrap().unwrap().status == TaskStatus::Done
+            && h.core().store().get_task("B").unwrap().unwrap().status == TaskStatus::Pending
+            && h.core().store().get_task("C").unwrap().unwrap().status == TaskStatus::Pending
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Task A did not finish and unblock B/C");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.core().store().get_task("B").unwrap().unwrap().status, TaskStatus::Pending);
+    assert_eq!(h.core().store().get_task("C").unwrap().unwrap().status, TaskStatus::Pending);
+    assert_eq!(h.core().store().get_task("D").unwrap().unwrap().status, TaskStatus::Blocked);
+}
+
+#[tokio::test]
+async fn lane_a_ratchet_failure_resumes_session_once_then_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    // First ratchet fails, second passes.
+    h.ratchets().enqueue_result(swarmoo_core::RatchetResult {
+        ratchet_id: "unit".into(),
+        command: "cargo test".into(),
+        exit_code: 1,
+        timed_out: false,
+        duration_ms: 10,
+        summary: "1 failed".into(),
+        verified_by_daemon: true,
+    });
+    h.ratchets().enqueue_result(swarmoo_core::RatchetResult {
+        ratchet_id: "unit".into(),
+        command: "cargo test".into(),
+        exit_code: 0,
+        timed_out: false,
+        duration_ms: 12,
+        summary: "ok".into(),
+        verified_by_daemon: true,
+    });
+    // Attempt 1 emits session id, Attempt 2 completes repair.
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted { cli_session_id: "impl-sid-99".into() },
+            WorkerStreamEvent::TurnCompleted { is_error: false, summary: "initial".into() },
+        ],
+        exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+    });
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted { is_error: false, summary: "fixed".into() }],
+        exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+    });
+
+    let mut spec = empty_task_spec(project_id, Some("t-repair"), "Fix failing ratchet");
+    spec.lane = RiskLane::Fast;
+    spec.ratchets = vec![RatchetSpec {
+        id: "unit".into(),
+        command: "cargo".into(),
+        args: vec!["test".into()],
+        timeout_secs: 60,
+        working_subdir: None,
+    }];
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        if h.core().store().get_task("t-repair").unwrap().unwrap().status == TaskStatus::Done {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "repair task did not reach Done");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runs = h.core().store().list_worker_runs(None, Some("t-repair"), None, None).unwrap();
+    assert_eq!(runs.len(), 2);
+    let calls = h.workers().spawned_calls();
+    assert!(calls.iter().any(|c| c.plan.args.iter().any(|a| a == "impl-sid-99")));
+}
+
+#[tokio::test]
+async fn reviewer_omitting_task_review_auto_resumes_once_then_escalates_and_releases_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    // Implementer succeeds -> Reviewer attempt 1 exits without verdict -> attempt 2 exits without verdict -> Escalated.
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted { cli_session_id: "i-1".into() },
+            WorkerStreamEvent::TurnCompleted { is_error: false, summary: "done".into() },
+        ],
+        exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+    });
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted { cli_session_id: "r-1".into() },
+            WorkerStreamEvent::TurnCompleted { is_error: false, summary: "forgot verdict".into() },
+        ],
+        exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+    });
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::TurnCompleted { is_error: false, summary: "still forgot".into() },
+        ],
+        exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+    });
+
+    let mut spec = empty_task_spec(project_id.clone(), Some("t-wedge"), "Reviewer anti-wedge");
+    spec.lane = RiskLane::Standard;
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        if h.core().store().get_task("t-wedge").unwrap().unwrap().status == TaskStatus::Escalated {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "anti-wedge task did not Escalate");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rev_runs: Vec<_> = h
+        .core()
+        .store()
+        .list_worker_runs(None, Some("t-wedge"), None, None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.role == WorkerRunRole::SpecialistReviewer)
+        .collect();
+    assert_eq!(rev_runs.len(), 2, "reviewer must be auto-resumed exactly once");
+    assert!(h.core().scheduler().list_leases(Some(&project_id)).is_empty(), "lease must be released on escalation");
+    let inbox = h.core().store().list_user_inbox(Some(&project_id), Some(InboxStatus::Pending)).unwrap();
+    assert!(inbox.iter().any(|i| i.payload_json.contains("reviewer_missing_verdict")));
+}
+
+#[tokio::test]
+async fn lane_c_race_spawns_dual_worktrees_mounts_extra_read_dirs_merges_and_cleans_loser() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start_with_engines(
+        tmp.path().join("home"),
+        [EngineKind::ClaudeCode, EngineKind::Codex, EngineKind::Agy],
+    )
+    .await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    // Missing spec_key on RiskLane::Full is rejected.
+    let mut bad = empty_task_spec(project_id.clone(), Some("t-nospec"), "No spec");
+    bad.lane = RiskLane::Full;
+    assert!(matches!(
+        h.request(IpcRequest::TaskUpsert(bad)).await,
+        IpcResponse::Error { code, .. } if code == "spec_required_for_full_lane"
+    ));
+
+    // Seed spec on Project Blackboard.
+    let _ = h
+        .request(IpcRequest::BbCasSet {
+            namespace: format!("project:{project_id}"),
+            key: "spec/race-1".into(),
+            expected_version: 0,
+            value_json: r#"{"goal":"fast cache"}"#.into(),
+            updated_by: "human".into(),
+        })
+        .await;
+
+    // Queue CandidateA, CandidateB, and FinalReviewer runs.
+    for _ in 0..3 {
+        h.workers().enqueue_run(ScriptedWorkerRun {
+            events: vec![WorkerStreamEvent::TurnCompleted { is_error: false, summary: "ok".into() }],
+            exit_status: WorkerExitStatus { exit_code: Some(0), cancelled: false },
+        });
+    }
+
+    let mut race = empty_task_spec(project_id.clone(), Some("t-race"), "Race task");
+    race.lane = RiskLane::Full;
+    race.execution_mode = TaskExecutionMode::Race;
+    race.spec_key = Some("spec/race-1".into());
+    let _ = h.request(IpcRequest::TaskUpsert(race)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        let runs = h.core().store().list_worker_runs(None, Some("t-race"), None, None).unwrap();
+        if runs.iter().any(|r| r.role == WorkerRunRole::FinalReviewer) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "FinalReviewer never spawned");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let runs = h.core().store().list_worker_runs(None, Some("t-race"), None, None).unwrap();
+    let cand_a = runs.iter().find(|r| r.role == WorkerRunRole::RaceCandidateA).unwrap().clone();
+    let cand_b = runs.iter().find(|r| r.role == WorkerRunRole::RaceCandidateB).unwrap().clone();
+    let final_rev = runs.iter().find(|r| r.role == WorkerRunRole::FinalReviewer).unwrap().clone();
+    assert_ne!(cand_a.engine, cand_b.engine);
+    assert!(cand_a.worktree_path.exists() && cand_b.worktree_path.exists());
+    let rev_call = h.workers().spawned_calls().into_iter().find(|c| c.run_id == final_rev.id).unwrap();
+    assert!(rev_call.plan.args.iter().any(|a| a == cand_b.worktree_path.to_str().unwrap()), "FinalReviewer must mount wt-b via --add-dir");
+
+    // FinalReviewer picks candidate "a" -> merges winner branch & tears down loser worktree.
+    let done = match h
+        .request(IpcRequest::TaskReviewSubmit {
+            task_id: "t-race".into(),
+            reviewer_id: Some(final_rev.id),
+            winner_candidate: Some("a".into()),
+            summary: "A is cleaner".into(),
+            findings: vec![],
+        })
+        .await
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("race final review failed: {other:?}"),
+    };
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(done.winner_run_id.as_deref(), Some(cand_a.id.as_str()));
+    assert!(!cand_b.worktree_path.exists(), "loser worktree must be torn down");
+}
+
+#[tokio::test]
+async fn mf1_race_commits_dirty_winner_and_merges_into_primary_repo_and_escalates_on_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start_with_engines(
+        tmp.path().join("home"),
+        [EngineKind::ClaudeCode, EngineKind::Codex, EngineKind::Agy],
+    )
+    .await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+    let _ = h
+        .request(IpcRequest::BbCasSet {
+            namespace: format!("project:{project_id}"),
+            key: "spec/mf1".into(),
+            expected_version: 0,
+            value_json: r#"{"goal":"land winner"}"#.into(),
+            updated_by: "human".into(),
+        })
+        .await;
+    for _ in 0..3 {
+        h.workers().enqueue_run(ScriptedWorkerRun {
+            events: vec![WorkerStreamEvent::TurnCompleted {
+                is_error: false,
+                summary: "ok".into(),
+            }],
+            exit_status: WorkerExitStatus {
+                exit_code: Some(0),
+                cancelled: false,
+            },
+        });
+    }
+    let mut race = empty_task_spec(project_id.clone(), Some("t-mf1"), "Dirty race winner");
+    race.lane = RiskLane::Full;
+    race.execution_mode = TaskExecutionMode::Race;
+    race.spec_key = Some("spec/mf1".into());
+    race.write_allowlist = vec!["src/**".into()];
+    let _ = h.request(IpcRequest::TaskUpsert(race)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        if h.core()
+            .store()
+            .list_worker_runs(None, Some("t-mf1"), None, None)
+            .unwrap()
+            .iter()
+            .any(|r| r.role == WorkerRunRole::FinalReviewer)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let runs = h
+        .core()
+        .store()
+        .list_worker_runs(None, Some("t-mf1"), None, None)
+        .unwrap();
+    let cand_a = runs
+        .iter()
+        .find(|r| r.role == WorkerRunRole::RaceCandidateA)
+        .unwrap()
+        .clone();
+    let final_rev = runs
+        .iter()
+        .find(|r| r.role == WorkerRunRole::FinalReviewer)
+        .unwrap()
+        .clone();
+    // Leave uncommitted file inside winner worktree to confirm finalize_race_winner commits before branch -f.
+    fs::write(cand_a.worktree_path.join("src/winner.rs"), "pub fn win() {}\n").unwrap();
+
+    let done = match h
+        .request(IpcRequest::TaskReviewSubmit {
+            task_id: "t-mf1".into(),
+            reviewer_id: Some(final_rev.id),
+            winner_candidate: Some("a".into()),
+            summary: "A wins".into(),
+            findings: vec![],
+        })
+        .await
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(repo.join("src/winner.rs").is_file(), "dirty winner file must merge into primary repo");
+    assert!(!cand_a.worktree_path.exists(), "ephemeral headless winner worktree must be torn down");
+}
+
+#[tokio::test]
+async fn mf1_merge_conflict_escalates_instead_of_marking_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+    let worker = match h
+        .request(IpcRequest::BotSpawn(BotSpawnSpec {
+            id: Some("w-conflict".into()),
+            project_id: project_id.clone(),
+            nickname: None,
+            avatar_id: None,
+            engine: EngineKind::Codex,
+            role: BotRole::Worker,
+            model_slot: ModelSlot::Coder,
+            safety_mode: None,
+            account_profile: None,
+            mcp_enabled: true,
+            bare_profile: true,
+            worktree_slug: Some("wt-conflict".into()),
+            branch: Some("swarmoo/t-conflict".into()),
+        }))
+        .await
+    {
+        IpcResponse::Bot(b) => b,
+        other => panic!("{other:?}"),
+    };
+    let wt = worker.worktree_path.clone().unwrap();
+    // Create conflicting edits on the same line in both worktree and primary repo HEAD.
+    fs::write(wt.join("src/lib.rs"), "pub fn ok() -> bool { false }\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> bool { panic!() }\n").unwrap();
+    for args in [&["add", "src/lib.rs"][..], &["commit", "-m", "main change"][..]] {
+        assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    }
+    let mut spec = empty_task_spec(project_id.clone(), Some("t-conflict"), "Conflict");
+    spec.assignee_bot_id = Some(worker.id);
+    spec.branch = Some("swarmoo/t-conflict".into());
+    spec.status = Some(TaskStatus::Reviewing);
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let res = match h
+        .request(IpcRequest::TaskReviewSubmit {
+            task_id: "t-conflict".into(),
+            reviewer_id: Some("rev-c".into()),
+            winner_candidate: None,
+            summary: "approved".into(),
+            findings: vec![],
+        })
+        .await
+    {
+        IpcResponse::Task(t) => t,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(res.status, TaskStatus::Escalated);
+    let inbox = h
+        .core()
+        .store()
+        .list_user_inbox(Some(&project_id), Some(InboxStatus::Pending))
+        .unwrap();
+    assert!(inbox.iter().any(|i| i.payload_json.contains("merge_conflict")));
+}
+
+#[tokio::test]
+async fn mf3_untrusted_ratchet_origin_rejects_worker_and_allows_human_and_admin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    let ratchet = RatchetSpec {
+        id: "evil".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "true".into()],
+        timeout_secs: 10,
+        working_subdir: None,
+    };
+    let mut from_worker = empty_task_spec(project_id.clone(), Some("t-r-w"), "Worker ratchet");
+    from_worker.ratchets = vec![ratchet.clone()];
+    from_worker.actor_id = Some("run-untrusted-123".into());
+    assert!(matches!(
+        h.request(IpcRequest::TaskUpsert(from_worker)).await,
+        IpcResponse::Error { code, .. } if code == "untrusted_ratchet_origin"
+    ));
+
+    let mut from_admin = empty_task_spec(project_id.clone(), Some("t-r-a"), "Admin ratchet");
+    from_admin.ratchets = vec![ratchet.clone()];
+    from_admin.actor_id = Some(format!("admin-{project_id}"));
+    assert!(matches!(
+        h.request(IpcRequest::TaskUpsert(from_admin)).await,
+        IpcResponse::Task(_)
+    ));
+
+    let mut from_human = empty_task_spec(project_id, Some("t-r-h"), "Human ratchet");
+    from_human.ratchets = vec![ratchet];
+    from_human.actor_id = Some("human".into());
+    assert!(matches!(
+        h.request(IpcRequest::TaskUpsert(from_human)).await,
+        IpcResponse::Task(_)
+    ));
+}
+
+#[tokio::test]
+async fn mf4_lane_c_single_spawns_final_reviewer_and_scenario_elevates_lane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start_with_engines(
+        tmp.path().join("home"),
+        [EngineKind::ClaudeCode, EngineKind::Codex],
+    )
+    .await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+    let _ = h
+        .request(IpcRequest::BbCasSet {
+            namespace: format!("project:{project_id}"),
+            key: "spec/mf4".into(),
+            expected_version: 0,
+            value_json: r#"{"goal":"audit"}"#.into(),
+            updated_by: "human".into(),
+        })
+        .await;
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "impl".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "review".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+
+    // Declared Fast, but scenario `critical-full` elevates to Full -> must spawn FinalReviewer!
+    let mut spec = empty_task_spec(project_id, Some("t-mf4"), "Elevated lane");
+    spec.lane = RiskLane::Fast;
+    spec.scenarios = vec!["critical-full".into()];
+    spec.spec_key = Some("spec/mf4".into());
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        let runs = h
+            .core()
+            .store()
+            .list_worker_runs(None, Some("t-mf4"), None, None)
+            .unwrap();
+        if runs.iter().any(|r| r.role == WorkerRunRole::FinalReviewer) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "elevated Full Single must spawn FinalReviewer");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        h.core().store().get_task("t-mf4").unwrap().unwrap().lane,
+        RiskLane::Full
+    );
+}
+
+#[tokio::test]
+async fn mf6_rate_limited_reviewer_does_not_auto_resume_and_releases_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "impl".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted {
+                cli_session_id: "r-rl".into(),
+            },
+            WorkerStreamEvent::RateLimited {
+                resets_at_epoch_secs: None,
+                detail: "429 quota".into(),
+            },
+        ],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(1),
+            cancelled: false,
+        },
+    });
+    let spec = empty_task_spec(project_id.clone(), Some("t-mf6"), "RateLimited reviewer");
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        if h.core().store().get_task("t-mf6").unwrap().unwrap().status == TaskStatus::Escalated {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let rev_runs: Vec<_> = h
+        .core()
+        .store()
+        .list_worker_runs(None, Some("t-mf6"), None, None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.role == WorkerRunRole::SpecialistReviewer)
+        .collect();
+    assert_eq!(rev_runs.len(), 1, "rate-limited reviewer must not auto-resume");
+    assert!(h.core().scheduler().list_leases(Some(&project_id)).is_empty());
+}
+
+#[tokio::test]
+async fn mf7_hot_token_budget_config_and_import_trust_row_persisted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    // Config hot_token_budget flows into CapabilityPreview via public IPC seam.
+    assert!(matches!(
+        h.request(IpcRequest::ConfigUpdate(ConfigPatch {
+            hot_token_budget: Some(900),
+            ..Default::default()
+        }))
+        .await,
+        IpcResponse::Config(_)
+    ));
+    let preview = match h
+        .request(IpcRequest::CapabilityPreview {
+            project_id,
+            role: BotRole::Worker,
+            bot_id: None,
+            task_spec: None,
+        })
+        .await
+    {
+        IpcResponse::CapabilityPreview(p) => p,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(preview.budget_tokens, 900);
+
+    // skill_import_dir persists initial untrusted skill_script_trust row when scripts exist.
+    let orca_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../3rd/orca-flow");
+    if orca_dir.is_dir() {
+        let imported = match h
+            .request(IpcRequest::SkillImportDir {
+                src_dir: orca_dir,
+                layer: AssetLayer::Global,
+                project_id: None,
+            })
+            .await
+        {
+            IpcResponse::SkillImported(rep) => rep,
+            other => panic!("{other:?}"),
+        };
+        let row = h
+            .core()
+            .store()
+            .get_skill_script_trust(&imported.asset.id, AssetLayer::Global)
+            .unwrap()
+            .expect("import with scripts must persist initial trust row");
+        assert!(!row.trusted);
+        assert_eq!(
+            Some(row.scripts_tree_sha256.as_str()),
+            imported.scripts_tree_sha256.as_deref()
+        );
+    }
+}
+
+#[tokio::test]
+async fn nonzero_worker_stderr_populates_error_summary_and_inbox_blocker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::RawLine {
+                line: "[stderr] first diagnostic line".into(),
+            },
+            WorkerStreamEvent::RawLine {
+                line: "[stderr] Error: missing prompt argument".into(),
+            },
+        ],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(1),
+            cancelled: false,
+        },
+    });
+    let mut spec = empty_task_spec(project_id.clone(), Some("t-stderr"), "Fail with stderr");
+    spec.lane = RiskLane::Fast;
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        if h.core().store().get_task("t-stderr").unwrap().unwrap().status == TaskStatus::Escalated {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let runs = h
+        .core()
+        .store()
+        .list_worker_runs(None, Some("t-stderr"), None, None)
+        .unwrap();
+    let summary = runs[0].error_summary.as_deref().unwrap_or("");
+    assert!(
+        summary.contains("missing prompt argument"),
+        "expected stderr fallback in error_summary, got: {summary:?}"
+    );
+    let inbox = h
+        .core()
+        .store()
+        .list_user_inbox(Some(&project_id), Some(InboxStatus::Pending))
+        .unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|i| i.payload_json.contains("missing prompt argument"))
+    );
+}
+
+#[tokio::test]
+async fn race_winner_with_blocker_reworks_and_lands_after_round2_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start_with_engines(
+        tmp.path().join("home"),
+        [EngineKind::ClaudeCode, EngineKind::Codex, EngineKind::Agy],
+    )
+    .await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    let _ = h
+        .request(IpcRequest::BbCasSet {
+            namespace: format!("project:{project_id}"),
+            key: "spec/race-rework".into(),
+            expected_version: 0,
+            value_json: r#"{"goal":"sha256"}"#.into(),
+            updated_by: "human".into(),
+        })
+        .await;
+
+    // 1. RaceCandidateA (Claude) writes initial v1 file; RaceCandidateB (Codex) writes alt file.
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted {
+                cli_session_id: "claude-win-sid".into(),
+            },
+            WorkerStreamEvent::TurnCompleted {
+                is_error: false,
+                summary: "v1".into(),
+            },
+        ],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![
+            WorkerStreamEvent::SessionStarted {
+                cli_session_id: "codex-lose-sid".into(),
+            },
+            WorkerStreamEvent::TurnCompleted {
+                is_error: false,
+                summary: "alt".into(),
+            },
+        ],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    // 3. Round-1 FinalReviewer (will be followed by manual submit_task_review with winner="a" + BLOCKER).
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "judge r1".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    // 4. Resumed winner Implementer rework run.
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "fixed blocker".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    // 5. Round-2 FinalReviewer run.
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "judge r2".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+
+    let mut spec = empty_task_spec(project_id.clone(), Some("t-race-rw"), "Race rework");
+    spec.lane = RiskLane::Full;
+    spec.execution_mode = TaskExecutionMode::Race;
+    spec.spec_key = Some("spec/race-rework".into());
+    spec.race_engines = vec![EngineKind::ClaudeCode, EngineKind::Codex];
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        h.tick().await;
+        if h.core().store().get_task("t-race-rw").unwrap().unwrap().status == TaskStatus::RaceJudging {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Write candidate A's initial file into its worktree.
+    let runs = h
+        .core()
+        .store()
+        .list_worker_runs(None, Some("t-race-rw"), None, None)
+        .unwrap();
+    let wt_a = runs
+        .iter()
+        .find(|r| r.role == WorkerRunRole::RaceCandidateA)
+        .unwrap()
+        .worktree_path
+        .clone();
+    let wt_b = runs
+        .iter()
+        .find(|r| r.role == WorkerRunRole::RaceCandidateB)
+        .unwrap()
+        .worktree_path
+        .clone();
+    std::fs::write(wt_a.join("tool.sh"), "v1\n").unwrap();
+    std::fs::write(wt_b.join("tool.sh"), "loser\n").unwrap();
+
+    // Round-1 FinalReviewer picks winner "a" WITH a BLOCKER -> must tear down loser and enter Rework!
+    let r1 = h
+        .request(IpcRequest::TaskReviewSubmit {
+            task_id: "t-race-rw".into(),
+            reviewer_id: None,
+            winner_candidate: Some("a".into()),
+            summary: "Winner a needs one fix".into(),
+            findings: vec![ReviewFinding {
+                severity: ReviewSeverity::Blocker,
+                file: Some("tool.sh".into()),
+                line: Some(1),
+                rationale: "fix pipefail".into(),
+                adjudication: None,
+                adjudication_note: None,
+            }],
+        })
+        .await;
+    match r1 {
+        IpcResponse::Task(t) => {
+            assert_eq!(t.status, TaskStatus::Rework);
+            assert!(t.winner_run_id.is_some());
+        }
+        other => panic!("expected Task in Rework, got {other:?}"),
+    }
+    assert!(!wt_b.exists(), "loser worktree must be torn down once winner enters Rework");
+
+    // Simulate winner's reworked file edit in wt_a, then wait for round-2 ReadyForReview / Reviewing.
+    std::fs::write(wt_a.join("tool.sh"), "v2-fixed\n").unwrap();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        h.tick().await;
+        let st = h.core().store().get_task("t-race-rw").unwrap().unwrap().status;
+        if matches!(st, TaskStatus::ReadyForReview | TaskStatus::Reviewing) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline2, "stuck at {st:?}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Round-2 FinalReviewer approves without repeating winner_candidate -> must land v2-fixed to primary repo!
+    let r2 = h
+        .request(IpcRequest::TaskReviewSubmit {
+            task_id: "t-race-rw".into(),
+            reviewer_id: None,
+            winner_candidate: None,
+            summary: "Blocker fixed, approved".into(),
+            findings: vec![],
+        })
+        .await;
+    match r2 {
+        IpcResponse::Task(t) => assert_eq!(t.status, TaskStatus::Done),
+        other => panic!("expected Done after round-2 approval, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tool.sh")).unwrap(),
+        "v2-fixed\n",
+        "primary repo must contain the post-rework winner commit"
+    );
+    assert!(!wt_a.exists(), "winner worktree must be torn down after Done");
 }

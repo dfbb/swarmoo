@@ -2,19 +2,24 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use swarmoo_core::{
-    BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, ChatMessage, ConfigPatch,
-    CustomLlmApiConfig, EngineKind, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent,
-    IpcFrame, IpcListener, IpcRequest, IpcResponse, JrpgTheme, Locale, ModelSlot,
-    PowCommandResult, PowEvidence, Project, ProjectSpec, ResetCardHookConfig, SafetyMode,
-    SleepytokenConfig, SleepytokenSourcesConfig, TaskSpec, TaskStatus, WorkspaceSnapshot,
-    read_frame, write_frame,
+    AssetLayer, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState, CapabilityKind,
+    CapabilityPreviewResult, CapabilitySummary, ChatMessage, ConfigPatch, CustomLlmApiConfig,
+    EnforcedRunPolicy, EngineKind, FindingAdjudication, InboxCategory, InboxItem, InboxScope,
+    InboxStatus, IpcEvent, IpcFrame, IpcListener, IpcRequest, IpcResponse, JrpgTheme, Locale,
+    ModelSlot, PowCommandResult, PowEvidence, Project, ProjectSpec, ResetCardHookConfig,
+    ResolvedCapabilityBundle, ReviewFinding, ReviewSeverity, RiskLane, SafetyMode,
+    SkillActivationMode, SkillScriptTrust, SleepytokenConfig, SleepytokenSourcesConfig,
+    TaskExecutionMode, TaskSpec, TaskStatus, WorkerRunRecord, WorkerRunRole, WorkerRunStatus,
+    WorkspaceSnapshot, read_frame, write_frame,
 };
 use swarmoo_gui::assets::{
     BOT_SPRITE_H, BOT_SPRITE_W, BUBBLE_H, BUBBLE_W, BubbleKind, EXPRESSION_ICON_H,
     EXPRESSION_ICON_W, HUMAN_SPRITE_H, HUMAN_SPRITE_W, JETBRAINS_MONO_BOLD,
     JETBRAINS_MONO_REGULAR, SpriteAtlas, THEME_BG_H, THEME_BG_W,
 };
-use swarmoo_gui::controller::{CloseAction, GuiController, NavTab, SettingsSubTab};
+use swarmoo_gui::controller::{
+    CapabilitiesSubTab, CloseAction, GuiController, NavTab, SettingsSubTab,
+};
 use swarmoo_gui::ipc_bridge::{BridgeMessage, IpcBridge};
 use swarmoo_gui::jrpg::{BubbleMessage, MapHit, MapRect, build_map_layout, hit_test_map};
 use swarmoo_gui::terminal::{DEFAULT_MAX_SCROLLBACK, TerminalCanvasState};
@@ -370,28 +375,58 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
             project_id: "proj-1".into(),
             swarm_id: Some("sw-1".into()),
             title: "Build canvas".into(),
+            description: String::new(),
             deps: vec![],
+            lane: RiskLane::Standard,
+            execution_mode: TaskExecutionMode::Single,
+            scope: "gui".into(),
+            write_allowlist: vec![],
+            scenarios: vec![],
+            prompt_override: None,
+            skill_ops: vec![],
+            ratchets: vec![],
+            spec_key: None,
+            race_engines: vec![],
+            active_run_ids: vec![],
+            winner_run_id: None,
+            resolved_bundle_hash: None,
             assignee_bot_id: Some("bot-admin".into()),
-            reviewer_bot_id: None,
             branch: Some("feat/canvas".into()),
             status: TaskStatus::InProgress,
             pow_status: None,
             pow_evidence_json: None,
             review_rounds: 0,
+            ratchet_attempts: 0,
+            review_reports: vec![],
         },
         BlackboardTask {
             id: "t-2".into(),
             project_id: "proj-1".into(),
             swarm_id: None,
             title: "Review PR".into(),
+            description: String::new(),
             deps: vec!["t-1".into()],
+            lane: RiskLane::Full,
+            execution_mode: TaskExecutionMode::Single,
+            scope: "core".into(),
+            write_allowlist: vec![],
+            scenarios: vec![],
+            prompt_override: None,
+            skill_ops: vec![],
+            ratchets: vec![],
+            spec_key: Some("spec/pr".into()),
+            race_engines: vec![],
+            active_run_ids: vec![],
+            winner_run_id: None,
+            resolved_bundle_hash: None,
             assignee_bot_id: None,
-            reviewer_bot_id: None,
             branch: None,
             status: TaskStatus::ReadyForReview,
             pow_status: Some("verified".into()),
             pow_evidence_json: Some("{}".into()),
             review_rounds: 1,
+            ratchet_attempts: 0,
+            review_reports: vec![],
         },
     ];
     ctrl.apply_snapshot(snap);
@@ -412,7 +447,7 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
     assert_eq!(columns.ready_for_review.len(), 1);
     assert_eq!(columns.ready_for_review[0].id, "t-2");
 
-    // Project / Template actions emit exact locked variants; Prompts/Quota/Remote live inside Settings.
+    // Project / Template actions emit exact locked variants; Capabilities/Quota/Remote live inside Settings.
     let proj_spec = ProjectSpec {
         id: Some("proj-2".into()),
         name: "Demo".into(),
@@ -422,11 +457,12 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
         jrpg_theme: JrpgTheme::Office,
         template_source: None,
         config_json: None,
+        spawn_admin: false,
     };
     ctrl.upsert_project(proj_spec.clone());
     ctrl.on_tab_selected(NavTab::Settings);
-    ctrl.on_settings_subtab(SettingsSubTab::Prompts);
-    assert_eq!(ctrl.settings_subtab, SettingsSubTab::Prompts);
+    ctrl.on_settings_subtab(SettingsSubTab::Capabilities);
+    assert_eq!(ctrl.settings_subtab, SettingsSubTab::Capabilities);
     ctrl.export_template("proj-1", PathBuf::from("/tmp/tpl.zip"));
     ctrl.import_template(PathBuf::from("/tmp/tpl.zip"), PathBuf::from("/tmp/repo2"));
 
@@ -463,9 +499,20 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
         project_id: "proj-1".into(),
         swarm_id: Some("sw-1".into()),
         title: "Add tests".into(),
+        description: String::new(),
         deps: vec![],
+        lane: RiskLane::Standard,
+        execution_mode: TaskExecutionMode::Single,
+        scope: None,
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
         assignee_bot_id: None,
-        reviewer_bot_id: None,
+        actor_id: None,
         branch: None,
         status: Some(TaskStatus::Pending),
     };
@@ -478,19 +525,25 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
         }],
         diff_stat: "1 file changed".into(),
         notes: None,
+        ratchets: vec![],
     };
     ctrl.submit_task_pow("t-1", pow.clone());
     ctrl.bb_get("project:proj-1", "spec");
     ctrl.bb_cas_set("project:proj-1", "spec", 2, r#"{"v":3}"#, "human");
     ctrl.bb_search("proj-1", "scrollback", Some("warm"), 10);
 
-    // Prompt manager CRUD + ZIP export/import/rollback.
-    ctrl.list_prompts();
-    ctrl.save_prompt("worker", "---\nrole: worker\n---\n# Goal");
-    ctrl.reset_prompt("worker");
-    ctrl.export_prompts_zip(PathBuf::from("/tmp/prompts.zip"));
-    ctrl.import_prompts_zip(PathBuf::from("/tmp/prompts.zip"));
-    ctrl.rollback_prompts("prompts-20261226.zip");
+    // Unified Capability Library CRUD + rollback + import + script trust.
+    ctrl.on_capabilities_subtab(CapabilitiesSubTab::Prompts);
+    ctrl.save_capability(
+        CapabilityKind::Prompt,
+        "worker",
+        AssetLayer::Global,
+        "---\nrole: worker\n---\n# Goal",
+        Some("edit".into()),
+    );
+    ctrl.rollback_capability(CapabilityKind::Prompt, "worker", AssetLayer::Global, 1);
+    ctrl.import_skill_dir(PathBuf::from("/tmp/orca-flow"), AssetLayer::Global);
+    ctrl.set_skill_script_trust("orca-flow", AssetLayer::Global, true);
 
     // Quota / Sleepytoken / ConfigUpdate (4-slot, reset hook, optional API).
     ctrl.probe_quota_now();
@@ -613,22 +666,31 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
         tier: Some("warm".into()),
         limit: 10,
     }));
-    assert!(sent.contains(&IpcRequest::PromptList));
-    assert!(sent.contains(&IpcRequest::PromptSave {
-        role: "worker".into(),
+    assert!(sent.contains(&IpcRequest::CapabilitySave {
+        kind: CapabilityKind::Prompt,
+        id: "worker".into(),
+        layer: AssetLayer::Global,
+        project_id: None,
         content: "---\nrole: worker\n---\n# Goal".into(),
+        note: Some("edit".into()),
     }));
-    assert!(sent.contains(&IpcRequest::PromptReset {
-        role: "worker".into(),
+    assert!(sent.contains(&IpcRequest::CapabilityRollback {
+        kind: CapabilityKind::Prompt,
+        id: "worker".into(),
+        layer: AssetLayer::Global,
+        project_id: None,
+        target_version: 1,
     }));
-    assert!(sent.contains(&IpcRequest::PromptExportZip {
-        dest: PathBuf::from("/tmp/prompts.zip"),
+    assert!(sent.contains(&IpcRequest::SkillImportDir {
+        src_dir: PathBuf::from("/tmp/orca-flow"),
+        layer: AssetLayer::Global,
+        project_id: None,
     }));
-    assert!(sent.contains(&IpcRequest::PromptImportZip {
-        src: PathBuf::from("/tmp/prompts.zip"),
-    }));
-    assert!(sent.contains(&IpcRequest::PromptRollback {
-        backup_name: "prompts-20261226.zip".into(),
+    assert!(sent.contains(&IpcRequest::SkillSetScriptTrust {
+        skill_id: "orca-flow".into(),
+        layer: AssetLayer::Global,
+        project_id: None,
+        trusted: true,
     }));
     assert!(sent.contains(&IpcRequest::QuotaProbeNow));
     assert!(sent.contains(&IpcRequest::SleepytokenTick {
@@ -964,16 +1026,216 @@ fn headless_gui_controller_handles_typed_responses_drafts_cascades_and_terminal_
     });
     assert!(ctrl.drain_requests().contains(&IpcRequest::GetSnapshot));
 
-    // BackupResult populates prompt_backup_name directly for PromptRollback.
+    // BackupResult updates status banner cleanly.
     ctrl.apply_response(
-        IpcRequest::PromptImportZip {
-            src: PathBuf::from("/tmp/prompts.zip"),
-        },
+        IpcRequest::Ping,
         IpcResponse::BackupResult {
-            backup: "prompts-123.zip".into(),
+            backup: "backup-123.zip".into(),
         },
     );
-    assert_eq!(ctrl.drafts.prompt_backup_name, "prompts-123.zip");
+    assert!(
+        ctrl.status_banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("backup-123.zip")
+    );
+}
+
+#[test]
+fn capabilities_preview_worker_terminal_and_finding_adjudication_flow() {
+    let mut ctrl = GuiController::new();
+    ctrl.selected_project_id = Some("proj-1".into());
+    ctrl.on_tab_selected(NavTab::Settings);
+    ctrl.on_settings_subtab(SettingsSubTab::Capabilities);
+    let _ = ctrl.drain_requests();
+
+    ctrl.apply_response(
+        IpcRequest::CapabilityList {
+            kind: Some(CapabilityKind::Skill),
+            project_id: Some("proj-1".into()),
+            query: None,
+        },
+        IpcResponse::Capabilities(vec![
+            CapabilitySummary {
+                kind: CapabilityKind::Skill,
+                id: "check-changed".into(),
+                layer: AssetLayer::Builtin,
+                version: 1,
+                display_name: "check-changed".into(),
+                description: "Scoped verification".into(),
+                default_mode: Some(SkillActivationMode::OnDemand),
+                default_lane: None,
+                script_trust: Some(SkillScriptTrust::Untrusted),
+                has_scripts: false,
+                hit_count: 3,
+                last_used_at: None,
+            },
+            CapabilitySummary {
+                kind: CapabilityKind::Skill,
+                id: "orca-flow".into(),
+                layer: AssetLayer::Global,
+                version: 2,
+                display_name: "orca-flow".into(),
+                description: "Multi-model flow".into(),
+                default_mode: Some(SkillActivationMode::OnDemand),
+                default_lane: None,
+                script_trust: Some(SkillScriptTrust::Untrusted),
+                has_scripts: true,
+                hit_count: 0,
+                last_used_at: None,
+            },
+        ]),
+    );
+    ctrl.drafts.cap_query = "scoped".into();
+    let filtered = ctrl.filtered_capabilities();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "check-changed");
+
+    // Effective Context Preview response opens preview modal and populates bundle.
+    ctrl.preview_capabilities("proj-1", BotRole::Worker, None, None);
+    let reqs = ctrl.drain_requests();
+    assert!(matches!(
+        reqs.as_slice(),
+        [IpcRequest::CapabilityPreview { project_id, role: BotRole::Worker, .. }]
+            if project_id == "proj-1"
+    ));
+    ctrl.apply_response(
+        IpcRequest::CapabilityPreview {
+            project_id: "proj-1".into(),
+            role: BotRole::Worker,
+            bot_id: None,
+            task_spec: None,
+        },
+        IpcResponse::CapabilityPreview(CapabilityPreviewResult {
+            bundle: ResolvedCapabilityBundle {
+                bundle_hash: "a".repeat(64),
+                prompt_id: "worker".into(),
+                prompt_version: 1,
+                prompt_layer: AssetLayer::Builtin,
+                prompt_body: "Lean worker".into(),
+                always_skills: vec![],
+                on_demand_skills: vec![],
+                effective_lane: RiskLane::Standard,
+                ratchets: vec![],
+                policy: EnforcedRunPolicy {
+                    model_slot: ModelSlot::Coder,
+                    read_only: false,
+                    allowed_swarmoo_tools: vec!["skill_list".into(), "skill_read".into()],
+                },
+            },
+            hot_context_md: "## Role Prompt\nLean worker".into(),
+            estimated_tokens: 42,
+            budget_tokens: 2_500,
+        }),
+    );
+    assert!(ctrl.show_preview_modal);
+    assert_eq!(ctrl.capability_preview.as_ref().unwrap().budget_tokens, 2_500);
+
+    // Worker terminal ingestion + run status update.
+    ctrl.attach_worker_terminal("run-1", 100, 24);
+    ctrl.apply_event(IpcEvent::WorkerSnapshot {
+        run_id: "run-1".into(),
+        task_id: "t-1".into(),
+        cols: 100,
+        rows: 24,
+        vt_replay: b"[session] sid-1\r\n".to_vec(),
+    });
+    ctrl.apply_event(IpcEvent::WorkerOutput {
+        run_id: "run-1".into(),
+        task_id: "t-1".into(),
+        seq: 1,
+        data: b"[done] ok\r\n".to_vec(),
+    });
+    ctrl.apply_event(IpcEvent::WorkerRunUpdated(WorkerRunRecord {
+        id: "run-1".into(),
+        project_id: "proj-1".into(),
+        task_id: "t-1".into(),
+        parent_run_id: None,
+        attempt: 1,
+        role: WorkerRunRole::Implementer,
+        engine: EngineKind::ClaudeCode,
+        model: None,
+        effort: None,
+        cli_session_id: Some("sid-1".into()),
+        worktree_path: PathBuf::from("/tmp/wt"),
+        branch: None,
+        bundle_hash: "a".repeat(64),
+        read_only: false,
+        status: WorkerRunStatus::Succeeded,
+        exit_code: Some(0),
+        input_tokens: 1,
+        output_tokens: 2,
+        fallback_warning: None,
+        error_summary: None,
+        started_at: 1,
+        finished_at: Some(2),
+    }));
+    assert!(ctrl.worker_terminals.contains_key("run-1"));
+    assert_eq!(ctrl.snapshot.active_runs.len(), 1);
+
+    // Structured review + finding Accept/Drop adjudication dispatch.
+    let _ = ctrl.drain_requests();
+    ctrl.submit_review(
+        "t-1",
+        None,
+        "1 blocker",
+        vec![ReviewFinding {
+            severity: ReviewSeverity::Blocker,
+            file: Some("src/lib.rs".into()),
+            line: Some(12),
+            rationale: "unchecked index".into(),
+            adjudication: None,
+            adjudication_note: None,
+        }],
+    );
+    ctrl.adjudicate_finding("t-1", 1, 0, FindingAdjudication::Drop, Some("false positive".into()));
+    let reqs = ctrl.drain_requests();
+    assert!(matches!(&reqs[0], IpcRequest::TaskReviewSubmit { task_id, .. } if task_id == "t-1"));
+    assert!(matches!(
+        &reqs[1],
+        IpcRequest::TaskAdjudicateFinding {
+            task_id,
+            round: 1,
+            finding_index: 0,
+            adjudication: FindingAdjudication::Drop,
+            ..
+        } if task_id == "t-1"
+    ));
+
+    // Lane filter partitions kanban_columns cleanly.
+    ctrl.snapshot.tasks = vec![BlackboardTask {
+        id: "fast-1".into(),
+        project_id: "proj-1".into(),
+        swarm_id: None,
+        title: "Fast".into(),
+        description: String::new(),
+        deps: vec![],
+        lane: RiskLane::Fast,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
+        assignee_bot_id: None,
+        branch: None,
+        status: TaskStatus::Pending,
+        pow_status: None,
+        pow_evidence_json: None,
+        review_rounds: 0,
+        ratchet_attempts: 0,
+        review_reports: vec![],
+    }];
+    ctrl.kanban_lane_filter = Some(RiskLane::Full);
+    assert!(ctrl.kanban_columns().pending.is_empty());
+    ctrl.kanban_lane_filter = Some(RiskLane::Fast);
+    assert_eq!(ctrl.kanban_columns().pending.len(), 1);
 }
 
 #[test]

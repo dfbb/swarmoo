@@ -3,19 +3,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarmoo_core::{IpcRequest, IpcResponse, SwarmooPaths};
+use swarmoo_core::{EngineKind, IpcRequest, IpcResponse, SwarmooPaths};
 use swarmoo_quota::{OsProbeEnv, ProbeEnv};
 use swarmoo_tunnel::{DefaultTunnelBackend, TunnelBackend};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::core::{DaemonCore, DaemonDeps, DaemonOptions};
 use crate::debug_api::{DebugApiConfig, bind_debug_api_listener, run_debug_api_server};
-use crate::engine::{DaemonCore, DaemonDeps, DaemonOptions};
 use crate::pty_backend::ScriptedPtyBackend;
+use crate::ratchet::ScriptedRatchetRunner;
+use crate::scheduler::StaticCliProbe;
+use crate::worker_runner::ScriptedWorkerBackend;
 
 pub struct DaemonHarness {
     core: Arc<DaemonCore>,
     pty: ScriptedPtyBackend,
+    workers: ScriptedWorkerBackend,
+    ratchets: ScriptedRatchetRunner,
+    cli_probe: StaticCliProbe,
     shutdown_tx: watch::Sender<bool>,
     debug_task: Option<JoinHandle<()>>,
 }
@@ -55,6 +61,47 @@ impl DaemonHarness {
         .await
     }
 
+    pub async fn start_with_engines(
+        home: PathBuf,
+        engines: impl IntoIterator<Item = EngineKind>,
+    ) -> Self {
+        let pty = ScriptedPtyBackend::new();
+        let workers = ScriptedWorkerBackend::new();
+        let ratchets = ScriptedRatchetRunner::new();
+        let cli_probe = StaticCliProbe::new(engines);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let core = DaemonCore::init(
+            SwarmooPaths::from_home(home),
+            DaemonDeps {
+                pty_backend: Arc::new(pty.clone()),
+                worker_backend: Arc::new(workers.clone()),
+                ratchet_runner: Arc::new(ratchets.clone()),
+                cli_probe: Arc::new(cli_probe.clone()),
+                probe_env: Arc::new(OsProbeEnv),
+                tunnel_backend: Arc::new(DefaultTunnelBackend),
+                remote_bind_addr: Some("127.0.0.1:0".into()),
+                options: DaemonOptions {
+                    submit_delay: Duration::ZERO,
+                    enable_os_inhibit: false,
+                    debug_api: DebugApiConfig::disabled(),
+                    ..Default::default()
+                },
+            },
+            shutdown_tx.clone(),
+        )
+        .await
+        .expect("DaemonHarness failed to initialize");
+        Self {
+            core,
+            pty,
+            workers,
+            ratchets,
+            cli_probe,
+            shutdown_tx,
+            debug_task: None,
+        }
+    }
+
     pub async fn start_with_options(
         home: PathBuf,
         probe_env: Arc<dyn ProbeEnv>,
@@ -62,11 +109,17 @@ impl DaemonHarness {
         options: DaemonOptions,
     ) -> Self {
         let pty = ScriptedPtyBackend::new();
+        let workers = ScriptedWorkerBackend::new();
+        let ratchets = ScriptedRatchetRunner::new();
+        let cli_probe = StaticCliProbe::default();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let core = DaemonCore::init(
             SwarmooPaths::from_home(home),
             DaemonDeps {
                 pty_backend: Arc::new(pty.clone()),
+                worker_backend: Arc::new(workers.clone()),
+                ratchet_runner: Arc::new(ratchets.clone()),
+                cli_probe: Arc::new(cli_probe.clone()),
                 probe_env,
                 tunnel_backend,
                 remote_bind_addr: Some("127.0.0.1:0".into()),
@@ -79,6 +132,9 @@ impl DaemonHarness {
         Self {
             core,
             pty,
+            workers,
+            ratchets,
+            cli_probe,
             shutdown_tx,
             debug_task: None,
         }
@@ -86,6 +142,9 @@ impl DaemonHarness {
 
     pub async fn start_with_debug_api(home: PathBuf, config: DebugApiConfig) -> (Self, SocketAddr) {
         let pty = ScriptedPtyBackend::new();
+        let workers = ScriptedWorkerBackend::new();
+        let ratchets = ScriptedRatchetRunner::new();
+        let cli_probe = StaticCliProbe::default();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (listener, addr) = bind_debug_api_listener(0)
             .await
@@ -96,6 +155,9 @@ impl DaemonHarness {
             SwarmooPaths::from_home(home),
             DaemonDeps {
                 pty_backend: Arc::new(pty.clone()),
+                worker_backend: Arc::new(workers.clone()),
+                ratchet_runner: Arc::new(ratchets.clone()),
+                cli_probe: Arc::new(cli_probe.clone()),
                 probe_env: Arc::new(OsProbeEnv),
                 tunnel_backend: Arc::new(DefaultTunnelBackend),
                 remote_bind_addr: Some("127.0.0.1:0".into()),
@@ -120,6 +182,9 @@ impl DaemonHarness {
             Self {
                 core,
                 pty,
+                workers,
+                ratchets,
+                cli_probe,
                 shutdown_tx,
                 debug_task: Some(debug_task),
             },
@@ -141,6 +206,18 @@ impl DaemonHarness {
 
     pub fn pty(&self) -> &ScriptedPtyBackend {
         &self.pty
+    }
+
+    pub fn workers(&self) -> &ScriptedWorkerBackend {
+        &self.workers
+    }
+
+    pub fn ratchets(&self) -> &ScriptedRatchetRunner {
+        &self.ratchets
+    }
+
+    pub fn cli_probe(&self) -> &StaticCliProbe {
+        &self.cli_probe
     }
 
     pub async fn request(&self, req: IpcRequest) -> IpcResponse {

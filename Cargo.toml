@@ -10,7 +10,7 @@ members = [
     "crates/swarmoo-cli-adapter",
     "crates/swarmoo-quota",
     "crates/swarmoo-memory",
-    "crates/swarmoo-prompts",
+    "crates/swarmoo-capabilities",
     "crates/swarmoo-daemon",
     "crates/swarmoo-mcp",
     "crates/swarmoo-gui",
@@ -34,7 +34,7 @@ swarmoo-worktree = { path = "crates/swarmoo-worktree" }
 swarmoo-cli-adapter = { path = "crates/swarmoo-cli-adapter" }
 swarmoo-quota = { path = "crates/swarmoo-quota" }
 swarmoo-memory = { path = "crates/swarmoo-memory" }
-swarmoo-prompts = { path = "crates/swarmoo-prompts" }
+swarmoo-capabilities = { path = "crates/swarmoo-capabilities" }
 swarmoo-daemon = { path = "crates/swarmoo-daemon" }
 swarmoo-mcp = { path = "crates/swarmoo-mcp" }
 swarmoo-gui = { path = "crates/swarmoo-gui" }

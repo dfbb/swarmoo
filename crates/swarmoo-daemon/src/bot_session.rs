@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use swarmoo_capabilities::{CapabilityLibrary, ResolveBundleRequest};
 use swarmoo_cli_adapter::{
     CliCapabilities, DeliveryPlan, PromptTracker, StateDetector, is_state_deliverable,
     plan_injection,
 };
 use swarmoo_core::{Bot, BotRole, BotState, CustomLlmApiConfig, EngineKind, IpcEvent};
-use swarmoo_memory::compile_hot_context_from_store;
-use swarmoo_prompts::PromptRegistry;
+use swarmoo_memory::compile_hot_memory_from_store;
 use swarmoo_quota::{AccountCandidate, CustomSummarizerClient, ProbeEnv, SummarizeOutcome};
 use swarmoo_store::SwarmooStore;
 use swarmoo_vt::Terminal;
@@ -30,9 +30,6 @@ pub(crate) struct BotRuntime {
     pub(crate) detector: StateDetector,
     pub(crate) seq: u64,
     pub(crate) last_state: BotState,
-    pub(crate) last_error_fingerprint: Option<String>,
-    pub(crate) error_streak: u32,
-    pub(crate) pending_breaker_reason: Option<String>,
     pub(crate) pending_handoff_reason: Option<String>,
     pub(crate) estimated_tokens: usize,
     pub(crate) last_turn_screen_chars: usize,
@@ -73,9 +70,6 @@ impl BotRuntime {
             detector: StateDetector::new(engine),
             seq: 0,
             last_state,
-            last_error_fingerprint: None,
-            error_streak: 0,
-            pending_breaker_reason: None,
             pending_handoff_reason: None,
             estimated_tokens: 0,
             last_turn_screen_chars: 0,
@@ -157,7 +151,7 @@ pub(crate) fn role_prompt_name(role: BotRole) -> &'static str {
         BotRole::Admin => "admin",
         BotRole::Planner => "planner",
         BotRole::Reviewer => "reviewer",
-        BotRole::Worker | BotRole::Human => "worker",
+        BotRole::Worker => "worker",
     }
 }
 
@@ -183,35 +177,6 @@ pub(crate) fn detect_worktree_branch(worktree_path: &Path) -> Option<String> {
     } else {
         Some(name)
     }
-}
-
-/// Extracts a normalized error fingerprint from a PTY output chunk for circuit-breaker tracking.
-pub(crate) fn extract_error_fingerprint(text: &str) -> Option<String> {
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let is_err = lower.starts_with("error[")
-            || lower.starts_with("error:")
-            || lower.starts_with("fatal:")
-            || lower.starts_with("panic:")
-            || lower.contains("thread '") && lower.contains("panicked at");
-        if is_err {
-            let norm: String = lower
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect();
-            if !norm.is_empty() {
-                return Some(norm);
-            }
-        }
-    }
-    None
 }
 
 /// Discovers backup account/engine handoff candidates from the configured `ProbeEnv` roots.
@@ -274,49 +239,93 @@ pub(crate) fn discover_handoff_candidates(
     candidates
 }
 
-/// Compiles Hot Memory (<=1500 tokens) directly from `SwarmooStore`, persists the full
-/// packet to `<profile_dir>/hot_context.md`, and returns the full Markdown packet suitable
-/// for native CLI system-prompt injection (`--append-system-prompt` / `developer_instructions`).
+/// Compiles 5-priority Hot Memory via `CapabilityLibrary` (YAML frontmatter stripped),
+/// persists the full packet to `<profile_dir>/hot_context.md`, and returns it for native
+/// CLI system-prompt injection (`--append-system-prompt` / `developer_instructions`).
 pub(crate) fn materialize_hot_context_full(
     store: &SwarmooStore,
-    prompts: &PromptRegistry,
+    capabilities: &CapabilityLibrary,
+    project_repo: Option<&Path>,
     profile_dir: &Path,
     bot: &Bot,
+    hot_token_budget: usize,
 ) -> String {
-    let role_card = prompts
-        .get(role_prompt_name(bot.role))
-        .map(|p| p.content)
+    let bindings = store
+        .list_capability_bindings(Some(&bot.project_id))
         .unwrap_or_default();
-    let full =
-        compile_hot_context_from_store(store, &bot.project_id, &role_card).unwrap_or(role_card);
+    let req = ResolveBundleRequest {
+        project_id: &bot.project_id,
+        project_repo,
+        bindings: &bindings,
+        role: bot.role,
+        worker_role: None,
+        bot_id: Some(&bot.id),
+        task: None,
+        explicit_model_slot: Some(bot.model_slot),
+    };
+    let full = match capabilities.resolve_bundle(&req) {
+        Ok(bundle) => compile_hot_memory_from_store(
+            store,
+            &bot.project_id,
+            &bundle,
+            vec![format!("Bot: {} ({:?})", bot.nickname, bot.role)],
+            hot_token_budget.max(1),
+        )
+        .unwrap_or(bundle.prompt_body),
+        Err(_) => capabilities
+            .get_asset(
+                swarmoo_core::CapabilityKind::Prompt,
+                role_prompt_name(bot.role),
+                project_repo,
+                swarmoo_core::VersionPin::Latest,
+            )
+            .map(|a| match a {
+                swarmoo_core::CapabilityAsset::Prompt(p) => p.stripped_body,
+                _ => String::new(),
+            })
+            .unwrap_or_default(),
+    };
     let _ = std::fs::create_dir_all(profile_dir);
     let hot_path = profile_dir.join("hot_context.md");
     let _ = std::fs::write(&hot_path, &full);
     full
 }
 
-/// Compiles Hot Memory (<=1500 tokens) directly from `SwarmooStore`, persists the full
-/// packet to `<profile_dir>/hot_context.md`, and returns a compact PTY bootstrap snippet
-/// (bounded well under macOS's 1024-byte `MAX_CANON` canonical PTY buffer) carrying
-/// Project constraints, active Blackboard pointers, and the `hot_context.md` path.
+/// Compiles 5-priority Hot Memory, persists `<profile_dir>/hot_context.md`, and returns a
+/// compact PTY bootstrap snippet bounded under macOS's 1024-byte `MAX_CANON` buffer.
 pub(crate) fn materialize_hot_context_for_bot(
     store: &SwarmooStore,
-    prompts: &PromptRegistry,
+    capabilities: &CapabilityLibrary,
+    project_repo: Option<&Path>,
     profile_dir: &Path,
     bot: &Bot,
+    hot_token_budget: usize,
 ) -> String {
-    let full = materialize_hot_context_full(store, prompts, profile_dir, bot);
+    let full = materialize_hot_context_full(
+        store,
+        capabilities,
+        project_repo,
+        profile_dir,
+        bot,
+        hot_token_budget,
+    );
     let hot_path = profile_dir.join("hot_context.md");
 
-    // Keep the PTY bootstrap packet compact (<600 bytes) so writing to a freshly
-    // spawned PTY never blocks on macOS's 1024-byte MAX_CANON line buffer.
-    let head: String = full
-        .split("\n\n## Role Card")
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(380)
-        .collect();
+    let mut compact_parts = Vec::new();
+    for section in [
+        "## Assignment & Project Constraints",
+        "## Active Blackboard Pointers",
+    ] {
+        if let Some(start) = full.find(section) {
+            let tail = &full[start..];
+            let end = tail[section.len()..]
+                .find("\n\n## ")
+                .map(|idx| section.len() + idx)
+                .unwrap_or(tail.len());
+            compact_parts.push(tail[..end].trim());
+        }
+    }
+    let head: String = compact_parts.join("\n\n").chars().take(380).collect();
     if head.trim().is_empty() {
         format!("Hot Memory: {}", hot_path.display())
     } else {
@@ -427,9 +436,6 @@ pub(crate) fn reset_runtime_after_rotation(
     rt.detector = StateDetector::new(bot.engine);
     rt.seq = 0;
     rt.last_state = BotState::Idle;
-    rt.last_error_fingerprint = None;
-    rt.error_streak = 0;
-    rt.pending_breaker_reason = None;
     rt.pending_handoff_reason = None;
     rt.estimated_tokens = 0;
     rt.last_turn_screen_chars = 0;

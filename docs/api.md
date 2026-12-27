@@ -2,7 +2,7 @@
 
 Swarmoo Daemon exposes a local HTTP/1.1 debugging and automation API on **`http://127.0.0.1:7788`** (strictly loopback-only).
 
-Every GUI action, Bot terminal screen inspection, terminal input injection, Swarm orchestration workflow, and configuration update can be executed directly over HTTP by `curl`, scripts, or AI agents.
+Every GUI action, resident Bot terminal inspection, headless Worker terminal inspection, Scheduler workflow, Capability Library operation, and configuration update can be executed directly over HTTP by `curl`, scripts, or AI agents.
 
 This exact document is embedded in the binary and served live at:
 
@@ -20,16 +20,22 @@ curl -s http://127.0.0.1:7788/api.md
 | Allow Browser CORS | `--debug-api-cors` | `SWARMOO_DEBUG_API_CORS=1` | `false` |
 | Optional Bearer Token | `--debug-api-token <TOKEN>` | `SWARMOO_DEBUG_API_TOKEN` | unset |
 
-- Bind address is always `127.0.0.1` (never exposed to LAN/WAN).
+- Bind address is strictly `127.0.0.1` (never `0.0.0.0`).
+- Wildcard CORS is disabled by default unless `--debug-api-cors` / `SWARMOO_DEBUG_API_CORS=1` is set.
 - When `SWARMOO_DEBUG_API_TOKEN` is set, all `/api/v1/*` routes require `Authorization: Bearer <TOKEN>`.
-- `GET /api.md` and `OPTIONS` preflight (when CORS is enabled) remain readable for self-discovery.
+- `GET /api.md` remains readable for self-discovery.
 
 ---
 
 ## Response Envelope
 
-- **Success**: HTTP `200 OK` with JSON body (or `text/markdown` for `/api.md`, `text/plain` for `terminal?format=text` / `ansi`, `text/event-stream` for `/api/v1/events/stream`).
+- **Success**: HTTP `200 OK` with JSON body (`text/markdown` for `/api.md`, `text/plain` for `terminal?format=text|ansi`, `text/event-stream` for `/api/v1/events/stream`).
 - **Error**: HTTP `4xx`/`5xx` with `{ "error": { "code": "<machine_code>", "message": "<details>" } }`.
+  - `400`: `invalid_json`, `invalid_input`, `invalid_dag_cycle`, `unknown_dependency`, `invalid_write_allowlist`, `spec_required_for_full_lane`, `race_requires_git_repo_with_head`, `invalid_blocker_finding`, `path_traversal`, `bad_request`
+  - `401`: `unauthorized`
+  - `403`: `untrusted_ratchet_origin`
+  - `404`: `not_found`
+  - `409`: `conflict`, `cas_conflict`, `allowlist_violation`, `merge_conflict`, `session_stopped`
 
 ---
 
@@ -41,23 +47,15 @@ Returns this API documentation in Markdown.
 ### `GET /api/v1/health`
 Returns daemon liveness, PID, version, and bound Debug API port.
 
-```bash
-curl -s http://127.0.0.1:7788/api/v1/health
-```
-
 ### `GET /api/v1/snapshot`
-Returns the full `WorkspaceSnapshot` (projects, bots, tasks, user_inbox, quota, remote) identical to what the GUI renders.
-
-```bash
-curl -s http://127.0.0.1:7788/api/v1/snapshot | jq '{projects: (.projects|length), bots: (.bots|length), tasks: (.tasks|length)}'
-```
+Returns the full `WorkspaceSnapshot` (`projects`, `bots`, `tasks`, `user_inbox`, `active_runs`, `scope_leases`, `quota`, `ledger`, `remote`, `config`).
 
 ---
 
 ## 2. Universal IPC Pass-Through & Event Stream
 
 ### `POST /api/v1/ipc`
-Executes **any** `swarmoo_core::IpcRequest` directly as JSON and returns the exact `IpcResponse` JSON. Guarantees 100% parity with every daemon/GUI capability.
+Executes **any** `swarmoo_core::IpcRequest` directly as JSON and returns the exact `IpcResponse` JSON.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7788/api/v1/ipc \
@@ -69,7 +67,7 @@ curl -s -X POST http://127.0.0.1:7788/api/v1/ipc \
 Cursor-based event polling (daemon keeps the last 512 events in memory). Returns `{ "latest_seq": 42, "events": [{ "seq": 41, "event": ... }] }`.
 
 ### `GET /api/v1/events/stream`
-Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (`BotStateChanged`, `ChatMessageAdded`, `InboxChanged`, `TaskChanged`, `PtyOutput`, etc.).
+Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (`BotStateChanged`, `ChatMessageAdded`, `InboxUpdated`, `TaskUpdated`, `WorkerRunUpdated`, `WorkerSnapshot`, `WorkerOutput`, `SchedulerNotice`, `PtySnapshot`, `PtyOutput`).
 
 ---
 
@@ -79,22 +77,21 @@ Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (
 Lists all registered projects.
 
 ### `POST /api/v1/projects`
-Creates or updates a project (automatically creates its default `Admin` bot if new).
+Creates or updates a project **without** auto-spawning an `Admin` bot unless `spawn_admin: true` is explicitly passed.
 
-Body:
 ```json
 {
-  "id": "proj-notepad",
-  "name": "MacNotepad",
+  "id": "proj-demo",
+  "name": "Demo",
   "primary_repo_path": "/Users/dfbb/Sites/agents/tmp",
   "jrpg_theme": "office",
-  "safety_mode": "tiered"
+  "safety_mode": "tiered",
+  "spawn_admin": false
 }
 ```
-(`id`, `readonly_repos`, `jrpg_theme`, `safety_mode`, `template_source`, `config_json` are optional and use sensible defaults: `jrpg_theme: "office"`, `safety_mode: "tiered"`.)
 
 ### `DELETE /api/v1/projects/:project_id`
-Deletes a project and tears down its bots.
+Deletes a project, its leases/runs/bindings, and resident bots.
 
 ### `POST /api/v1/projects/:project_id/template/export`
 Body: `{ "dest": "/path/to/template.zip" }`
@@ -104,289 +101,206 @@ Body: `{ "src": "/path/to/template.zip", "repo_path": "/path/to/new/repo" }`
 
 ---
 
-## 4. Bots & Live Terminal Control
+## 4. Bots & Resident PTY Terminal Control
 
 ### `GET /api/v1/bots?project_id=<id>`
-Lists bots (all projects, or filtered by `project_id`).
+Lists resident Bots (all projects or filtered by `project_id`).
 
 ### `POST /api/v1/bots`
-Spawns a new Bot (allocating an isolated git worktree + dedicated PTY).
+Spawns a resident PTY Bot (`role`: `"admin" | "planner" | "worker" | "reviewer"`; `BotRole::Human` is removed).
 
-Body:
-```json
-{
-  "project_id": "proj-notepad",
-  "nickname": "Alice",
-  "engine": "codex",
-  "role": "worker",
-  "model_slot": "coder",
-  "mcp_enabled": true,
-  "bare_profile": false
-}
-```
-- `engine`: `"claude_code" | "codex" | "agy" | "open_code" | "pi" | "dsh_tui"`
-- `role` (optional, default `"worker"`): `"admin" | "planner" | "worker" | "reviewer"`
-  - Role defaults (when `model_slot` / `bare_profile` are omitted):
-    - `admin`: `model_slot: "planner"`, `bare_profile: false`, primary repo, read-write
-    - `planner`: `model_slot: "planner"`, `bare_profile: false`, primary repo, read-only (`planner.md`)
-    - `worker`: `model_slot: "coder"`, `bare_profile: true`, isolated git worktree, read-write
-    - `reviewer`: `model_slot: "reviewer"`, `bare_profile: true`, primary repo, read-only
-- `model_slot` (optional, defaults to role's default slot): `"planner" | "coder" | "reviewer" | "automation_summarizer"`
-- `safety_mode` (optional, inherits Project's `safety_mode`): `"tiered" | "yolo"`
-- `mcp_enabled` (optional, default `true`), `bare_profile` (optional, defaults to role's default), `worktree_slug` (optional; auto-allocated for `worker` bots in git repos with commits), `branch` (optional).
-
-### `POST /api/v1/bots/:bot_id/restart`
-Restarts a stopped/errored Bot session in its PTY.
-
-### `POST /api/v1/bots/:bot_id/teardown`
-Stops a Bot's PTY session while preserving its record.
-
-### `DELETE /api/v1/bots/:bot_id`
-Tears down and deletes a Bot.
+### `POST /api/v1/bots/:bot_id/restart` | `POST /api/v1/bots/:bot_id/teardown` | `DELETE /api/v1/bots/:bot_id`
+Restarts, stops, or deletes a resident Bot.
 
 ### `GET /api/v1/bots/:bot_id/terminal?format=json|text|lines|ansi&tail=100`
-Inspects the Bot's live VT terminal buffer (`swarmoo_vt::Terminal`) without attaching an interactive TTY.
-
-- `format=json` (default): returns `{ bot_id, nickname, engine, state, running, cols, rows, cursor_col, cursor_row, is_alt_screen, scrollback_len, screen, lines, ansi_replay }`.
-- `format=text`: returns clean rendered plain text (`text/plain`) from recent scrollback + active screen.
-- `format=lines`: returns `{ bot_id, state, running, lines: [...] }`.
-- `format=ansi`: returns raw ANSI VT replay (`text/plain`).
-- `tail` (default `100`, max `1000`): number of trailing lines across scrollback + active screen.
-
-```bash
-curl -s "http://127.0.0.1:7788/api/v1/bots/<BOT_ID>/terminal?format=text&tail=60"
-```
+Inspects the resident Bot's live VT terminal buffer (`swarmoo_vt::Terminal`).
 
 ### `POST /api/v1/bots/:bot_id/input`
-Injects text, Enter, special keys, or raw bytes into the Bot's live PTY (automatically applies bracketed paste when enabled by the CLI, chunks writes under `MAX_CANON`, and returns total `sent_bytes`).
-
-Body (all fields optional, applied in order: `raw_base64`, `text`, `enter`, `keys`):
-```json
-{
-  "text": "Please implement the save dialog",
-  "enter": true,
-  "keys": ["Down", "Enter"]
-}
-```
-Supported key names (case-insensitive):
-- Navigation/control: `"Enter"`, `"Tab"`, `"Backspace"`, `"Escape"`, `"Up"`, `"Down"`, `"Left"`, `"Right"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"Delete"`, `"Space"`
-- Ctrl combinations: `"Ctrl+C"`, `"Ctrl+D"`, `"Ctrl+Z"`, `"Ctrl+L"`, `"Ctrl+A"`, `"Ctrl+E"`, `"Ctrl+U"`, `"Ctrl+W"` (any `"Ctrl+<A-Z>"`)
+Body: `{ "text"?: "...", "enter"?: bool, "keys"?: ["Enter"], "raw_base64"?: "..." }`
 
 ### `POST /api/v1/bots/:bot_id/resize`
 Body: `{ "cols": 120, "rows": 36 }`
 
 ### `POST /api/v1/bots/:bot_id/wait`
-Blocks until a condition holds or `timeout_ms` elapses — avoids manual sleep loops.
-
-Body:
-```json
-{
-  "state_in": ["idle", "waiting_human"],
-  "contains_text": "Done",
-  "not_contains_text": "Thinking",
-  "chat_after_id": "msg-...",
-  "project_id": "proj-notepad",
-  "channel_id": "main",
-  "timeout_ms": 30000,
-  "poll_ms": 250
-}
-```
-Returns:
-```json
-{
-  "matched": true,
-  "elapsed_ms": 1420,
-  "bot_state": "idle",
-  "running": true,
-  "terminal_tail": "...",
-  "new_chat_messages": []
-}
-```
+Waits for `state_in`, `contains_text`, `not_contains_text`, or `chat_after_id` up to `timeout_ms`.
 
 ---
 
 ## 5. Project Chat
 
 ### `GET /api/v1/chat?project_id=<id>&channel_id=main&limit=50`
-Lists the most recent `limit` chat messages in chronological order for `#main` or a task swarm channel (`swarm:<task_id>`).
+Lists chat messages in chronological order.
 
 ### `POST /api/v1/chat`
-Posts a chat message (supports local `@all`, `@everyone`, `@所有人`, `@BotNickname`, `@claude`, `@codex`, `@agy` and project-qualified `@<project_id_or_name>:<bot_id_or_nickname>` or `/` event routing & wakeups, both cross-project and when posting directly into that project, including CJK punctuation boundaries). When `sender_id` resolves to a bot from a different project, the wake label is prefixed with `<src_project_id>:<nickname>`, reply hints include `@<nickname>`, and posts with zero explicit mentions default-wake the destination project's `Admin`.
+Body: `{ "project_id": "...", "channel_id": "main", "sender_id": "human", "content": "..." }`
 
-Body:
-```json
-{
-  "project_id": "proj-notepad",
-  "channel_id": "main",
-  "sender_id": "human",
-  "content": "@all Please review the architecture on Blackboard."
-}
-```
-(`channel_id` defaults to `"main"`, `sender_id` defaults to `"human"`.)
+Supports local `@all`, `@BotNickname`, and cross-project `@<project>:<bot>` wakeup routing.
 
 ---
 
-## 6. Inbox (Human & Bot)
+## 6. Inbox (User & Bot)
 
 ### `GET /api/v1/inbox?scope=user|bot&project_id=<id>&bot_id=<id>`
-Lists Inbox items (`scope` defaults to `"user"`; invalid `scope` returns `400 invalid_input`). When `scope="bot"`, omitting `bot_id` returns all bot inbox items for `project_id` (or all projects if omitted), and `bot_id` accepts either an exact bot ID or a project-local nickname.
+Lists Inbox items (`scope` defaults to `"user"`).
 
 ### `POST /api/v1/inbox`
-Creates a new Inbox item (`InboxNew` JSON, with optional `sender_bot_id` for peer/cross-project reply attribution). For `scope: "bot"`, `target_bot_id` is required (`400 invalid_input` when missing/blank; `404 not_found` when unresolvable) and accepts an exact bot ID, a case-insensitive project-local nickname, or cross-project `<project_id_or_name>:<bot_id_or_nickname>` (also `/`); `target_bot_id` is normalized to the canonical bot ID and `project_id` is always normalized to the target bot's project before storage. Stopped/`done`/`error` target bots are woken automatically (including cross-project reply instructions when sender and target belong to different projects, plus internal `task pow` / `task review` wakeups).
+Creates a new Inbox item (`InboxNew` JSON).
 
 ### `POST /api/v1/inbox/:item_id/resolve`
-Approves, rejects, or resolves an Inbox item (also unblocks any waiting PATH/git shim gate or forwards confirmation/cancel keys to a waiting `cli_prompt` PTY prompt).
-
-Body:
-```json
-{
-  "approved": true,
-  "note": "Approved via Web Debug API"
-}
-```
+Body: `{ "approved": true, "note": "Approved" }`
 
 ---
 
-## 7. Kanban Tasks, PoW & Cross-Bot Review
+## 7. Kanban Tasks, Risk Lanes, PoW, Structured Review & Ratchets
 
-### `GET /api/v1/tasks?project_id=<id>`
-Lists Kanban tasks (all projects, or filtered by `project_id`).
+### `GET /api/v1/tasks?project_id=<id>&status=<st>&lane=<fast|standard|full>&task_id=<id>&limit=<n>`
+Lists Kanban tasks (`status` covers `blocked | pending | in_progress | ratcheting | ready_for_review | reviewing | rework | race_judging | done | escalated`).
 
 ### `POST /api/v1/tasks`
-Creates or updates a task (`TaskSpec` JSON; `id` auto-generated if omitted, `status` defaults to `"pending"`).
+Creates or updates a v2 `TaskSpec`. Rejects DAG cycles with `400 invalid_dag_cycle`, missing Lane C `spec_key` with `400 spec_required_for_full_lane`, and custom `ratchets` from non-Human/non-Admin `actor_id` callers with `403 untrusted_ratchet_origin`.
 
-Body:
 ```json
 {
-  "project_id": "proj-notepad",
-  "title": "Build AppKit text editor window",
-  "assignee_bot_id": "bot-...",
-  "reviewer_bot_id": "bot-...",
-  "status": "pending",
-  "deps": []
+  "project_id": "proj-demo",
+  "title": "Add schema migration",
+  "description": "Idempotent v1 -> v2 upgrade",
+  "lane": "full",
+  "execution_mode": "single",
+  "scope": "store",
+  "write_allowlist": ["crates/swarmoo-store/**"],
+  "scenarios": ["critical-full"],
+  "spec_key": "spec/v2",
+  "deps": [],
+  "ratchets": []
 }
 ```
 
 ### `POST /api/v1/tasks/:task_id/pow`
-Submits Proof of Work (`PowEvidence`) for a task, transitioning it to `ready_for_review`.
-
-Body:
-```json
-{
-  "commands": [
-    {
-      "command": "swift test",
-      "exit_code": 0,
-      "summary": "Executed 4 tests, with 0 failures"
-    }
-  ],
-  "diff_stat": "2 files changed, 140 insertions(+)",
-  "notes": "Implemented document editor with open/save and unit tests"
-}
-```
+Submits Proof-of-Work (`PowEvidence`). On Track-2 headless tasks this stores supplemental metadata without bypassing Daemon **Ratchets**; on Track-1 resident Bot tasks it transitions `in_progress -> ratcheting`.
 
 ### `POST /api/v1/tasks/:task_id/review`
-Submits a review verdict (`approved: true` merges the worker's worktree branch into the primary repo, marks the task `done`, and returns `409 Conflict` with `merge_conflict` if merge conflicts occur; `approved: false` routes to `rework` after requiring `file:line` evidence).
+Submits a structured review report (`ReviewFinding[]`). Every `blocker` requires non-empty `file`, `line >= 1`, and `rationale` (`400 invalid_blocker_finding` otherwise). `nit` findings never block approval.
 
-Body:
 ```json
 {
-  "approved": true,
-  "findings": "Clean AppKit structure and all tests pass."
+  "summary": "One blocker and one nit",
+  "winner_candidate": "a",
+  "findings": [
+    { "severity": "blocker", "file": "src/lib.rs", "line": 42, "rationale": "unchecked bounds" },
+    { "severity": "nit", "rationale": "consider clearer helper name" }
+  ]
 }
 ```
+
+### `POST /api/v1/tasks/:task_id/findings/:round/:idx/adjudicate`
+Accepts or drops a specific review finding (`Accept` / `Drop`). Dropping the last active `blocker` immediately promotes the task to `done` and releases its **Scope Lease**.
+
+```json
+{ "adjudication": "drop", "note": "false positive" }
+```
+
+### `POST /api/v1/tasks/:task_id/ratchets/run`
+Manually executes frozen pre-run Daemon **Ratchets** and `write_allowlist` checks for a task worktree, returning `RatchetResult[]`.
 
 ---
 
-## 8. Blackboard (Versioned CAS + FTS Search)
+## 8. Headless Worker Runs & Scope Leases
+
+### `GET /api/v1/workers?project_id=<id>&task_id=<id>&status=<st>&limit=<n>`
+Lists headless `WorkerRunRecord`s (`cli_session_id`, `bundle_hash`, `input_tokens`, `output_tokens`, `status`).
+
+### `GET /api/v1/workers/:run_id`
+Fetches a single `WorkerRunRecord`.
+
+### `GET /api/v1/workers/:run_id/terminal?format=json|text|lines|ansi&tail=100`
+Returns the read-only VT terminal projection of a headless **Worker** run's NDJSON stream (falling back to `worker_logs_dir/<run_id>.jsonl` after ring-buffer eviction).
+
+### `POST /api/v1/workers/:run_id/cancel`
+Cancels an in-flight headless **Worker** process group (`SIGTERM -> 500ms -> SIGKILL`).
+
+### `GET /api/v1/leases?project_id=<id>`
+Lists active `ScopeLeaseRecord`s preventing overlapping concurrent edits.
+
+---
+
+## 9. Unified Capability Library (Prompts, Skills & Scenarios)
+
+Legacy `/api/v1/prompts*` routes have been removed and return **`404 Not Found`**.
+
+### `GET /api/v1/capabilities?kind=prompt|skill|scenario&project_id=<id>&q=<tokens>`
+Lists unified capability summaries (`Project > Global > Builtin`) with fast in-memory token filtering, telemetry (`hit_count`, `last_used_at`), and `script_trust`.
+
+```bash
+curl -s "http://127.0.0.1:7788/api/v1/capabilities?kind=skill&q=blocker"
+```
+
+### `GET /api/v1/capabilities/:kind/:id?project_id=<id>&version=latest|<N>`
+Fetches the full `PromptAsset`, `SkillAsset`, or `ScenarioAsset` (with stripped body separate from raw markdown).
+
+### `PUT /api/v1/capabilities/:kind/:id`
+Saves a `global` or `project` override, validating YAML frontmatter and minting an append-only `@vN` snapshot.
+
+```bash
+curl -s -X PUT http://127.0.0.1:7788/api/v1/capabilities/prompt/worker \
+  -H 'Content-Type: application/json' \
+  -d '{"layer":"global","content":"---\nrole: worker\nmodel_slot: coder\n---\n# Worker\n","note":"lean tweak"}'
+```
+
+### `DELETE /api/v1/capabilities/:kind/:id?layer=global|project&project_id=<id>`
+Deletes the live override file while preserving `.versions/` history.
+
+### `GET /api/v1/capabilities/:kind/:id/versions?layer=global|project&project_id=<id>`
+Lists append-only `CapabilityVersionRecord` snapshots.
+
+### `POST /api/v1/capabilities/:kind/:id/rollback`
+Body: `{ "layer": "global", "project_id": null, "target_version": 1 }` — appends a new snapshot `@v(N+1)` restoring `@vK`.
+
+### `POST /api/v1/capabilities/skills/import`
+Body: `{ "src_dir": "/path/to/skill", "layer": "global", "project_id": null }` — symlink-safe external `SKILL.md` package import returning `ImportedSkillReport` (with `scripts_tree_sha256`; scripts default to `untrusted`).
+
+### `POST /api/v1/capabilities/skills/:id/trust`
+Body: `{ "layer": "global", "project_id": null, "trusted": true }` — Human gate trusting or revoking the current `scripts_tree_sha256`.
+
+### `POST /api/v1/capabilities/skills/:id/read`
+Body: `{ "subpath": "SKILL.md", "project_id": null, "bundle_hash": null, "caller_id": "run-1" }` — traversal-safe progressive disclosure read that increments `skill_telemetry`.
+
+### `GET /api/v1/capabilities/bindings?project_id=<id>` | `POST /api/v1/capabilities/bindings` | `DELETE /api/v1/capabilities/bindings/:id`
+Lists, upserts, or deletes 4-layer `CapabilityBinding` records (`Global`, `Project`, `Role`, `Bot`, `Task`).
+
+### `POST /api/v1/capabilities/preview`
+Body: `{ "project_id": "proj-demo", "role": "worker", "bot_id": null, "task_spec": null }` — returns `{ bundle, hot_context_md, estimated_tokens, budget_tokens }`.
+
+---
+
+## 10. Blackboard (Versioned CAS + FTS Search)
 
 ### `GET /api/v1/blackboard?namespace=<ns>`
-Lists all entries in a namespace (e.g. `project:<project_id>`).
+Lists all entries in a namespace (`project:<project_id>`).
 
 ### `GET /api/v1/blackboard/get?namespace=<ns>&key=<key>`
-Gets a single key with its current `version` and `value_json`.
+Reads a single versioned entry.
 
 ### `POST /api/v1/blackboard/set`
-Performs an optimistic CAS write (`expected_version: 0` for new key; returns `409 Conflict` on version mismatch).
-
-Body:
-```json
-{
-  "namespace": "project:proj-notepad",
-  "key": "architecture",
-  "expected_version": 0,
-  "value_json": "{\"stack\":\"SwiftPM+AppKit\"}",
-  "updated_by": "human"
-}
-```
+Optimistic CAS write (`expected_version: 0` for new key; `409 cas_conflict` on mismatch).
 
 ### `GET /api/v1/blackboard/search?project_id=<id>&q=<query>&tier=<hot|warm|cold>&limit=20`
 Full-text searches project memory and Blackboard entries.
 
 ---
 
-## 9. Settings, Prompts, Quota, Sleepytoken, Remote & Built-in LLM
+## 11. Settings, Quota, Sleepytoken, Remote & Built-in LLM
 
 ### `GET /api/v1/config` / `POST /api/v1/config`
-Reads or patches `Swarmoo` configuration (`ConfigPatch`, including `locale`, `default_safety_mode`, `model_tiering`, `sleepytoken`, `custom_llm_api`, `reset_card_hooks`, `reserve_percent`).
-
-Each `model_tiering.<slot>` (`planner`, `coder`, `reviewer`, `automation_summarizer`) supports:
-- `model`: fallback model name (empty/`"default"` omits `--model`/`-m`).
-- `allow_flagship`: whether flagship models are permitted.
-- `effort`: optional reasoning effort (`--effort <level>` for Claude/AGY, `-c model_reasoning_effort="<level>"` for Codex).
-- `engine_models`: optional per-engine model map (`{ "claude_code": "...", "codex": "...", "agy": "..." }`) that overrides `model` safely per engine inside a shared slot.
-
-Example configuring built-in DeepSeek LLM (reads `$DEEPSEEK_TOKEN` from environment at runtime; never stores secret on disk):
-```bash
-curl -s -X POST http://127.0.0.1:7788/api/v1/config \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "custom_llm_api": {
-      "base_url": "https://api.deepseek.com/chat/completions",
-      "model": "deepseek-chat",
-      "api_key_env": "DEEPSEEK_TOKEN"
-    }
-  }'
-```
+Reads or patches `Config` (including `hot_token_budget: 2500` and `scheduler` defaults).
 
 ### `POST /api/v1/llm/test`
-Sends a test prompt through the configured `custom_llm_api` (`CustomSummarizerClient`) to verify connectivity.
-
 Body: `{ "prompt": "Reply with OK" }`
 
-### `GET /api/v1/prompts`
-Lists all editable prompt templates (`PromptRecord[]`).
-
-### `POST /api/v1/prompts/:role`
-Saves edited prompt content: `{ "content": "..." }`.
-
-### `POST /api/v1/prompts/:role/reset`
-Resets a role prompt back to the embedded default.
-
-### `POST /api/v1/prompts/export` / `POST /api/v1/prompts/import` / `POST /api/v1/prompts/rollback`
-- Export: `{ "dest": "/tmp/prompts.zip" }`
-- Import: `{ "src": "/tmp/prompts.zip" }`
-- Rollback: `{ "backup_name": "<name>" }`
-
 ### `GET /api/v1/quota` / `POST /api/v1/quota/probe`
-Reads latest quota snapshots or triggers an immediate quota probe.
+Reads or refreshes quota snapshots.
 
 ### `POST /api/v1/sleepytoken/tick`
-Body: `{ "project_id": "proj-notepad" }`
+Body: `{ "project_id": "proj-demo" }`
 
 ### `POST /api/v1/remote/toggle`
 Body: `{ "enabled": true, "password": "secret" }`
-
----
-
-## 10. Typical AI Debugging Playbook
-
-1. Discover routes: `curl -s http://127.0.0.1:7788/api.md`
-2. Inspect live state: `curl -s http://127.0.0.1:7788/api/v1/snapshot`
-3. Create project & spawn 3 bots (`claude_code`, `codex`, `agy`) via `POST /api/v1/projects` and `POST /api/v1/bots`.
-4. Wait until each bot reaches `idle`: `POST /api/v1/bots/:id/wait` with `{ "state_in": ["idle"], "timeout_ms": 45000 }`.
-5. Read any bot's clean screen: `GET /api/v1/bots/:id/terminal?format=text&tail=60`.
-6. Dispatch work via `POST /api/v1/chat` (`@all ...`) or `POST /api/v1/tasks`.
-7. If a bot asks for interactive confirmation in its TUI, inspect `/terminal` and send `{ "keys": ["Enter"] }` via `POST /api/v1/bots/:id/input`.
-8. Check `/api/v1/inbox` and resolve approvals via `POST /api/v1/inbox/:id/resolve`.
-9. Verify Blackboard (`GET /api/v1/blackboard`), submit PoW (`POST /api/v1/tasks/:id/pow`), and review/merge (`POST /api/v1/tasks/:id/review`).
