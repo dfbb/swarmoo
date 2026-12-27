@@ -346,6 +346,7 @@ pub struct Scheduler {
     pending_repair_prompts: Mutex<HashMap<String, String>>,
     pending_race_eval: Mutex<HashMap<String, BTreeMap<String, RaceCandidateEval>>>,
     ratcheting_tasks: Mutex<HashSet<String>>,
+    user_cancelled_tasks: Mutex<HashSet<String>>,
     dispatch_lock: tokio::sync::Mutex<()>,
 }
 
@@ -365,6 +366,7 @@ impl Scheduler {
             pending_repair_prompts: Mutex::new(HashMap::new()),
             pending_race_eval: Mutex::new(HashMap::new()),
             ratcheting_tasks: Mutex::new(HashSet::new()),
+            user_cancelled_tasks: Mutex::new(HashSet::new()),
             dispatch_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -660,10 +662,98 @@ pub(crate) async fn upsert_task(
         review_reports: prev.map(|t| t.review_reports.clone()).unwrap_or_default(),
     };
 
+    core.scheduler.user_cancelled_tasks.lock().remove(&task.id);
     core.store.upsert_task(task.clone()).await.map_err(err_store)?;
     core.emit_event(IpcEvent::TaskUpdated(task.clone()));
     core.notify_scheduler();
     Ok(task)
+}
+
+pub(crate) async fn cancel_task(
+    core: &Arc<DaemonCore>,
+    task_id: &str,
+) -> Result<BlackboardTask, (String, String)> {
+    let mut task = core
+        .store
+        .get_task(task_id)
+        .map_err(err_store)?
+        .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    if task.status == TaskStatus::Done {
+        return Err(("conflict".into(), format!("task already done: {task_id}")));
+    }
+    core.scheduler
+        .user_cancelled_tasks
+        .lock()
+        .insert(task_id.to_string());
+    cancel_active_runs_for_task(core, &task);
+    core.scheduler.pending_repair_prompts.lock().remove(task_id);
+    core.scheduler.pending_race_eval.lock().remove(task_id);
+    task.active_run_ids.clear();
+    task.status = TaskStatus::Escalated;
+    task.pow_status = Some("cancelled".into());
+    core.store.upsert_task(task.clone()).await.map_err(err_store)?;
+    release_task_lease(core, task_id).await;
+    core.emit_event(IpcEvent::TaskUpdated(task.clone()));
+    core.notify_scheduler();
+    Ok(task)
+}
+
+pub(crate) async fn delete_task(
+    core: &Arc<DaemonCore>,
+    task_id: &str,
+) -> Result<(), (String, String)> {
+    let task = core
+        .store
+        .get_task(task_id)
+        .map_err(err_store)?
+        .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    core.scheduler
+        .user_cancelled_tasks
+        .lock()
+        .insert(task_id.to_string());
+    cancel_active_runs_for_task(core, &task);
+    core.scheduler.pending_repair_prompts.lock().remove(task_id);
+    core.scheduler.pending_race_eval.lock().remove(task_id);
+    release_task_lease(core, task_id).await;
+    if task.assignee_bot_id.is_none()
+        && let Ok(Some(project)) = core.store.get_project(&task.project_id)
+        && is_git_worktree_project(&project.primary_repo_path)
+    {
+        let mut torn = HashSet::new();
+        for run in core
+            .store
+            .list_worker_runs(None, Some(task_id), None, None)
+            .unwrap_or_default()
+        {
+            if run.worktree_path != project.primary_repo_path
+                && run.worktree_path.exists()
+                && torn.insert(run.worktree_path.clone())
+            {
+                let _ =
+                    core.worktrees
+                        .teardown(&project.primary_repo_path, &run.worktree_path, true);
+            }
+        }
+    }
+    core.store.delete_task(task_id).await.map_err(err_store)?;
+    core.notify_scheduler();
+    Ok(())
+}
+
+fn cancel_active_runs_for_task(core: &DaemonCore, task: &BlackboardTask) {
+    for run_id in &task.active_run_ids {
+        core.scheduler.request_cancel(run_id);
+    }
+    if let Ok(runs) = core
+        .store
+        .list_worker_runs(None, Some(&task.id), None, None)
+    {
+        for run in runs {
+            if matches!(run.status, WorkerRunStatus::Queued | WorkerRunStatus::Running) {
+                core.scheduler.request_cancel(&run.id);
+            }
+        }
+    }
 }
 
 pub(crate) async fn submit_task_pow(
@@ -1369,6 +1459,12 @@ pub(crate) async fn run_ratchets_for_task(
             &trust_map,
         )
         .await;
+
+    if core.scheduler.user_cancelled_tasks.lock().contains(task_id)
+        || core.store.get_task(task_id).ok().flatten().is_none()
+    {
+        return Ok(outcome.results);
+    }
 
     let results = outcome.results.clone();
     merge_ratchet_results(&mut task, outcome.results.clone());
@@ -2483,6 +2579,22 @@ async fn on_worker_finished(
     orig_prompt: String,
     extra_read_dirs: Vec<PathBuf>,
 ) {
+    if core
+        .scheduler
+        .user_cancelled_tasks
+        .lock()
+        .contains(&run.task_id)
+    {
+        core.scheduler.pending_race_eval.lock().remove(&run.task_id);
+        core.scheduler
+            .pending_repair_prompts
+            .lock()
+            .remove(&run.task_id);
+        release_task_lease(core, &run.task_id).await;
+        core.notify_scheduler();
+        return;
+    }
+
     let Ok(Some(mut task)) = core.store.get_task(&run.task_id) else {
         core.notify_scheduler();
         return;
@@ -2664,6 +2776,15 @@ async fn handle_race_candidate_finished(
     task: &mut BlackboardTask,
     run: WorkerRunRecord,
 ) {
+    if core
+        .scheduler
+        .user_cancelled_tasks
+        .lock()
+        .contains(&run.task_id)
+    {
+        core.scheduler.pending_race_eval.lock().remove(&run.task_id);
+        return;
+    }
     let label = if run.role == WorkerRunRole::RaceCandidateA {
         "a"
     } else {

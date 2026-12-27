@@ -3434,3 +3434,346 @@ async fn cross_project_inbox_and_chat_mentions_route_and_normalize_canonically()
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn v2_ux_batch_projects_pack_import_task_cancel_delete_and_inbox_reopen() {
+    let dir = TempDir::new().unwrap();
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+
+    // 1. Batch project upsert + WorkspaceChanged event.
+    let batch = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/projects/batch",
+        None,
+        Some(json!({
+            "projects": [
+                { "id": "p-batch-1", "name": "Batch One", "primary_repo_path": repo_a },
+                { "id": "p-batch-2", "name": "Batch Two", "primary_repo_path": repo_b }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(batch.status, StatusCode::OK, "{}", batch.text());
+    let projects = batch.json();
+    assert_eq!(projects.as_array().unwrap().len(), 2);
+
+    let events = http_req(addr, Method::GET, "/api/v1/events?since=0&limit=50", None, None).await;
+    assert_eq!(events.status, StatusCode::OK);
+    let ev_text = events.text();
+    assert!(
+        ev_text.contains("WorkspaceChanged"),
+        "expected WorkspaceChanged event after batch project upsert: {ev_text}"
+    );
+
+    // 2. Skill pack import (skipping hidden dir) + missing dir returns 400 invalid_skill_dir.
+    let missing = dir.path().join("no-such-skill-dir");
+    let miss_resp = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/skills/import",
+        None,
+        Some(json!({ "src_dir": missing, "layer": "global" })),
+    )
+    .await;
+    assert_eq!(miss_resp.status, StatusCode::BAD_REQUEST, "{}", miss_resp.text());
+    assert_eq!(miss_resp.json()["error"]["code"], "invalid_skill_dir");
+
+    let pack_dir = dir.path().join("pack");
+    std::fs::create_dir_all(pack_dir.join(".agy-memory")).unwrap();
+    let s1 = pack_dir.join("alpha-pack");
+    let s2 = pack_dir.join("beta-pack");
+    std::fs::create_dir_all(s1.join("scripts")).unwrap();
+    std::fs::create_dir_all(&s2).unwrap();
+    std::fs::write(
+        s1.join("SKILL.md"),
+        "---\nname: alpha-pack\ndescription: Alpha pack\ndefault_mode: on_demand\n---\nalpha\n",
+    )
+    .unwrap();
+    std::fs::write(s1.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::write(
+        s2.join("SKILL.md"),
+        "---\nname: beta-pack\ndescription: Beta pack\ndefault_mode: on_demand\n---\nbeta\n",
+    )
+    .unwrap();
+
+    let imp = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/capabilities/skills/import",
+        None,
+        Some(json!({ "src_dir": pack_dir, "layer": "global" })),
+    )
+    .await;
+    assert_eq!(imp.status, StatusCode::OK, "{}", imp.text());
+    assert_eq!(imp.json()["asset"]["id"], "alpha-pack");
+    assert_eq!(
+        imp.json()["imported_ids"],
+        json!(["alpha-pack", "beta-pack"])
+    );
+    assert_eq!(imp.json()["batch"].as_array().unwrap().len(), 2);
+
+    let caps = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/capabilities?kind=skill",
+        None,
+        None,
+    )
+    .await
+    .json();
+    let alpha_entry = caps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "alpha-pack")
+        .expect("alpha-pack in capabilities list");
+    assert_eq!(alpha_entry["script_trust"], "untrusted");
+    assert!(
+        caps.as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "beta-pack"),
+        "beta-pack missing from capabilities list"
+    );
+
+    // 3. TaskCancel on non-running pending task succeeds without Blocker spam; Done -> 409; missing -> 404.
+    let task_resp = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "id": "t-cancel-me",
+            "project_id": "p-batch-1",
+            "title": "Cancelable pending task",
+            "lane": "fast",
+            "status": "pending"
+        })),
+    )
+    .await;
+    assert_eq!(task_resp.status, StatusCode::OK, "{}", task_resp.text());
+
+    let inbox_before = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=p-batch-1",
+        None,
+        None,
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .len();
+
+    let cancelled = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks/t-cancel-me/cancel",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text());
+    assert_eq!(cancelled.json()["status"], "escalated");
+    assert_eq!(cancelled.json()["pow_status"], "cancelled");
+
+    let inbox_after = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=p-batch-1",
+        None,
+        None,
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .len();
+    assert_eq!(inbox_after, inbox_before, "TaskCancel must not emit blocker spam");
+
+    let cancel_missing = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks/no-such-task/cancel",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(cancel_missing.status, StatusCode::NOT_FOUND);
+
+    let done_task = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "id": "t-done",
+            "project_id": "p-batch-1",
+            "title": "Already done",
+            "lane": "fast",
+            "status": "done"
+        })),
+    )
+    .await;
+    assert_eq!(done_task.status, StatusCode::OK);
+    let cancel_done = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks/t-done/cancel",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(cancel_done.status, StatusCode::CONFLICT);
+
+    // 4. TaskDelete removes row.
+    let deleted = http_req(addr, Method::DELETE, "/api/v1/tasks/t-cancel-me", None, None).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let listed = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/tasks?task_id=t-cancel-me",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(listed.json().as_array().unwrap().len(), 0);
+
+    // 5. InboxReopen works for Blocker & regular Decision, returns 409 for Approval & single_engine_race_confirm.
+    let blocker_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "project_id": "p-batch-1",
+            "scope": "user",
+            "category": "blocker",
+            "priority": 1,
+            "payload_json": r#"{"kind":"note","summary":"dismissable"}"#
+        })),
+    )
+    .await
+    .json()["id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+    assert_eq!(
+        http_req(
+            addr,
+            Method::POST,
+            &format!("/api/v1/inbox/{blocker_id}/resolve"),
+            None,
+            Some(json!({ "approved": true })),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let reopened = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{blocker_id}/reopen"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{}", reopened.text());
+    assert_eq!(reopened.json()["status"], "pending");
+
+    let approval_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "project_id": "p-batch-1",
+            "scope": "user",
+            "category": "approval",
+            "priority": 1,
+            "payload_json": r#"{"kind":"cli_prompt"}"#
+        })),
+    )
+    .await
+    .json()["id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+    let _ = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{approval_id}/resolve"),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    let reopen_app = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{approval_id}/reopen"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reopen_app.status, StatusCode::CONFLICT, "{}", reopen_app.text());
+
+    let race_dec_id = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "project_id": "p-batch-1",
+            "scope": "user",
+            "category": "decision",
+            "priority": 1,
+            "payload_json": r#"{"kind":"single_engine_race_confirm","task_id":"t-done"}"#
+        })),
+    )
+    .await
+    .json()["id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+    let _ = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{race_dec_id}/resolve"),
+        None,
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    let reopen_race = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{race_dec_id}/reopen"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reopen_race.status, StatusCode::CONFLICT, "{}", reopen_race.text());
+
+    // 6. docs/api.md lists all new routes.
+    let api_md = http_req(addr, Method::GET, "/api.md", None, None).await.text();
+    for route in [
+        "/api/v1/projects/batch",
+        "/api/v1/tasks/:task_id/cancel",
+        "DELETE /api/v1/tasks/:task_id",
+        "/api/v1/inbox/:item_id/reopen",
+        "invalid_skill_dir",
+        "WorkspaceChanged",
+    ] {
+        assert!(api_md.contains(route), "docs/api.md missing {route}");
+    }
+
+    harness.shutdown().await;
+}

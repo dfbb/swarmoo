@@ -469,6 +469,48 @@ pub(crate) async fn resolve_inbox(
     Ok(resolved)
 }
 
+pub(crate) async fn reopen_inbox(
+    core: &Arc<DaemonCore>,
+    item_id: &str,
+) -> Result<InboxItem, (String, String)> {
+    let item = core
+        .store
+        .get_inbox_item(item_id)
+        .map_err(err_store)?
+        .ok_or_else(|| ("not_found".into(), format!("inbox item not found: {item_id}")))?;
+    if item.category == InboxCategory::Approval {
+        return Err((
+            "conflict".into(),
+            "cannot reopen irreversible approval item".into(),
+        ));
+    }
+    let is_race_confirm = serde_json::from_str::<Value>(&item.payload_json)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s == "single_engine_race_confirm")
+        })
+        .unwrap_or(false);
+    if is_race_confirm {
+        return Err((
+            "conflict".into(),
+            "cannot reopen single_engine_race_confirm decision".into(),
+        ));
+    }
+    let reopened = core
+        .store
+        .resolve_inbox_item_with_note(item_id, InboxStatus::Pending, None)
+        .await
+        .map_err(err_store)?;
+    core.emit_event(IpcEvent::InboxUpdated {
+        item_id: reopened.id.clone(),
+        scope: format!("{:?}", reopened.scope).to_lowercase(),
+    });
+    core.notify_scheduler();
+    Ok(reopened)
+}
+
 pub(crate) async fn dispatch_next_event(
     core: &DaemonCore,
     now: i64,
@@ -727,6 +769,7 @@ pub(crate) async fn check_shim(
 fn err_cap(e: CapabilityError) -> (String, String) {
     let code = match &e {
         CapabilityError::NotFound { .. } => "not_found",
+        CapabilityError::InvalidSkillDir(_) => "invalid_skill_dir",
         CapabilityError::PathTraversal(_) | CapabilityError::SymlinkEscape(_) => "path_traversal",
         CapabilityError::InvalidId(_)
         | CapabilityError::InvalidLayer(_)
@@ -875,16 +918,10 @@ pub(crate) async fn skill_import_dir(
         .capabilities
         .import_skill_dir(src_dir, layer, repo.as_deref())
         .map_err(err_cap)?;
-    if let Some(ref sha) = report.scripts_tree_sha256 {
+    let now = core.now_utc_ts();
+    for (skill_id, sha) in &report.batch_script_hashes {
         core.store
-            .set_skill_script_trust(
-                &report.asset.id,
-                layer,
-                sha,
-                false,
-                "import",
-                core.now_utc_ts(),
-            )
+            .set_skill_script_trust(skill_id, layer, sha, false, "import", now)
             .await
             .map_err(err_store)?;
     }

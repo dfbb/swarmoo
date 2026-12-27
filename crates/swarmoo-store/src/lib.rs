@@ -814,6 +814,15 @@ impl SwarmooStore {
             .await
     }
 
+    pub async fn delete_task(&self, task_id: &str) -> Result<bool> {
+        let task_id = task_id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| scheduler_store::delete_task(tx, &task_id))
+            .await?;
+        Ok(changed > 0)
+    }
+
     pub async fn update_task_progress(
         &self,
         task_id: &str,

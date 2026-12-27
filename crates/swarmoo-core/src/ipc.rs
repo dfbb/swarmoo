@@ -39,6 +39,7 @@ pub enum IpcRequest {
     ConfigUpdate(ConfigPatch),
     ProjectList,
     ProjectUpsert(ProjectSpec),
+    ProjectBatchUpsert(Vec<ProjectSpec>),
     ProjectDelete {
         project_id: String,
     },
@@ -97,6 +98,9 @@ pub enum IpcRequest {
         approved: bool,
         note: Option<String>,
     },
+    InboxReopen {
+        item_id: String,
+    },
     BbGet {
         namespace: String,
         key: String,
@@ -125,6 +129,12 @@ pub enum IpcRequest {
         limit: Option<usize>,
     },
     TaskUpsert(TaskSpec),
+    TaskCancel {
+        task_id: String,
+    },
+    TaskDelete {
+        task_id: String,
+    },
     TaskSubmitPow {
         task_id: String,
         pow: PowEvidence,
@@ -441,6 +451,7 @@ pub enum IpcEvent {
         code: String,
         message: String,
     },
+    WorkspaceChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -424,6 +424,18 @@ pub(crate) fn get_scope_lease_by_task(
     .and_then(|opt| opt.transpose())
 }
 
+pub(crate) fn delete_task(tx: &Transaction<'_>, task_id: &str) -> Result<usize> {
+    let _ = tx.execute(
+        "DELETE FROM scope_leases WHERE task_id = ?1",
+        params![task_id],
+    )?;
+    let changed = tx.execute(
+        "DELETE FROM blackboard_tasks WHERE id = ?1",
+        params![task_id],
+    )?;
+    Ok(changed)
+}
+
 pub(crate) fn list_scope_leases(
     conn: &Connection,
     project_id: Option<&str>,

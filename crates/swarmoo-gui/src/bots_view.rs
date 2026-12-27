@@ -8,44 +8,10 @@ use crate::controller::{FocusTarget, GuiController, NavTab};
 use crate::jrpg::{MapRect, SpriteTextureCache, build_map_layout, render_jrpg_map};
 use crate::terminal::{DEFAULT_MAX_SCROLLBACK, TerminalCanvasState, render_terminal_canvas};
 use crate::theme::{
-    BG_ELEVATED, BORDER_SUBTLE, DANGER, PURPLE, SKY, SUCCESS, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WARNING, badge, card_frame, confirm_danger_button, primary_cta,
-    segmented_control,
+    BG_ELEVATED, BORDER_SUBTLE, SKY, SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    badge, card_frame, confirm_danger_button, engine_display, engine_short, primary_cta,
+    segmented_control, state_color,
 };
-
-fn engine_display(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::ClaudeCode => "Claude Code",
-        EngineKind::Codex => "Codex",
-        EngineKind::Agy => "AGY",
-        EngineKind::OpenCode => "OpenCode",
-        EngineKind::Pi => "Pi",
-        EngineKind::DshTui => "dsh-tui",
-    }
-}
-
-fn engine_short(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::ClaudeCode => "Claude",
-        EngineKind::Codex => "Codex",
-        EngineKind::Agy => "AGY",
-        EngineKind::OpenCode => "OpenCode",
-        EngineKind::Pi => "Pi",
-        EngineKind::DshTui => "dsh",
-    }
-}
-
-fn state_color(state: BotState) -> Color32 {
-    match state {
-        BotState::Idle => SUCCESS,
-        BotState::Thinking | BotState::WaitingHuman => WARNING,
-        BotState::Coding | BotState::Running | BotState::Communicating => SKY,
-        BotState::Reviewing => PURPLE,
-        BotState::Done => TEXT_MUTED,
-        BotState::Error => DANGER,
-        BotState::Sleeping => Color32::from_rgb(129, 140, 248),
-    }
-}
 
 fn theme_short(loc: Locale, theme: JrpgTheme) -> &'static str {
     match (loc, theme) {

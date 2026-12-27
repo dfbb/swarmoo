@@ -1,15 +1,161 @@
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use swarmoo_core::{
-    BotRole, FindingAdjudication, Locale, PowCommandResult, PowEvidence, ReviewFinding,
-    ReviewSeverity, RiskLane, TaskExecutionMode, TaskSpec, TaskStatus, WorkerRunStatus, i18n,
+    BotRole, FindingAdjudication, InboxCategory, InboxStatus, Locale, PowCommandResult,
+    PowEvidence, ReviewFinding, ReviewSeverity, RiskLane, TaskExecutionMode, TaskSpec, TaskStatus,
+    WorkerRunStatus, i18n,
 };
 
-use crate::controller::{FocusTarget, GuiController, NavTab, parse_csv};
+use crate::controller::{FocusTarget, GuiController, NavTab, ToastLevel, parse_csv};
+use crate::inbox_view::parse_inbox_card_localized;
 use crate::theme::{
-    ACCENT, BG_SURFACE, BORDER_SUBTLE, DANGER, PURPLE, SKY, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING, accent_button, accent_card, badge, card_frame, primary_cta,
-    segmented_control, subtle_card_frame,
+    ACCENT, ACCENT_FILL, BG_ELEVATED, BG_SURFACE, BORDER_SUBTLE, DANGER, PURPLE, SKY, SUCCESS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, accent_button, accent_card, badge,
+    card_frame, confirm_danger_action_button, engine_short, primary_cta, segmented_control,
+    subtle_card_frame, task_status_color,
 };
+
+/// Pre-validates `write_allowlist` and `deps` before writing an auto-generated `Full` lane spec note.
+pub fn validate_task_composer_inputs(
+    project_id: &str,
+    allowlist: &[String],
+    deps: &[String],
+    tasks: &[swarmoo_core::BlackboardTask],
+    is_zh: bool,
+) -> Result<(), String> {
+    for raw in allowlist {
+        let normalized = raw.trim().replace('\\', "/");
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized.starts_with('/') {
+            return Err(if is_zh {
+                format!("写入白名单必须为相对路径：{raw}")
+            } else {
+                format!("Write allowlist entry must be relative: {raw}")
+            });
+        }
+        if std::path::Path::new(&normalized)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(if is_zh {
+                format!("写入白名单不能包含 '..'：{raw}")
+            } else {
+                format!("Write allowlist entry must not contain '..': {raw}")
+            });
+        }
+    }
+    for dep in deps {
+        let dep = dep.trim();
+        if !dep.is_empty()
+            && !tasks
+                .iter()
+                .any(|t| t.project_id == project_id && t.id == dep)
+        {
+            return Err(if is_zh {
+                format!("前置任务不存在：{dep}")
+            } else {
+                format!("Unknown dependency task ID: {dep}")
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `path` is a Git repository (or worktree) with a resolvable `HEAD` commit,
+/// which is required by Daemon `Race` worktree branching.
+pub fn repo_supports_race(path: &std::path::Path) -> bool {
+    let dot_git = path.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+            return false;
+        };
+        let Some(rel) = raw.trim().strip_prefix("gitdir:") else {
+            return false;
+        };
+        let target = std::path::PathBuf::from(rel.trim());
+        if target.is_absolute() {
+            target
+        } else {
+            path.join(target)
+        }
+    } else {
+        return false;
+    };
+    let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD")) else {
+        return false;
+    };
+    let head = head.trim();
+    if let Some(ref_name) = head.strip_prefix("ref:") {
+        let ref_name = ref_name.trim();
+        if git_dir.join(ref_name).is_file() {
+            return true;
+        }
+        return std::fs::read_to_string(git_dir.join("packed-refs"))
+            .is_ok_and(|packed| packed.lines().any(|l| l.ends_with(&format!(" {ref_name}"))));
+    }
+    head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Handles non-text-input keyboard navigation for the Kanban task board.
+pub fn apply_tasks_key_nav(
+    ctrl: &mut GuiController,
+    visible_ids: &[String],
+    key: egui::Key,
+) -> bool {
+    match key {
+        egui::Key::J | egui::Key::ArrowDown => {
+            if visible_ids.is_empty() {
+                return false;
+            }
+            let next_idx = ctrl
+                .selected_task_id
+                .as_deref()
+                .and_then(|id| visible_ids.iter().position(|x| x == id))
+                .map_or(0, |i| (i + 1) % visible_ids.len());
+            ctrl.selected_task_id = Some(visible_ids[next_idx].clone());
+            true
+        }
+        egui::Key::K | egui::Key::ArrowUp => {
+            if visible_ids.is_empty() {
+                return false;
+            }
+            let prev_idx = ctrl
+                .selected_task_id
+                .as_deref()
+                .and_then(|id| visible_ids.iter().position(|x| x == id))
+                .map_or(visible_ids.len() - 1, |i| {
+                    if i == 0 {
+                        visible_ids.len() - 1
+                    } else {
+                        i - 1
+                    }
+                });
+            ctrl.selected_task_id = Some(visible_ids[prev_idx].clone());
+            true
+        }
+        egui::Key::Enter => {
+            if ctrl.selected_task_id.is_none() && let Some(first) = visible_ids.first() {
+                ctrl.selected_task_id = Some(first.clone());
+                return true;
+            }
+            false
+        }
+        egui::Key::C => {
+            ctrl.focus_next = Some(FocusTarget::TaskTitle);
+            true
+        }
+        egui::Key::Escape => {
+            if ctrl.selected_task_id.take().is_some() {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
 
 pub fn slugify_spec_key(title: &str) -> Option<String> {
     let mut slug = String::new();
@@ -49,33 +195,11 @@ pub fn unique_auto_spec_key(title: &str, existing_keys: &[&str]) -> String {
     format!("{base}-next")
 }
 
-fn engine_short(engine: swarmoo_core::EngineKind) -> &'static str {
-    match engine {
-        swarmoo_core::EngineKind::ClaudeCode => "Claude",
-        swarmoo_core::EngineKind::Codex => "Codex",
-        swarmoo_core::EngineKind::Agy => "AGY",
-        swarmoo_core::EngineKind::OpenCode => "OpenCode",
-        swarmoo_core::EngineKind::Pi => "Pi",
-        swarmoo_core::EngineKind::DshTui => "dsh",
-    }
-}
-
 fn lane_color(lane: RiskLane) -> Color32 {
     match lane {
         RiskLane::Fast => SUCCESS,
         RiskLane::Standard => SKY,
         RiskLane::Full => PURPLE,
-    }
-}
-
-fn task_status_color(status: TaskStatus) -> Color32 {
-    match status {
-        TaskStatus::Done => SUCCESS,
-        TaskStatus::Blocked | TaskStatus::Escalated => DANGER,
-        TaskStatus::InProgress | TaskStatus::Ratcheting => SKY,
-        TaskStatus::ReadyForReview | TaskStatus::Reviewing | TaskStatus::RaceJudging => PURPLE,
-        TaskStatus::Rework => WARNING,
-        TaskStatus::Pending => TEXT_MUTED,
     }
 }
 
@@ -107,12 +231,25 @@ pub fn render_tasks_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
         }
 
         if ctrl.drafts.bb_subtab == 0 {
+            let search_id = ui.make_persistent_id("tasks_search_filter_input");
+            let focus_flag_id = ui.make_persistent_id("tasks_search_focus_flag");
+            let want_focus = ui.data_mut(|d| {
+                let v = d.get_temp::<bool>(focus_flag_id).unwrap_or(false);
+                if v {
+                    d.insert_temp(focus_flag_id, false);
+                }
+                v
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
+                let resp = ui.add(
                     egui::TextEdit::singleline(&mut ctrl.task_search_query)
+                        .id(search_id)
                         .desired_width(180.0)
                         .hint_text(i18n::t(loc, "tasks.search_hint")),
                 );
+                if want_focus {
+                    resp.request_focus();
+                }
                 let mut lane_opt = ctrl.kanban_lane_filter;
                 if segmented_control(
                     ui,
@@ -215,6 +352,53 @@ fn render_task_board_and_inspector(
         (todo, in_prog, review, done)
     };
 
+    // Wire keyboard-first Kanban navigation when no text field or modal holds focus
+    let visible_ids: Vec<String> = todo
+        .iter()
+        .chain(in_prog.iter())
+        .chain(review.iter())
+        .chain(done.iter())
+        .map(|t| t.id.clone())
+        .collect();
+    if !ui.ctx().egui_wants_keyboard_input()
+        && !ctrl.show_palette
+        && !ctrl.show_shortcuts_modal
+        && !ctrl.show_quit_confirm
+    {
+        let mut pressed: Option<egui::Key> = None;
+        let mut focus_search = false;
+        ui.input_mut(|i| {
+            if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
+                return;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Slash) {
+                focus_search = true;
+                return;
+            }
+            for k in [
+                egui::Key::J,
+                egui::Key::K,
+                egui::Key::ArrowDown,
+                egui::Key::ArrowUp,
+                egui::Key::Enter,
+                egui::Key::C,
+                egui::Key::Escape,
+            ] {
+                if i.consume_key(egui::Modifiers::NONE, k) {
+                    pressed = Some(k);
+                    break;
+                }
+            }
+        });
+        if focus_search {
+            let focus_flag_id = ui.make_persistent_id("tasks_search_focus_flag");
+            ui.data_mut(|d| d.insert_temp(focus_flag_id, true));
+        }
+        if let Some(k) = pressed {
+            apply_tasks_key_nav(ctrl, &visible_ids, k);
+        }
+    }
+
     let total_shown = todo.len() + in_prog.len() + review.len() + done.len();
     if total_shown == 0 && query.is_empty() && ctrl.kanban_lane_filter.is_none() {
         card_frame(false).show(ui, |ui| {
@@ -226,11 +410,11 @@ fn render_task_board_and_inspector(
         ui.add_space(8.0);
     }
 
-    // 2. Responsive 4-column Task Board (exact width calculation -> ZERO right-edge clipping!)
+    // 2. Responsive 4-column Task Board (preserves >=320px height even with Inspector open!)
     let has_selection = ctrl.selected_task_id.is_some();
     let avail_h = ui.available_height();
     let board_h = if has_selection {
-        (avail_h * 0.48).clamp(210.0, 380.0)
+        (avail_h * 0.56).clamp(240.0, 400.0)
     } else {
         (avail_h - 12.0).max(260.0)
     };
@@ -291,10 +475,60 @@ fn render_task_board_and_inspector(
                                                     .color(TEXT_MUTED),
                                             );
                                         }
+                                        let mut saw_attention = false;
+                                        let mut drew_pending_divider = false;
                                         for t in tasks {
+                                            let is_attention = col_idx == 0
+                                                && matches!(
+                                                    t.status,
+                                                    TaskStatus::Escalated | TaskStatus::Blocked
+                                                );
+                                            if is_attention && !saw_attention {
+                                                saw_attention = true;
+                                                ui.label(
+                                                    RichText::new(if is_zh {
+                                                        "⚠ 需处理 / 阻塞"
+                                                    } else {
+                                                        "⚠ Needs Human / Blocked"
+                                                    })
+                                                    .small()
+                                                    .strong()
+                                                    .color(DANGER),
+                                                );
+                                                ui.add_space(2.0);
+                                            } else if col_idx == 0
+                                                && saw_attention
+                                                && !is_attention
+                                                && !drew_pending_divider
+                                            {
+                                                drew_pending_divider = true;
+                                                ui.add_space(2.0);
+                                                ui.separator();
+                                                ui.label(
+                                                    RichText::new(if is_zh {
+                                                        "待开始"
+                                                    } else {
+                                                        "Queued"
+                                                    })
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            }
                                             let is_sel = ctrl.selected_task_id.as_deref()
                                                 == Some(t.id.as_str());
-                                            let card_resp = subtle_card_frame(is_sel)
+                                            let card_frame_style = if is_attention && !is_sel {
+                                                egui::Frame::new()
+                                                    .fill(Color32::from_rgb(38, 22, 26))
+                                                    .stroke(egui::Stroke::new(
+                                                        1.2,
+                                                        DANGER.linear_multiply(0.65),
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(7))
+                                                    .inner_margin(egui::Margin::same(9))
+                                            } else {
+                                                subtle_card_frame(is_sel)
+                                            };
+                                            let card_resp = card_frame_style
                                                 .show(ui, |ui| {
                                                     ui.with_layout(
                                                         Layout::top_down(Align::Min),
@@ -440,12 +674,20 @@ fn render_quick_task_composer(
     is_zh: bool,
 ) {
     let mut submit_now = false;
+    let compact = ctrl.selected_task_id.is_some();
+    let race_ok = ctrl
+        .active_project()
+        .is_some_and(|p| repo_supports_race(&p.primary_repo_path));
+    if !race_ok && ctrl.drafts.task_execution_mode == TaskExecutionMode::Race {
+        ctrl.drafts.task_execution_mode = TaskExecutionMode::Single;
+    }
+
     card_frame(false).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
 
-        // Row 1: Title + Risk Lane selector + Race toggle + Add CTA
+        // Row 1: Title + Risk Lane selector + Race toggle (Git+HEAD guarded!) + Add CTA
         ui.horizontal(|ui| {
-            let title_w = (ui.available_width() - 420.0).clamp(200.0, 560.0);
+            let title_w = (ui.available_width() - 430.0).clamp(180.0, 560.0);
             let title_resp = ui.add(
                 egui::TextEdit::singleline(&mut ctrl.drafts.task_title)
                     .desired_width(title_w)
@@ -484,11 +726,19 @@ fn render_quick_task_composer(
             }
 
             if ctrl.drafts.task_lane == RiskLane::Full {
-                let mut is_race = ctrl.drafts.task_execution_mode == TaskExecutionMode::Race;
-                if ui
-                    .checkbox(&mut is_race, i18n::t(loc, "tasks.race_label"))
-                    .changed()
-                {
+                let mut is_race =
+                    race_ok && ctrl.drafts.task_execution_mode == TaskExecutionMode::Race;
+                let cb_resp = ui
+                    .add_enabled(
+                        race_ok,
+                        egui::Checkbox::new(&mut is_race, i18n::t(loc, "tasks.race_label")),
+                    )
+                    .on_disabled_hover_text(if is_zh {
+                        "竞速模式需要已初始化并至少有一次提交的 Git 仓库"
+                    } else {
+                        "Race mode requires a Git repository with at least one commit (HEAD)"
+                    });
+                if race_ok && cb_resp.changed() {
                     ctrl.drafts.task_execution_mode = if is_race {
                         TaskExecutionMode::Race
                     } else {
@@ -511,24 +761,24 @@ fn render_quick_task_composer(
             }
         });
 
-        // Inline lane guidance microcopy
-        ui.label(
-            RichText::new(i18n::risk_lane_hint(loc, ctrl.drafts.task_lane))
-                .small()
-                .color(TEXT_MUTED),
-        );
-
-        // Row 2: Always-accessible Description field (fixes R0 missing description!)
-        ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut ctrl.drafts.task_description)
-                .desired_width(f32::INFINITY)
-                .min_size(egui::vec2(240.0, 26.0))
-                .hint_text(i18n::t(loc, "tasks.desc_hint")),
-        );
+        // Compact to 1 row when Inspector is open so Kanban columns retain >=320px height
+        if !compact {
+            ui.label(
+                RichText::new(i18n::risk_lane_hint(loc, ctrl.drafts.task_lane))
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut ctrl.drafts.task_description)
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(240.0, 26.0))
+                    .hint_text(i18n::t(loc, "tasks.desc_hint")),
+            );
+        }
 
         // Auto-surface required Spec Key inline whenever Full lane is selected!
-        if ctrl.drafts.task_lane == RiskLane::Full {
+        if ctrl.drafts.task_lane == RiskLane::Full && !compact {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -559,52 +809,72 @@ fn render_quick_task_composer(
             });
         }
 
-        ui.add_space(2.0);
-        egui::CollapsingHeader::new(i18n::t(loc, "ui.advanced"))
-            .id_salt("task_composer_adv")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(if is_zh { "范围 (Scope):" } else { "Scope:" });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctrl.drafts.task_scope)
-                            .desired_width(120.0)
-                            .hint_text("repo-root"),
-                    );
-                    ui.label(if is_zh { "写入白名单:" } else { "Allowlist:" });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctrl.drafts.task_write_allowlist)
-                            .desired_width(200.0)
-                            .hint_text("src/**, docs/**"),
-                    );
-                    ui.label(if is_zh { "前置任务:" } else { "Deps:" });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctrl.drafts.task_deps)
-                            .desired_width(140.0)
-                            .hint_text("task-id-1, task-id-2"),
-                    );
-                    ui.label(if is_zh { "场景模板:" } else { "Scenarios:" });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctrl.drafts.task_scenarios)
-                            .desired_width(150.0)
-                            .hint_text("feature-standard"),
-                    );
+        if !compact {
+            ui.add_space(2.0);
+            egui::CollapsingHeader::new(i18n::t(loc, "ui.advanced"))
+                .id_salt("task_composer_adv")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if is_zh { "范围 (Scope):" } else { "Scope:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.drafts.task_scope)
+                                .desired_width(120.0)
+                                .hint_text("repo-root"),
+                        );
+                        ui.label(if is_zh { "写入白名单:" } else { "Allowlist:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.drafts.task_write_allowlist)
+                                .desired_width(200.0)
+                                .hint_text("src/**, docs/**"),
+                        );
+                        ui.label(if is_zh { "前置任务:" } else { "Deps:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.drafts.task_deps)
+                                .desired_width(140.0)
+                                .hint_text("task-id-1, task-id-2"),
+                        );
+                        ui.label(if is_zh { "场景模板:" } else { "Scenarios:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.drafts.task_scenarios)
+                                .desired_width(150.0)
+                                .hint_text("feature-standard"),
+                        );
+                    });
                 });
-            });
+        }
 
-        // Submit handler (including automatic Blackboard spec creation for Full lane!)
+        // Submit handler: validate BEFORE writing spec/... and keep drafts intact until daemon confirms!
         if submit_now
             && !ctrl.drafts.task_title.trim().is_empty()
             && let Some(pid) = ctrl.active_project().map(|p| p.id.clone())
         {
-            let title = std::mem::take(&mut ctrl.drafts.task_title)
-                .trim()
-                .to_string();
-            let description = std::mem::take(&mut ctrl.drafts.task_description)
-                .trim()
-                .to_string();
+            if ctrl.drafts.task_lane == RiskLane::Full
+                && ctrl.drafts.task_execution_mode == TaskExecutionMode::Race
+                && !race_ok
+            {
+                ctrl.push_toast(
+                    ToastLevel::Warning,
+                    if is_zh {
+                        "竞速模式需要已初始化并有提交的 Git 仓库"
+                    } else {
+                        "Race mode requires a Git repository with at least one commit"
+                    },
+                );
+                return;
+            }
+            let allowlist = parse_csv(&ctrl.drafts.task_write_allowlist);
+            let deps = parse_csv(&ctrl.drafts.task_deps);
+            if let Err(msg) =
+                validate_task_composer_inputs(&pid, &allowlist, &deps, &ctrl.snapshot.tasks, is_zh)
+            {
+                ctrl.push_toast(ToastLevel::Warning, msg);
+                return;
+            }
+            let title = ctrl.drafts.task_title.trim().to_string();
+            let description = ctrl.drafts.task_description.trim().to_string();
             let scope_raw = ctrl.drafts.task_scope.trim().to_string();
-            let mut spec_key = if ctrl.drafts.task_lane == RiskLane::Full {
+            let spec_key = if ctrl.drafts.task_lane == RiskLane::Full {
                 let raw = ctrl.drafts.task_spec_key.trim().to_string();
                 let key = if raw.is_empty() {
                     let existing: Vec<&str> =
@@ -613,9 +883,7 @@ fn render_quick_task_composer(
                 } else {
                     raw
                 };
-                // If this spec key doesn't already exist on Blackboard, auto-create it so Full lane never fails!
-                let exists = ctrl.bb_entries.iter().any(|e| e.key == key);
-                if !exists {
+                if !ctrl.bb_entries.iter().any(|e| e.key == key) {
                     let spec_val = serde_json::json!({
                         "title": title,
                         "goal": if description.is_empty() { &title } else { &description },
@@ -628,26 +896,21 @@ fn render_quick_task_composer(
                         "human",
                     );
                 }
-                ctrl.drafts.task_spec_key.clear();
                 Some(key)
             } else {
-                let raw = ctrl.drafts.task_spec_key.trim().to_string();
-                (!raw.is_empty()).then_some(raw)
+                None
             };
-            if ctrl.drafts.task_lane != RiskLane::Full {
-                spec_key = None;
-            }
             ctrl.upsert_task(TaskSpec {
                 id: None,
                 project_id: pid,
                 swarm_id: None,
                 title,
                 description,
-                deps: parse_csv(&ctrl.drafts.task_deps),
+                deps,
                 lane: ctrl.drafts.task_lane,
                 execution_mode: ctrl.drafts.task_execution_mode,
                 scope: (!scope_raw.is_empty()).then_some(scope_raw),
-                write_allowlist: parse_csv(&ctrl.drafts.task_write_allowlist),
+                write_allowlist: allowlist,
                 scenarios: parse_csv(&ctrl.drafts.task_scenarios),
                 prompt_override: None,
                 skill_ops: vec![],
@@ -700,6 +963,26 @@ fn render_task_inspector(
                         if ui.small_button("×").clicked() {
                             ctrl.selected_task_id = None;
                         }
+                        if confirm_danger_action_button(
+                            ui,
+                            &mut ctrl.confirm_delete_key,
+                            &format!("del-task-{tid}"),
+                            i18n::t(loc, "tasks.delete_task"),
+                            i18n::t(loc, "action.confirm_delete"),
+                            true,
+                            loc,
+                        ) {
+                            ctrl.delete_task(tid.to_string());
+                            ctrl.selected_task_id = None;
+                        }
+                        if let Some(t) = &task_meta
+                            && t.status != TaskStatus::Done
+                            && !(t.status == TaskStatus::Escalated
+                                && t.pow_status.as_deref() == Some("cancelled"))
+                            && ui.small_button(i18n::t(loc, "tasks.cancel_task")).clicked()
+                        {
+                            ctrl.cancel_task(tid.to_string());
+                        }
                         if ui
                             .small_button(if is_zh { "打开任务对话" } else { "Open Chat Thread" })
                             .clicked()
@@ -710,11 +993,33 @@ fn render_task_inspector(
                         if let Some(t) = &task_meta
                             && ui.small_button(i18n::t(loc, "tasks.preview_context")).clicked()
                         {
+                            let spec = TaskSpec {
+                                id: Some(t.id.clone()),
+                                project_id: t.project_id.clone(),
+                                swarm_id: t.swarm_id.clone(),
+                                title: t.title.clone(),
+                                description: t.description.clone(),
+                                deps: t.deps.clone(),
+                                lane: t.lane,
+                                execution_mode: t.execution_mode,
+                                scope: Some(t.scope.clone()),
+                                write_allowlist: t.write_allowlist.clone(),
+                                scenarios: t.scenarios.clone(),
+                                prompt_override: t.prompt_override.clone(),
+                                skill_ops: t.skill_ops.clone(),
+                                ratchets: t.ratchets.clone(),
+                                spec_key: t.spec_key.clone(),
+                                race_engines: t.race_engines.clone(),
+                                assignee_bot_id: t.assignee_bot_id.clone(),
+                                actor_id: None,
+                                branch: t.branch.clone(),
+                                status: Some(t.status),
+                            };
                             ctrl.preview_capabilities(
                                 t.project_id.clone(),
                                 BotRole::Worker,
                                 None,
-                                None,
+                                Some(spec),
                             );
                         }
                         if ui.small_button(i18n::t(loc, "tasks.run_ratchets")).clicked() {
@@ -730,38 +1035,112 @@ fn render_task_inspector(
                     ui.label(RichText::new(&t.description).color(TEXT_SECONDARY));
                 }
 
-                // Bidirectional Tasks -> Inbox link if a pending human Inbox item references this task!
-                let pending_for_task = ctrl.visible_user_inbox().into_iter().any(|item| {
-                    item.status == swarmoo_core::InboxStatus::Pending
-                        && item.payload_json.contains(tid)
-                });
-                if pending_for_task {
+                // Inline pending Inbox triage directly inside Task Inspector (zero forced tab switch!)
+                let pending_items: Vec<_> = ctrl
+                    .visible_user_inbox()
+                    .into_iter()
+                    .filter(|item| {
+                        item.status == InboxStatus::Pending && item.payload_json.contains(tid)
+                    })
+                    .cloned()
+                    .collect();
+                if !pending_items.is_empty() {
+                    let projects = ctrl.snapshot.projects.clone();
+                    let bots = ctrl.snapshot.bots.clone();
+                    let all_tasks = ctrl.snapshot.tasks.clone();
                     ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(48, 34, 18))
-                        .stroke(egui::Stroke::new(1.0, WARNING.linear_multiply(0.65)))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(if is_zh {
-                                        "⚠ 此任务有待你处理的收件箱事项"
-                                    } else {
-                                        "⚠ This task has a pending human item in Inbox"
-                                    })
-                                    .small()
-                                    .color(Color32::from_rgb(253, 224, 71)),
-                                );
-                                if ui
-                                    .small_button(if is_zh { "前往收件箱 →" } else { "Open in Inbox →" })
-                                    .clicked()
-                                {
-                                    ctrl.on_tab_selected(NavTab::Inbox);
-                                }
+                    for item in pending_items {
+                        let parsed = parse_inbox_card_localized(
+                            loc, &item, &projects, &bots, &all_tasks,
+                        );
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(48, 34, 18))
+                            .stroke(egui::Stroke::new(1.0, WARNING.linear_multiply(0.65)))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    badge(ui, i18n::inbox_category_label(loc, item.category), WARNING);
+                                    ui.label(
+                                        RichText::new(&parsed.headline)
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(253, 224, 71)),
+                                    );
+                                    if item.category == InboxCategory::Decision
+                                        && !parsed.decision_options.is_empty()
+                                    {
+                                        for (idx, opt) in parsed.decision_options.iter().enumerate() {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(format!("[{}] {}", idx + 1, opt))
+                                                            .small()
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT_FILL)
+                                                    .stroke(egui::Stroke::new(1.0, ACCENT)),
+                                                )
+                                                .clicked()
+                                            {
+                                                ctrl.resolve_inbox(
+                                                    &item.id,
+                                                    true,
+                                                    Some(format!("choice: {opt}")),
+                                                );
+                                            }
+                                        }
+                                    } else if item.category == InboxCategory::Approval {
+                                        if ui.small_button(i18n::t(loc, "action.approve")).clicked() {
+                                            ctrl.resolve_inbox(&item.id, true, None);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(i18n::t(loc, "action.reject"))
+                                                        .small()
+                                                        .color(DANGER),
+                                                )
+                                                .stroke(egui::Stroke::new(1.0, DANGER.linear_multiply(0.6))),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctrl.resolve_inbox(&item.id, false, None);
+                                        }
+                                    } else if ui
+                                        .small_button(if is_zh {
+                                            "已知晓并关闭"
+                                        } else {
+                                            "Acknowledge & Dismiss"
+                                        })
+                                        .clicked()
+                                    {
+                                        ctrl.resolve_inbox(&item.id, true, None);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(if is_zh {
+                                                    "收件箱 ↗"
+                                                } else {
+                                                    "Open in Inbox ↗"
+                                                })
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        ctrl.selected_inbox_id = Some(item.id.clone());
+                                        ctrl.on_tab_selected(NavTab::Inbox);
+                                    }
+                                });
                             });
-                        });
+                        ui.add_space(4.0);
+                    }
                 }
 
                 // Human-readable DAG dependency chips (resolved to task titles!)
@@ -1145,12 +1524,8 @@ fn render_blackboard_subtab(
                 ui.add(
                     egui::TextEdit::singleline(&mut ctrl.drafts.bb_key)
                         .desired_width(200.0)
-                        .hint_text("e.g. architecture"),
+                        .hint_text(i18n::t(loc, "bb.key_hint")),
                 );
-                if ui.button(i18n::t(loc, "status.refresh")).clicked() {
-                    let ns = ctrl.drafts.bb_namespace.clone();
-                    ctrl.list_bb(ns);
-                }
             });
 
             if !ctrl.bb_entries.is_empty() {
@@ -1158,10 +1533,19 @@ fn render_blackboard_subtab(
                 ui.horizontal_wrapped(|ui| {
                     for entry in ctrl.bb_entries.clone() {
                         let sel = ctrl.drafts.bb_key == entry.key;
-                        if ui
-                            .selectable_label(sel, format!("{} (v{})", entry.key, entry.version))
-                            .clicked()
-                        {
+                        let pill = egui::Button::new(
+                            RichText::new(format!("{} (v{})", entry.key, entry.version))
+                                .small()
+                                .strong()
+                                .color(if sel { Color32::WHITE } else { TEXT_PRIMARY }),
+                        )
+                        .fill(if sel { ACCENT_FILL } else { BG_ELEVATED })
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if sel { ACCENT } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(12));
+                        if ui.add(pill).clicked() {
                             ctrl.drafts.bb_namespace = entry.namespace;
                             ctrl.drafts.bb_key = entry.key;
                             ctrl.drafts.bb_version = entry.version.to_string();

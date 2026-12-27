@@ -656,3 +656,67 @@ fn project_template_export_import_preserves_custom_prompt_without_clobbering_glo
         Err(CapabilityError::SanitizationFailed(_))
     ));
 }
+
+#[test]
+fn import_skill_pack_skips_hidden_dirs_and_rejects_missing_or_empty_dir() {
+    let home = tempdir().unwrap();
+    let paths = SwarmooPaths::from_home(home.path().join(".swarmoo"));
+    paths.ensure_dirs().unwrap();
+    let lib = CapabilityLibrary::new(paths);
+
+    // 1. Missing directory must return InvalidSkillDir (not SymlinkEscape / PathTraversal).
+    let missing = home.path().join("does-not-exist");
+    let missing_err = lib
+        .import_skill_dir(&missing, AssetLayer::Global, None)
+        .unwrap_err();
+    assert!(
+        matches!(missing_err, CapabilityError::InvalidSkillDir(_)),
+        "expected InvalidSkillDir for missing dir, got: {missing_err:?}"
+    );
+
+    // 2. Empty directory (no SKILL.md and no child SKILL.md) must return InvalidSkillDir.
+    let empty = tempdir().unwrap();
+    let empty_err = lib
+        .import_skill_dir(empty.path(), AssetLayer::Global, None)
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, CapabilityError::InvalidSkillDir(_)),
+        "expected InvalidSkillDir for empty dir, got: {empty_err:?}"
+    );
+
+    // 3. Parent pack dir with 2 child skills (one with scripts/) + hidden .agy-memory dir imports all.
+    let pack = tempdir().unwrap();
+    fs::create_dir_all(pack.path().join(".agy-memory")).unwrap();
+    fs::write(pack.path().join(".agy-memory/ignore.md"), "ignore").unwrap();
+
+    let alpha = pack.path().join("alpha-skill");
+    fs::create_dir_all(alpha.join("scripts")).unwrap();
+    fs::write(
+        alpha.join("SKILL.md"),
+        make_skill_md("alpha-skill", "Alpha pack skill", "on_demand", "alpha body"),
+    )
+    .unwrap();
+    fs::write(alpha.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+    let beta = pack.path().join("beta-skill");
+    fs::create_dir_all(&beta).unwrap();
+    fs::write(
+        beta.join("SKILL.md"),
+        make_skill_md("beta-skill", "Beta pack skill", "on_demand", "beta body"),
+    )
+    .unwrap();
+
+    let report = lib
+        .import_skill_dir(pack.path(), AssetLayer::Global, None)
+        .expect("pack directory should import all child skills");
+    assert_eq!(report.asset.id, "alpha-skill");
+    assert_eq!(report.imported_ids, vec!["alpha-skill", "beta-skill"]);
+    assert_eq!(report.batch.len(), 2);
+    assert_eq!(report.batch_script_hashes.len(), 1);
+    assert_eq!(report.batch_script_hashes[0].0, "alpha-skill");
+    let summaries = lib
+        .list_assets(Some(CapabilityKind::Skill), Some(AssetLayer::Global), None, None)
+        .unwrap();
+    let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha-skill", "beta-skill"]);
+}

@@ -266,6 +266,26 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
             layer: AssetLayer::Global,
             project_id: None,
         },
+        IpcRequest::ProjectBatchUpsert(vec![ProjectSpec {
+            id: Some("p-batch".into()),
+            name: "Batch".into(),
+            primary_repo_path: PathBuf::from("/tmp/batch"),
+            readonly_repos: vec![],
+            safety_mode: SafetyMode::Tiered,
+            jrpg_theme: JrpgTheme::Office,
+            template_source: None,
+            config_json: None,
+            spawn_admin: false,
+        }]),
+        IpcRequest::InboxReopen {
+            item_id: "inb-1".into(),
+        },
+        IpcRequest::TaskCancel {
+            task_id: "t1".into(),
+        },
+        IpcRequest::TaskDelete {
+            task_id: "t1".into(),
+        },
         IpcRequest::SkillSetScriptTrust {
             skill_id: "ext-skill".into(),
             layer: AssetLayer::Global,
@@ -461,8 +481,11 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
             note: None,
         }]),
         IpcResponse::SkillImported(ImportedSkillReport {
-            asset: sample_skill,
+            asset: sample_skill.clone(),
             scripts_tree_sha256: Some("abc".into()),
+            imported_ids: vec![sample_skill.id.clone()],
+            batch: vec![sample_skill],
+            batch_script_hashes: vec![("tdd-seam".into(), "abc".into())],
         }),
         IpcResponse::SkillsForContext(vec![ResolvedSkillEntry {
             id: "tdd-seam".into(),
@@ -570,6 +593,7 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
             code: "single_engine_fallback".into(),
             message: "warn".into(),
         },
+        IpcEvent::WorkspaceChanged,
     ];
     for ev in events {
         let json = serde_json::to_string(&ev).unwrap();

@@ -99,6 +99,86 @@ pub fn import_skill_dir(
     target_layer: AssetLayer,
     project_repo: Option<&Path>,
 ) -> Result<ImportedSkillReport, CapabilityError> {
+    if !src_dir.exists() {
+        return Err(CapabilityError::InvalidSkillDir(format!(
+            "directory does not exist: {}",
+            src_dir.display()
+        )));
+    }
+    if !src_dir.is_dir() {
+        return Err(CapabilityError::InvalidSkillDir(format!(
+            "path is not a directory: {}",
+            src_dir.display()
+        )));
+    }
+    let skill_md_path = src_dir.join("SKILL.md");
+    if fs::symlink_metadata(&skill_md_path).is_ok() {
+        return import_single_skill_dir(paths, src_dir, target_layer, project_repo);
+    }
+
+    // Parent skill-pack directory (e.g. `3rd/matt`): scan direct non-hidden child dirs with SKILL.md.
+    let src_canon = fs::canonicalize(src_dir)?;
+    let mut child_dirs = Vec::new();
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            let target = ensure_contained_path(&path, &src_canon)?;
+            if !target.is_dir() {
+                continue;
+            }
+        } else if !meta.is_dir() {
+            continue;
+        }
+        if fs::symlink_metadata(path.join("SKILL.md")).is_ok() {
+            child_dirs.push(path);
+        }
+    }
+    child_dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    if child_dirs.is_empty() {
+        return Err(CapabilityError::InvalidSkillDir(format!(
+            "no SKILL.md found in {} or its direct subdirectories",
+            src_dir.display()
+        )));
+    }
+
+    let mut imported_ids = Vec::with_capacity(child_dirs.len());
+    let mut batch = Vec::with_capacity(child_dirs.len());
+    let mut batch_script_hashes = Vec::new();
+    let mut first_asset = None;
+    let mut first_scripts_sha = None;
+    for child in child_dirs {
+        let report = import_single_skill_dir(paths, &child, target_layer, project_repo)?;
+        if first_asset.is_none() {
+            first_asset = Some(report.asset.clone());
+            first_scripts_sha = report.scripts_tree_sha256.clone();
+        }
+        imported_ids.push(report.asset.id.clone());
+        batch_script_hashes.extend(report.batch_script_hashes);
+        batch.push(report.asset);
+    }
+
+    Ok(ImportedSkillReport {
+        asset: first_asset.expect("child_dirs is non-empty"),
+        scripts_tree_sha256: first_scripts_sha,
+        imported_ids,
+        batch,
+        batch_script_hashes,
+    })
+}
+
+fn import_single_skill_dir(
+    paths: &SwarmooPaths,
+    src_dir: &Path,
+    target_layer: AssetLayer,
+    project_repo: Option<&Path>,
+) -> Result<ImportedSkillReport, CapabilityError> {
     let root = layer_root(paths, target_layer, project_repo)?;
     let src_canon = fs::canonicalize(src_dir)?;
     let mut total_bytes = 0u64;
@@ -219,8 +299,17 @@ pub fn import_skill_dir(
     )?;
     asset.content_sha256 = tree_sha256;
 
+    let imported_ids = vec![asset.id.clone()];
+    let batch_script_hashes = scripts_tree_sha256
+        .clone()
+        .map(|sha| vec![(asset.id.clone(), sha)])
+        .unwrap_or_default();
+    let batch = vec![asset.clone()];
     Ok(ImportedSkillReport {
         asset,
         scripts_tree_sha256,
+        imported_ids,
+        batch,
+        batch_script_hashes,
     })
 }

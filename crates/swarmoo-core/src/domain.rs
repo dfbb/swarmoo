@@ -300,6 +300,12 @@ pub struct SkillTelemetryRecord {
 pub struct ImportedSkillReport {
     pub asset: SkillAsset,
     pub scripts_tree_sha256: Option<String>,
+    #[serde(default)]
+    pub imported_ids: Vec<String>,
+    #[serde(default)]
+    pub batch: Vec<SkillAsset>,
+    #[serde(default)]
+    pub batch_script_hashes: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

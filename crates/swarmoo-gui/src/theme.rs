@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Layout,
     Margin, RichText, Stroke, TextWrapMode, Visuals,
 };
-use swarmoo_core::{Locale, i18n};
+use swarmoo_core::{BotState, EngineKind, Locale, TaskStatus, i18n};
 
 use crate::assets::{JETBRAINS_MONO_BOLD, JETBRAINS_MONO_REGULAR};
 use crate::controller::{ToastLevel, ToastMessage};
@@ -32,6 +32,70 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 246, 252);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(192, 204, 220);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(139, 154, 175);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(104, 119, 140);
+
+pub const TOAST_ANCHOR_OFFSET: egui::Vec2 = egui::vec2(-16.0, -68.0);
+
+pub fn engine_display(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::ClaudeCode => "Claude Code",
+        EngineKind::Codex => "Codex",
+        EngineKind::Agy => "AGY",
+        EngineKind::OpenCode => "OpenCode",
+        EngineKind::Pi => "Pi",
+        EngineKind::DshTui => "dsh-tui",
+    }
+}
+
+pub fn engine_short(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::ClaudeCode => "Claude",
+        EngineKind::Codex => "Codex",
+        EngineKind::Agy => "AGY",
+        EngineKind::OpenCode => "OpenCode",
+        EngineKind::Pi => "Pi",
+        EngineKind::DshTui => "dsh",
+    }
+}
+
+pub fn engine_color(engine: EngineKind) -> Color32 {
+    match engine {
+        EngineKind::Codex => SUCCESS,
+        EngineKind::ClaudeCode => WARNING,
+        EngineKind::Agy => SKY,
+        EngineKind::OpenCode => PURPLE,
+        EngineKind::Pi => Color32::from_rgb(244, 114, 182),
+        EngineKind::DshTui => TEXT_MUTED,
+    }
+}
+
+pub fn state_color(state: BotState) -> Color32 {
+    match state {
+        BotState::Idle => SUCCESS,
+        BotState::Thinking | BotState::WaitingHuman => WARNING,
+        BotState::Coding | BotState::Running | BotState::Communicating => SKY,
+        BotState::Reviewing => PURPLE,
+        BotState::Done => TEXT_MUTED,
+        BotState::Error => DANGER,
+        BotState::Sleeping => Color32::from_rgb(129, 140, 248),
+    }
+}
+
+pub fn task_status_color(status: TaskStatus) -> Color32 {
+    match status {
+        TaskStatus::Done => SUCCESS,
+        TaskStatus::Blocked | TaskStatus::Escalated => DANGER,
+        TaskStatus::InProgress | TaskStatus::Ratcheting => SKY,
+        TaskStatus::ReadyForReview | TaskStatus::Reviewing | TaskStatus::RaceJudging => PURPLE,
+        TaskStatus::Rework => WARNING,
+        TaskStatus::Pending => TEXT_MUTED,
+    }
+}
+
+pub fn format_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
 
 pub fn apply_swarmoo_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
@@ -443,29 +507,31 @@ pub fn sidebar_nav_row(
     };
 
     let content_rect = rect.shrink2(egui::vec2(10.0, 0.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(content_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    child.add(
-        egui::Label::new(
-            RichText::new(label)
-                .color(text_color)
-                .strong(),
-        )
-        .selectable(false)
-        .truncate(),
-    );
-
-    if let Some((badge_txt, badge_col)) = count_badge {
-        child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let label_rect = if let Some((badge_txt, badge_col)) = count_badge {
+        if badge_txt == "●" {
+            let dot_center = egui::pos2(content_rect.max.x - 6.0, content_rect.center().y);
+            ui.painter().circle_filled(dot_center, 3.5, badge_col);
+            egui::Rect::from_min_max(
+                content_rect.min,
+                egui::pos2((content_rect.max.x - 16.0).max(content_rect.min.x), content_rect.max.y),
+            )
+        } else {
+            let est_w = (badge_txt.chars().count() as f32 * 7.5 + 16.0).clamp(24.0, 56.0);
+            let badge_rect = egui::Rect::from_min_max(
+                egui::pos2((content_rect.max.x - est_w).max(content_rect.min.x), content_rect.min.y),
+                content_rect.max,
+            );
+            let mut bchild = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(badge_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
             Frame::new()
                 .fill(badge_col.linear_multiply(0.22))
                 .stroke(Stroke::new(1.0, badge_col.linear_multiply(0.55)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(6, 1))
-                .show(ui, |ui| {
+                .show(&mut bchild, |ui| {
                     ui.add(
                         egui::Label::new(
                             RichText::new(badge_txt)
@@ -477,8 +543,29 @@ pub fn sidebar_nav_row(
                         .wrap_mode(TextWrapMode::Extend),
                     );
                 });
-        });
-    }
+            egui::Rect::from_min_max(
+                content_rect.min,
+                egui::pos2((badge_rect.min.x - 6.0).max(content_rect.min.x), content_rect.max.y),
+            )
+        }
+    } else {
+        content_rect
+    };
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.add(
+        egui::Label::new(
+            RichText::new(label)
+                .color(text_color)
+                .strong(),
+        )
+        .selectable(false)
+        .truncate(),
+    );
     resp
 }
 
@@ -577,7 +664,7 @@ pub fn render_toast_overlay(ctx: &egui::Context, toast: &mut Option<ToastMessage
     };
     let mut dismiss = false;
     egui::Area::new(egui::Id::unique("swarmoo_toast_overlay"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -38.0))
+        .anchor(egui::Align2::RIGHT_BOTTOM, TOAST_ANCHOR_OFFSET)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::new()

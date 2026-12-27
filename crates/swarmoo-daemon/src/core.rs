@@ -433,8 +433,32 @@ impl DaemonCore {
     }
 
     pub async fn handle_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
+        let emits_workspace_change = matches!(
+            &req,
+            IpcRequest::ProjectUpsert(_)
+                | IpcRequest::ProjectBatchUpsert(_)
+                | IpcRequest::ProjectDelete { .. }
+                | IpcRequest::BotSpawn(_)
+                | IpcRequest::BotRestart { .. }
+                | IpcRequest::BotTeardown { .. }
+                | IpcRequest::BotDelete { .. }
+                | IpcRequest::CapabilitySave { .. }
+                | IpcRequest::CapabilityDeleteOverride { .. }
+                | IpcRequest::CapabilityRollback { .. }
+                | IpcRequest::SkillImportDir { .. }
+                | IpcRequest::SkillSetScriptTrust { .. }
+                | IpcRequest::CapabilityBindingUpsert(_)
+                | IpcRequest::CapabilityBindingDelete { .. }
+                | IpcRequest::TaskDelete { .. }
+                | IpcRequest::TemplateImport { .. }
+        );
         match self.dispatch_request(req).await {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                if emits_workspace_change && resp.is_ok() {
+                    self.emit_event(IpcEvent::WorkspaceChanged);
+                }
+                resp
+            }
             Err((code, message)) => IpcResponse::Error { code, message },
         }
     }
@@ -471,6 +495,13 @@ impl DaemonCore {
             )),
             IpcRequest::ProjectUpsert(spec) => {
                 Ok(IpcResponse::Project(bot_hub::upsert_project(self, spec).await?))
+            }
+            IpcRequest::ProjectBatchUpsert(specs) => {
+                let mut created = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    created.push(bot_hub::upsert_project(self, spec).await?);
+                }
+                Ok(IpcResponse::Projects(created))
             }
             IpcRequest::ProjectDelete { project_id } => {
                 bot_hub::delete_project(self, &project_id).await?;
@@ -598,6 +629,9 @@ impl DaemonCore {
             } => Ok(IpcResponse::InboxItem(
                 collab::resolve_inbox(self, &item_id, approved, note).await?,
             )),
+            IpcRequest::InboxReopen { item_id } => Ok(IpcResponse::InboxItem(
+                collab::reopen_inbox(self, &item_id).await?,
+            )),
             IpcRequest::BbGet { namespace, key } => Ok(IpcResponse::BlackboardEntry(
                 self.store.get_blackboard(&namespace, &key).map_err(err_store)?,
             )),
@@ -668,6 +702,13 @@ impl DaemonCore {
             )),
             IpcRequest::TaskUpsert(spec) => {
                 Ok(IpcResponse::Task(scheduler::upsert_task(self, spec).await?))
+            }
+            IpcRequest::TaskCancel { task_id } => Ok(IpcResponse::Task(
+                scheduler::cancel_task(self, &task_id).await?,
+            )),
+            IpcRequest::TaskDelete { task_id } => {
+                scheduler::delete_task(self, &task_id).await?;
+                Ok(IpcResponse::ack(format!("deleted_task:{task_id}")))
             }
             IpcRequest::TaskSubmitPow { task_id, pow } => Ok(IpcResponse::Task(
                 scheduler::submit_task_pow(self, &task_id, pow).await?,

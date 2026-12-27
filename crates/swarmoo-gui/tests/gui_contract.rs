@@ -1419,3 +1419,326 @@ fn ux_helpers_infer_project_name_natural_sort_inbox_cards_and_scopes() {
         }
     )));
 }
+
+#[test]
+fn t04_humanizes_inbox_error_codes_and_exposes_sidebar_toggle_in_palette() {
+    use swarmoo_gui::inbox_view::parse_inbox_card_localized;
+    use swarmoo_gui::palette::{build_palette_entries, filter_palette_entries};
+
+    let cases = [
+        (
+            r#"{"kind":"worker_run_failed","error":"exit code 1"}"#,
+            "Worker run failed",
+            "Worker 执行失败",
+        ),
+        (
+            r#"{"reason":"ratchet_failed"}"#,
+            "Automated check (Ratchet) failed",
+            "自动校验（Ratchet）失败",
+        ),
+        (
+            r#"{"reason":"reviewer_missing_verdict"}"#,
+            "Reviewer exited without submitting a verdict",
+            "审校未提交评审结论",
+        ),
+        (
+            r#"{"kind":"untrusted_skill_script"}"#,
+            "Untrusted skill script requires approval",
+            "未受信任的技能脚本等待审批",
+        ),
+    ];
+    for (payload, en_part, zh_part) in cases {
+        let item = InboxItem {
+            id: "inb-err".into(),
+            project_id: None,
+            scope: InboxScope::User,
+            target_bot_id: None,
+            category: InboxCategory::Blocker,
+            priority: 10,
+            status: InboxStatus::Pending,
+            payload_json: payload.into(),
+            pow_evidence_json: None,
+            created_at: 1,
+        };
+        let en = parse_inbox_card_localized(Locale::En, &item, &[], &[], &[]);
+        let zh = parse_inbox_card_localized(Locale::Zh, &item, &[], &[], &[]);
+        assert!(
+            en.headline.contains(en_part) && !en.headline.contains('_'),
+            "expected humanized EN headline containing {en_part}, got {:?}",
+            en.headline
+        );
+        assert!(
+            zh.headline.contains(zh_part) && !zh.headline.contains('_'),
+            "expected humanized ZH headline containing {zh_part}, got {:?}",
+            zh.headline
+        );
+    }
+
+    let mut ctrl = GuiController::new();
+    ctrl.last_resolved_inbox_id = Some("inb-prev".into());
+    let entries = build_palette_entries(&ctrl);
+    assert!(
+        !filter_palette_entries(&entries, "sidebar").is_empty(),
+        "palette must expose Cmd+B toggle sidebar command"
+    );
+    assert!(
+        !filter_palette_entries(&entries, "undo").is_empty(),
+        "palette must expose undo last inbox command when last_resolved_inbox_id is Some"
+    );
+}
+
+#[test]
+fn t04_race_guard_inbox_and_tasks_keyboard_triage_and_palette_commands() {
+    use eframe::egui::Key;
+    use swarmoo_gui::controller::FocusTarget;
+    use swarmoo_gui::inbox_view::apply_inbox_key_action;
+    use swarmoo_gui::palette::{
+        PaletteCommand, build_palette_entries, execute_palette_command, filter_palette_entries,
+    };
+    use swarmoo_gui::tasks_view::{apply_tasks_key_nav, repo_supports_race};
+
+    // 1. repo_supports_race rejects plain dir and unborn git repo, accepts committed git repo.
+    let plain = tempfile::tempdir().unwrap();
+    assert!(!repo_supports_race(plain.path()));
+    let unborn = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(unborn.path().join(".git/refs/heads")).unwrap();
+    std::fs::write(unborn.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert!(!repo_supports_race(unborn.path()));
+    std::fs::write(
+        unborn.path().join(".git/refs/heads/main"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    assert!(repo_supports_race(unborn.path()));
+
+    // 2. Tasks keyboard flow (j/k/c/Esc).
+    let mut ctrl = GuiController::new();
+    let vis = vec!["t1".to_string(), "t2".to_string()];
+    assert!(apply_tasks_key_nav(&mut ctrl, &vis, Key::J));
+    assert_eq!(ctrl.selected_task_id.as_deref(), Some("t1"));
+    assert!(apply_tasks_key_nav(&mut ctrl, &vis, Key::J));
+    assert_eq!(ctrl.selected_task_id.as_deref(), Some("t2"));
+    assert!(apply_tasks_key_nav(&mut ctrl, &vis, Key::K));
+    assert_eq!(ctrl.selected_task_id.as_deref(), Some("t1"));
+    assert!(apply_tasks_key_nav(&mut ctrl, &vis, Key::C));
+    assert_eq!(ctrl.focus_next, Some(FocusTarget::TaskTitle));
+    assert!(apply_tasks_key_nav(&mut ctrl, &vis, Key::Escape));
+    assert!(ctrl.selected_task_id.is_none());
+
+    // 3. Inbox keyboard triage (j/k, 1..9 Decision, a Approve/Dismiss, r Reject, u Undo).
+    let decision = InboxItem {
+        id: "inb-dec".into(),
+        project_id: None,
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Decision,
+        priority: 50,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"question":"Format?","options":["Flat","Nested"]}"#.into(),
+        pow_evidence_json: None,
+        created_at: 1,
+    };
+    let approval = InboxItem {
+        id: "inb-app".into(),
+        project_id: None,
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Approval,
+        priority: 40,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"command":"ls"}"#.into(),
+        pow_evidence_json: None,
+        created_at: 2,
+    };
+    let pending = vec![decision, approval];
+    assert!(apply_inbox_key_action(&mut ctrl, &pending, &[], &[], &[], Key::Num2));
+    assert!(apply_inbox_key_action(&mut ctrl, &pending, &[], &[], &[], Key::J));
+    assert_eq!(ctrl.inbox_cursor, 1);
+    assert!(apply_inbox_key_action(&mut ctrl, &pending, &[], &[], &[], Key::R));
+    assert!(apply_inbox_key_action(&mut ctrl, &pending, &[], &[], &[], Key::A));
+    ctrl.last_resolved_inbox_id = Some("inb-dec".into());
+    assert!(apply_inbox_key_action(&mut ctrl, &pending, &[], &[], &[], Key::U));
+
+    let reqs = ctrl.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(r, IpcRequest::InboxResolve { item_id, approved: true, note: Some(n) } if item_id == "inb-dec" && n == "choice: Nested")));
+    assert!(reqs.iter().any(|r| matches!(r, IpcRequest::InboxResolve { item_id, approved: false, .. } if item_id == "inb-app")));
+    assert!(reqs.iter().any(|r| matches!(r, IpcRequest::InboxResolve { item_id, approved: true, .. } if item_id == "inb-app")));
+    assert!(reqs.iter().any(|r| matches!(r, IpcRequest::InboxReopen { item_id } if item_id == "inb-dec")));
+
+    // 4. Palette ToggleSidebar & UndoLastInbox execution.
+    let before = ctrl.sidebar_collapsed;
+    let entries = build_palette_entries(&ctrl);
+    let toggle_cmd = filter_palette_entries(&entries, "sidebar")[0].command.clone();
+    assert!(matches!(toggle_cmd, PaletteCommand::ToggleSidebar));
+    execute_palette_command(&mut ctrl, toggle_cmd);
+    assert_eq!(ctrl.sidebar_collapsed, !before);
+    let undo_cmd = filter_palette_entries(&entries, "undo")[0].command.clone();
+    assert!(matches!(undo_cmd, PaletteCommand::UndoLastInbox));
+    execute_palette_command(&mut ctrl, undo_cmd);
+    assert!(ctrl.drain_requests().iter().any(|r| matches!(r, IpcRequest::InboxReopen { item_id } if item_id == "inb-dec")));
+}
+
+#[test]
+fn r2b_palette_humanizes_pending_inbox_blocker_and_matches_bilingual_queries() {
+    use swarmoo_gui::palette::{PaletteCommand, build_palette_entries, filter_palette_entries};
+
+    let mut ctrl = GuiController::new();
+    ctrl.snapshot.user_inbox.push(InboxItem {
+        id: "inb-blk-1".into(),
+        project_id: None,
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Blocker,
+        priority: 50,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"task_id":"task-3cf091d8","blocker":"worker_run_failed","summary":"Audit sysinfo.sh output format"}"#.into(),
+        pow_evidence_json: None,
+        created_at: 1,
+    });
+
+    ctrl.snapshot.user_inbox.push(InboxItem {
+        id: "inb-blk-raw".into(),
+        project_id: None,
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Blocker,
+        priority: 49,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"task_id":"task-999","blocker":"worker_run_failed"}"#.into(),
+        pow_evidence_json: None,
+        created_at: 2,
+    });
+
+    for (loc, expected_prefix, queries) in [
+        (Locale::En, "Worker run failed", ["task", "blocker"]),
+        (Locale::Zh, "Worker 执行失败", ["任务", "阻塞"]),
+    ] {
+        ctrl.locale = loc;
+        let entries = build_palette_entries(&ctrl);
+        let row = entries
+            .iter()
+            .find(|e| matches!(&e.command, PaletteCommand::OpenInboxItem { item_id, .. } if item_id == "inb-blk-1"))
+            .expect("pending inbox item must appear in palette");
+        assert!(
+            !row.label.contains('{')
+                && !row.label.contains("task_id")
+                && !row.label.contains("worker_run_failed"),
+            "palette label must not leak raw JSON or machine code: {:?}",
+            row.label
+        );
+        assert!(
+            row.label.contains(expected_prefix) && row.label.contains("Audit sysinfo.sh output format"),
+            "expected humanized label containing {expected_prefix} and summary, got {:?}",
+            row.label
+        );
+        let raw_row = entries
+            .iter()
+            .find(|e| matches!(&e.command, PaletteCommand::OpenInboxItem { item_id, .. } if item_id == "inb-blk-raw"))
+            .expect("summaryless blocker must appear in palette");
+        assert!(
+            raw_row.label.starts_with(expected_prefix)
+                && !raw_row.label.contains('{')
+                && !raw_row.label.contains("worker_run_failed"),
+            "summaryless blocker leaked raw JSON/code: {:?}",
+            raw_row.label
+        );
+        for q in queries {
+            assert!(
+                filter_palette_entries(&entries, q)
+                    .iter()
+                    .any(|e| matches!(&e.command, PaletteCommand::OpenInboxItem { item_id, .. } if item_id == "inb-blk-1")),
+                "expected query {q:?} in {loc:?} to match humanized inbox item"
+            );
+        }
+    }
+}
+
+#[test]
+fn pass1_open_capability_coerces_builtin_and_composer_validates_before_spec() {
+    use swarmoo_gui::palette::{PaletteCommand, execute_palette_command};
+
+    let mut ctrl = GuiController::new();
+    ctrl.cap_editor_dirty = true;
+    ctrl.drafts.cap_skill_file_tab = 2;
+    ctrl.drafts.cap_selected_layer = AssetLayer::Global;
+    execute_palette_command(
+        &mut ctrl,
+        PaletteCommand::OpenCapability {
+            kind: CapabilityKind::Skill,
+            id: "tdd-seam".into(),
+            layer: AssetLayer::Builtin,
+        },
+    );
+    assert_eq!(ctrl.drafts.cap_selected_layer, AssetLayer::Global);
+    assert!(!ctrl.cap_editor_dirty);
+    assert_eq!(ctrl.drafts.cap_skill_file_tab, 0);
+    let reqs = ctrl.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::CapabilityVersions {
+            kind: CapabilityKind::Skill,
+            id,
+            layer: AssetLayer::Global,
+            ..
+        } if id == "tdd-seam"
+    )));
+
+    // Project layer preserved when coercing Builtin with an active project.
+    ctrl.snapshot.projects.push(Project {
+        id: "proj-act".into(),
+        name: "Active".into(),
+        primary_repo_path: PathBuf::from("/tmp/act"),
+        readonly_repos: vec![],
+        safety_mode: SafetyMode::Tiered,
+        jrpg_theme: JrpgTheme::Office,
+        template_source: None,
+        config_json: serde_json::json!({}),
+    });
+    ctrl.selected_project_id = Some("proj-act".into());
+    ctrl.drafts.cap_selected_layer = AssetLayer::Project;
+    execute_palette_command(
+        &mut ctrl,
+        PaletteCommand::OpenCapability {
+            kind: CapabilityKind::Skill,
+            id: "tdd-seam".into(),
+            layer: AssetLayer::Builtin,
+        },
+    );
+    assert_eq!(ctrl.drafts.cap_selected_layer, AssetLayer::Project);
+
+    // Task composer pre-validates write_allowlist and deps before writing Full spec notes.
+    use swarmoo_gui::tasks_view::validate_task_composer_inputs;
+    let existing = vec![BlackboardTask {
+        id: "t-known".into(),
+        project_id: "proj-act".into(),
+        swarm_id: None,
+        title: "Known".into(),
+        description: String::new(),
+        deps: vec![],
+        lane: RiskLane::Fast,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
+        assignee_bot_id: None,
+        branch: None,
+        status: TaskStatus::Done,
+        pow_status: None,
+        pow_evidence_json: None,
+        review_rounds: 0,
+        ratchet_attempts: 0,
+        review_reports: vec![],
+    }];
+    assert!(validate_task_composer_inputs("proj-act", &["/etc/passwd".into()], &[], &existing, false).is_err());
+    assert!(validate_task_composer_inputs("proj-act", &["../outside".into()], &[], &existing, false).is_err());
+    assert!(validate_task_composer_inputs("proj-act", &["src/**".into()], &["t-missing".into()], &existing, false).is_err());
+    assert!(validate_task_composer_inputs("proj-act", &["src/**".into()], &["t-known".into()], &existing, false).is_ok());
+}

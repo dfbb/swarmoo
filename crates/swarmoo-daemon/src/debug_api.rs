@@ -373,18 +373,29 @@ async fn handle_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let spec = ProjectSpec {
-                id: input.id,
-                name: input.name,
-                primary_repo_path: input.primary_repo_path,
-                readonly_repos: input.readonly_repos,
-                safety_mode: input.safety_mode,
-                jrpg_theme: input.jrpg_theme,
-                template_source: input.template_source,
-                config_json: input.config_json,
-                spawn_admin: input.spawn_admin,
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::ProjectUpsert(input.into_spec()))
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "projects", "batch"]) => {
+            let input: ProjectBatchInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
             };
-            ipc_to_http(state.core.handle_request(IpcRequest::ProjectUpsert(spec)).await)
+            let specs = input
+                .projects
+                .into_iter()
+                .map(ProjectUpsertInput::into_spec)
+                .collect();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request(IpcRequest::ProjectBatchUpsert(specs))
+                    .await,
+            )
         }
         (Method::DELETE, ["api", "v1", "projects", project_id]) => ipc_to_http(
             state
@@ -761,6 +772,14 @@ async fn handle_request(
                     .await,
             )
         }
+        (Method::POST, ["api", "v1", "inbox", item_id, "reopen"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::InboxReopen {
+                    item_id: percent_decode(item_id),
+                })
+                .await,
+        ),
 
         // 7. Kanban Tasks, PoW, Structured Review, Adjudication & Ratchets
         (Method::GET, ["api", "v1", "tasks"]) => {
@@ -829,6 +848,22 @@ async fn handle_request(
             };
             ipc_to_http(state.core.handle_request(IpcRequest::TaskUpsert(spec)).await)
         }
+        (Method::POST, ["api", "v1", "tasks", task_id, "cancel"]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::TaskCancel {
+                    task_id: percent_decode(task_id),
+                })
+                .await,
+        ),
+        (Method::DELETE, ["api", "v1", "tasks", task_id]) => ipc_to_http(
+            state
+                .core
+                .handle_request(IpcRequest::TaskDelete {
+                    task_id: percent_decode(task_id),
+                })
+                .await,
+        ),
         (Method::POST, ["api", "v1", "tasks", task_id, "pow"]) => {
             let pow: PowEvidence = match parse_json(&body) {
                 Ok(v) => v,
@@ -1670,6 +1705,7 @@ fn code_to_status(code: &str) -> StatusCode {
         | "spec_required_for_full_lane"
         | "race_requires_git_repo_with_head"
         | "invalid_blocker_finding"
+        | "invalid_skill_dir"
         | "path_traversal"
         | "invalid_json" => StatusCode::BAD_REQUEST,
         "unauthorized" => StatusCode::UNAUTHORIZED,
@@ -1769,6 +1805,27 @@ struct ProjectUpsertInput {
     config_json: Option<Value>,
     #[serde(default)]
     spawn_admin: bool,
+}
+
+impl ProjectUpsertInput {
+    fn into_spec(self) -> ProjectSpec {
+        ProjectSpec {
+            id: self.id,
+            name: self.name,
+            primary_repo_path: self.primary_repo_path,
+            readonly_repos: self.readonly_repos,
+            safety_mode: self.safety_mode,
+            jrpg_theme: self.jrpg_theme,
+            template_source: self.template_source,
+            config_json: self.config_json,
+            spawn_admin: self.spawn_admin,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectBatchInput {
+    projects: Vec<ProjectUpsertInput>,
 }
 
 fn default_safety_mode() -> SafetyMode {

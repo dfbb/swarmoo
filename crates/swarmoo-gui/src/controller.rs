@@ -6,9 +6,9 @@ use swarmoo_core::{
     CapabilityAsset, CapabilityBinding, CapabilityKind, CapabilityPreviewResult,
     CapabilitySummary, CapabilityVersionRecord, ChatMessage, ConfigPatch, EngineKind,
     FindingAdjudication, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent, IpcRequest,
-    IpcResponse, JrpgTheme, Locale, ModelSlot, PowEvidence, Project, ProjectSpec, ReviewFinding,
-    RiskLane, SafetyMode, SearchHit, SkillActivationMode, TaskExecutionMode, TaskSpec, TaskStatus,
-    VersionPin, WorkspaceSnapshot, i18n,
+    IpcResponse, JrpgTheme, Locale, ModelSlot, PRIORITY_HUMAN, PowEvidence, Project, ProjectSpec,
+    ReviewFinding, RiskLane, SafetyMode, SearchHit, SkillActivationMode, TaskExecutionMode,
+    TaskSpec, TaskStatus, VersionPin, WorkspaceSnapshot, i18n,
 };
 
 use crate::assets::BubbleKind;
@@ -98,6 +98,66 @@ impl CapabilitiesSubTab {
             (Self::Scenarios, Locale::En) => "Scenarios",
             (Self::Scenarios, Locale::Zh) => "场景模板",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BindingScopeKind {
+    Global,
+    #[default]
+    Project,
+    Role,
+}
+
+/// Returns true for Inbox items that can be safely reopened via `InboxReopen` (Undo).
+pub fn is_reversible_inbox_item(item: &InboxItem) -> bool {
+    if item.category == InboxCategory::Approval {
+        return false;
+    }
+    let is_race_confirm = serde_json::from_str::<serde_json::Value>(&item.payload_json)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s == "single_engine_race_confirm")
+        })
+        .unwrap_or(false);
+    !is_race_confirm
+}
+
+fn humanized_inbox_resolve_toast(locale: Locale, category: InboxCategory, approved: bool) -> String {
+    match (locale, category, approved) {
+        (Locale::En, InboxCategory::Blocker, _) => i18n::t(locale, "inbox.blocker_dismissed").into(),
+        (Locale::Zh, InboxCategory::Blocker, _) => i18n::t(locale, "inbox.blocker_dismissed").into(),
+        (Locale::En, InboxCategory::Decision, _) => "Decision recorded".into(),
+        (Locale::Zh, InboxCategory::Decision, _) => "决策已记录".into(),
+        (Locale::En, InboxCategory::Deliverable, true) => "Deliverable accepted".into(),
+        (Locale::Zh, InboxCategory::Deliverable, true) => "交付已验收".into(),
+        (Locale::En, InboxCategory::Deliverable, false) => "Changes requested".into(),
+        (Locale::Zh, InboxCategory::Deliverable, false) => "已退回修改".into(),
+        (Locale::En, InboxCategory::Approval, true) => "Approval granted".into(),
+        (Locale::Zh, InboxCategory::Approval, true) => "已批准执行".into(),
+        (Locale::En, InboxCategory::Approval, false) => "Approval denied".into(),
+        (Locale::Zh, InboxCategory::Approval, false) => "已驳回请求".into(),
+        (Locale::En, _, true) => "Item resolved".into(),
+        (Locale::Zh, _, true) => "事项已处理".into(),
+        (Locale::En, _, false) => "Item rejected".into(),
+        (Locale::Zh, _, false) => "事项已驳回".into(),
+    }
+}
+
+fn humanized_binding_toast(locale: Locale, binding: &CapabilityBinding) -> String {
+    let target = binding
+        .skill_ops
+        .last()
+        .map(|s| s.skill_id.as_str())
+        .or_else(|| binding.scenarios.last().map(String::as_str))
+        .or(binding.prompt_override.as_deref());
+    match (locale, target) {
+        (Locale::Zh, Some(name)) => format!("已绑定 {name}"),
+        (Locale::En, Some(name)) => format!("Bound {name}"),
+        (Locale::Zh, None) => "已更新能力绑定".into(),
+        (Locale::En, None) => "Updated bindings".into(),
     }
 }
 
@@ -338,6 +398,18 @@ pub struct GuiController {
     pub selected_bot_id: Option<String>,
     pub selected_channel_id: String,
     pub selected_inbox_id: Option<String>,
+    pub inbox_cursor: usize,
+    pub last_resolved_inbox_id: Option<String>,
+    pub sidebar_collapsed: bool,
+    pub sidebar_project_filter: String,
+    pub show_new_project_form: bool,
+    pub scroll_to_cap_id: Option<String>,
+    pub cap_bind_scope_kind: BindingScopeKind,
+    pub cap_bind_role: BotRole,
+    pub cap_bind_scenario_id: String,
+    pub cap_bind_prompt_id: String,
+    pub preview_role: BotRole,
+    pub preview_lane: RiskLane,
     pub selected_task_id: Option<String>,
     pub attached_run_id: Option<String>,
     pub kanban_lane_filter: Option<RiskLane>,
@@ -372,11 +444,17 @@ pub struct GuiController {
     pub task_search_query: String,
     pub chat_channel_query: String,
     pub cap_editor_dirty: bool,
+    pub cap_import_open: bool,
+    pub cap_compact_bindings_open: bool,
     pub inbox_active_project_only: bool,
     pub drafts: FormDrafts,
     pub terminals: HashMap<String, TerminalCanvasState>,
     pub worker_terminals: HashMap<String, TerminalCanvasState>,
     pending_requests: VecDeque<IpcRequest>,
+    optimistic_seq: u64,
+    inbox_rollbacks: HashMap<String, (InboxStatus, Option<String>)>,
+    chat_rollbacks: VecDeque<String>,
+    binding_rollbacks: HashMap<String, Option<CapabilityBinding>>,
 }
 
 impl Default for GuiController {
@@ -397,6 +475,18 @@ impl GuiController {
             selected_bot_id: None,
             selected_channel_id: "main".into(),
             selected_inbox_id: None,
+            inbox_cursor: 0,
+            last_resolved_inbox_id: None,
+            sidebar_collapsed: false,
+            sidebar_project_filter: String::new(),
+            show_new_project_form: false,
+            scroll_to_cap_id: None,
+            cap_bind_scope_kind: BindingScopeKind::Project,
+            cap_bind_role: BotRole::Worker,
+            cap_bind_scenario_id: String::new(),
+            cap_bind_prompt_id: String::new(),
+            preview_role: BotRole::Worker,
+            preview_lane: RiskLane::Standard,
             selected_task_id: None,
             attached_run_id: None,
             kanban_lane_filter: None,
@@ -431,11 +521,17 @@ impl GuiController {
             task_search_query: String::new(),
             chat_channel_query: String::new(),
             cap_editor_dirty: false,
+            cap_import_open: false,
+            cap_compact_bindings_open: false,
             inbox_active_project_only: false,
             drafts: FormDrafts::default(),
             terminals: HashMap::new(),
             worker_terminals: HashMap::new(),
             pending_requests: VecDeque::new(),
+            optimistic_seq: 0,
+            inbox_rollbacks: HashMap::new(),
+            chat_rollbacks: VecDeque::new(),
+            binding_rollbacks: HashMap::new(),
         }
     }
 
@@ -504,6 +600,11 @@ impl GuiController {
             IpcEvent::SchedulerNotice { code, message, .. } => {
                 self.push_toast(ToastLevel::Info, format!("{code}: {message}"));
             }
+            IpcEvent::WorkspaceChanged => {
+                self.refresh_snapshot();
+                self.list_capabilities();
+                self.list_capability_bindings();
+            }
         }
     }
 
@@ -515,7 +616,12 @@ impl GuiController {
             IpcResponse::ChatMessages(msgs) => {
                 self.chat_messages = msgs;
             }
-            IpcResponse::ChatMessage(_) => {
+            IpcResponse::ChatMessage(msg) => {
+                if let Some(opt_id) = self.chat_rollbacks.pop_front() {
+                    if let Some(slot) = self.chat_messages.iter_mut().find(|m| m.id == opt_id) {
+                        *slot = msg;
+                    }
+                }
                 if let IpcRequest::ChatPost {
                     project_id,
                     channel_id,
@@ -576,19 +682,30 @@ impl GuiController {
             }
             IpcResponse::SkillImported(report) => {
                 let id = report.asset.id.clone();
-                let trust_note = if report.scripts_tree_sha256.is_some() {
+                let has_scripts = !report.batch_script_hashes.is_empty()
+                    || report.scripts_tree_sha256.is_some();
+                let trust_note = if has_scripts {
                     " (scripts untrusted until approved)"
                 } else {
                     ""
                 };
                 self.drafts.cap_selected_id = id.clone();
                 self.drafts.cap_editor_content = report.asset.raw_markdown.clone();
+                self.drafts.cap_import_dir.clear();
+                self.cap_import_open = false;
+                self.scroll_to_cap_id = Some(id.clone());
                 self.selected_capability = Some(CapabilityAsset::Skill(report.asset));
                 self.cap_editor_dirty = false;
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!("Imported skill '{id}'{trust_note}"),
-                );
+                let msg = if report.imported_ids.len() > 1 {
+                    format!(
+                        "Imported {} skill(s): {}{trust_note}",
+                        report.imported_ids.len(),
+                        report.imported_ids.join(", ")
+                    )
+                } else {
+                    format!("Imported skill '{id}'{trust_note}")
+                };
+                self.push_toast(ToastLevel::Success, msg);
                 self.list_capabilities();
             }
             IpcResponse::SkillFile {
@@ -603,10 +720,22 @@ impl GuiController {
                 self.capability_bindings = bindings;
             }
             IpcResponse::CapabilityBinding(binding) => {
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!("Saved binding '{}'", binding.id),
-                );
+                let had_optimistic = self.binding_rollbacks.remove(&binding.id).is_some();
+                if let Some(existing) = self
+                    .capability_bindings
+                    .iter_mut()
+                    .find(|b| b.id == binding.id)
+                {
+                    *existing = binding.clone();
+                } else {
+                    self.capability_bindings.push(binding.clone());
+                }
+                if !had_optimistic {
+                    self.push_toast(
+                        ToastLevel::Success,
+                        humanized_binding_toast(self.locale, &binding),
+                    );
+                }
                 self.list_capability_bindings();
             }
             IpcResponse::CapabilityPreview(preview) => {
@@ -726,17 +855,54 @@ impl GuiController {
                 });
             }
             IpcResponse::InboxItem(item) => {
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!(
-                        "{}: {}",
-                        swarmoo_core::i18n::inbox_category_label(self.locale, item.category),
-                        swarmoo_core::i18n::inbox_status_label(self.locale, item.status)
-                    ),
-                );
+                let had_optimistic = self.inbox_rollbacks.remove(&item.id).is_some();
+                if let Some(existing) = self
+                    .snapshot
+                    .user_inbox
+                    .iter_mut()
+                    .find(|i| i.id == item.id)
+                {
+                    *existing = item.clone();
+                }
+                if matches!(request, IpcRequest::InboxResolve { .. }) {
+                    if is_reversible_inbox_item(&item) {
+                        self.last_resolved_inbox_id = Some(item.id.clone());
+                    } else {
+                        self.last_resolved_inbox_id = None;
+                    }
+                    if !had_optimistic {
+                        self.push_toast(
+                            ToastLevel::Success,
+                            humanized_inbox_resolve_toast(
+                                self.locale,
+                                item.category,
+                                item.status == InboxStatus::Approved,
+                            ),
+                        );
+                    }
+                } else if matches!(request, IpcRequest::InboxReopen { .. }) {
+                    if self.last_resolved_inbox_id.as_deref() == Some(item.id.as_str()) {
+                        self.last_resolved_inbox_id = None;
+                    }
+                    if !had_optimistic {
+                        self.push_toast(
+                            ToastLevel::Info,
+                            if self.locale == Locale::Zh {
+                                "已撤销操作"
+                            } else {
+                                "Action undone"
+                            },
+                        );
+                    }
+                }
                 self.refresh_snapshot();
             }
             IpcResponse::Task(task) => {
+                if matches!(request, IpcRequest::TaskUpsert(_)) {
+                    self.drafts.task_title.clear();
+                    self.drafts.task_description.clear();
+                    self.drafts.task_spec_key.clear();
+                }
                 self.push_toast(
                     ToastLevel::Success,
                     format!(
@@ -813,7 +979,13 @@ impl GuiController {
                         | IpcRequest::CapabilityBindingDelete { .. }
                         | IpcRequest::SkillSetScriptTrust { .. }
                         | IpcRequest::WorkerRunCancel { .. }
+                        | IpcRequest::TaskDelete { .. }
                 ) {
+                    if let IpcRequest::TaskDelete { ref task_id } = request
+                        && self.selected_task_id.as_deref() == Some(task_id.as_str())
+                    {
+                        self.selected_task_id = None;
+                    }
                     if let IpcRequest::BotDelete { ref bot_id } = request
                         && self.selected_bot_id.as_deref() == Some(bot_id.as_str())
                     {
@@ -825,6 +997,9 @@ impl GuiController {
                         self.selected_project_id = None;
                         self.selected_bot_id = None;
                     }
+                    if let IpcRequest::CapabilityBindingDelete { ref binding_id } = request {
+                        self.binding_rollbacks.remove(binding_id);
+                    }
                     match request {
                         IpcRequest::CapabilityDeleteOverride { .. }
                         | IpcRequest::SkillSetScriptTrust { .. } => self.list_capabilities(),
@@ -834,12 +1009,22 @@ impl GuiController {
                         _ => self.refresh_snapshot(),
                     }
                 }
-                if !matches!(
+                if matches!(request, IpcRequest::TaskDelete { .. }) {
+                    self.push_toast(
+                        ToastLevel::Success,
+                        if self.locale == Locale::Zh {
+                            "任务已删除"
+                        } else {
+                            "Task deleted"
+                        },
+                    );
+                } else if !matches!(
                     request,
                     IpcRequest::PtyAttach { .. }
                         | IpcRequest::PtyInput { .. }
                         | IpcRequest::PtyResize { .. }
                         | IpcRequest::WorkerTerminalAttach { .. }
+                        | IpcRequest::CapabilityBindingDelete { .. }
                         | IpcRequest::Ping
                         | IpcRequest::SubscribeEvents
                 ) {
@@ -849,7 +1034,26 @@ impl GuiController {
             IpcResponse::PathResult { path } => {
                 self.push_toast(ToastLevel::Success, format!("ok: {}", path.display()));
             }
-            IpcResponse::InboxItems(_) | IpcResponse::Projects(_) | IpcResponse::Bots(_) => {}
+            IpcResponse::InboxItems(_) | IpcResponse::Bots(_) => {}
+            IpcResponse::Projects(projects) => {
+                if matches!(request, IpcRequest::ProjectBatchUpsert(_)) {
+                    let count = projects.len();
+                    if self.selected_project_id.is_none()
+                        && let Some(first) = projects.first()
+                    {
+                        self.selected_project_id = Some(first.id.clone());
+                        self.drafts.bb_namespace = format!("project:{}", first.id);
+                    }
+                    let msg = match self.locale {
+                        Locale::Zh => format!("已导入 {count} 个项目"),
+                        Locale::En => format!("Imported {count} project(s)"),
+                    };
+                    self.push_toast(ToastLevel::Success, msg);
+                    self.refresh_snapshot();
+                    self.list_capabilities();
+                    self.list_capability_bindings();
+                }
+            }
             IpcResponse::CasConflict {
                 current_version,
                 current_value_json,
@@ -870,6 +1074,55 @@ impl GuiController {
                 );
             }
             IpcResponse::Error { code, message } => {
+                match &request {
+                    IpcRequest::InboxResolve { item_id, .. }
+                    | IpcRequest::InboxReopen { item_id } => {
+                        if let Some((prev_status, prev_last)) =
+                            self.inbox_rollbacks.remove(item_id)
+                        {
+                            if let Some(it) = self
+                                .snapshot
+                                .user_inbox
+                                .iter_mut()
+                                .find(|i| i.id == *item_id)
+                            {
+                                it.status = prev_status;
+                            }
+                            self.last_resolved_inbox_id = prev_last;
+                        }
+                    }
+                    IpcRequest::ChatPost { .. } => {
+                        if let Some(opt_id) = self.chat_rollbacks.pop_front() {
+                            self.chat_messages.retain(|m| m.id != opt_id);
+                        }
+                    }
+                    IpcRequest::CapabilityBindingUpsert(b) => {
+                        if let Some(prev) = self.binding_rollbacks.remove(&b.id) {
+                            match prev {
+                                Some(old) => {
+                                    if let Some(slot) = self
+                                        .capability_bindings
+                                        .iter_mut()
+                                        .find(|x| x.id == old.id)
+                                    {
+                                        *slot = old;
+                                    } else {
+                                        self.capability_bindings.push(old);
+                                    }
+                                }
+                                None => {
+                                    self.capability_bindings.retain(|x| x.id != b.id);
+                                }
+                            }
+                        }
+                    }
+                    IpcRequest::CapabilityBindingDelete { binding_id } => {
+                        if let Some(Some(old)) = self.binding_rollbacks.remove(binding_id) {
+                            self.capability_bindings.push(old);
+                        }
+                    }
+                    _ => {}
+                }
                 self.push_toast(ToastLevel::Error, format!("{code}: {message}"));
             }
         }
@@ -925,6 +1178,9 @@ impl GuiController {
             self.enqueue(IpcRequest::BbList {
                 namespace: format!("project:{pid}"),
             });
+            self.list_capabilities();
+            self.list_capability_bindings();
+        } else if self.capabilities.is_empty() {
             self.list_capabilities();
             self.list_capability_bindings();
         }
@@ -1015,6 +1271,20 @@ impl GuiController {
         self.settings_subtab = SettingsSubTab::Capabilities;
         self.list_capabilities();
         self.list_capability_bindings();
+    }
+
+    pub fn open_task_board(&mut self) {
+        self.active_tab = NavTab::Kanban;
+        self.drafts.bb_subtab = 0;
+    }
+
+    pub fn open_blackboard(&mut self) {
+        self.active_tab = NavTab::Kanban;
+        self.drafts.bb_subtab = 1;
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
     }
 
     pub fn start_new_capability_draft(&mut self) {
@@ -1310,6 +1580,13 @@ impl GuiController {
         self.enqueue(IpcRequest::ProjectUpsert(spec));
     }
 
+    pub fn batch_upsert_projects(&mut self, specs: Vec<ProjectSpec>) {
+        if specs.is_empty() {
+            return;
+        }
+        self.enqueue(IpcRequest::ProjectBatchUpsert(specs));
+    }
+
     pub fn set_project_theme(&mut self, theme: JrpgTheme) {
         if let Some(project) = self.active_project().cloned() {
             self.upsert_project(ProjectSpec {
@@ -1474,11 +1751,28 @@ impl GuiController {
     }
 
     pub fn post_chat(&mut self, project_id: impl Into<String>, content: impl Into<String>) {
+        let project_id = project_id.into();
+        let content = content.into();
+        self.optimistic_seq = self.optimistic_seq.wrapping_add(1);
+        let opt_id = format!("optimistic-{}", self.optimistic_seq);
+        self.chat_rollbacks.push_back(opt_id.clone());
+        self.chat_messages.push(ChatMessage {
+            id: opt_id,
+            project_id: project_id.clone(),
+            channel_id: self.selected_channel_id.clone(),
+            sender_bot_id: "human".into(),
+            priority: PRIORITY_HUMAN,
+            content: content.clone(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        });
         self.enqueue(IpcRequest::ChatPost {
-            project_id: project_id.into(),
+            project_id,
             channel_id: self.selected_channel_id.clone(),
             sender_id: "human".into(),
-            content: content.into(),
+            content,
         });
     }
 
@@ -1488,15 +1782,79 @@ impl GuiController {
         approved: bool,
         note: Option<String>,
     ) {
+        let item_id = item_id.into();
+        if let Some(it) = self
+            .snapshot
+            .user_inbox
+            .iter_mut()
+            .find(|i| i.id == item_id)
+        {
+            let prev_status = it.status;
+            let prev_last = self.last_resolved_inbox_id.clone();
+            let category = it.category;
+            let reversible = is_reversible_inbox_item(it);
+            it.status = if approved {
+                InboxStatus::Approved
+            } else {
+                InboxStatus::Rejected
+            };
+            self.inbox_rollbacks
+                .insert(item_id.clone(), (prev_status, prev_last));
+            self.last_resolved_inbox_id = reversible.then(|| item_id.clone());
+            self.push_toast(
+                ToastLevel::Success,
+                humanized_inbox_resolve_toast(self.locale, category, approved),
+            );
+        }
         self.enqueue(IpcRequest::InboxResolve {
-            item_id: item_id.into(),
+            item_id,
             approved,
             note,
         });
     }
 
+    pub fn reopen_inbox(&mut self, item_id: impl Into<String>) {
+        let item_id = item_id.into();
+        if let Some(it) = self
+            .snapshot
+            .user_inbox
+            .iter_mut()
+            .find(|i| i.id == item_id)
+        {
+            let prev_status = it.status;
+            let prev_last = self.last_resolved_inbox_id.clone();
+            it.status = InboxStatus::Pending;
+            self.inbox_rollbacks
+                .insert(item_id.clone(), (prev_status, prev_last));
+            if self.last_resolved_inbox_id.as_deref() == Some(item_id.as_str()) {
+                self.last_resolved_inbox_id = None;
+            }
+            self.push_toast(
+                ToastLevel::Info,
+                if self.locale == Locale::Zh {
+                    "已撤销操作"
+                } else {
+                    "Action undone"
+                },
+            );
+        }
+        self.enqueue(IpcRequest::InboxReopen { item_id });
+    }
+
     pub fn upsert_task(&mut self, spec: TaskSpec) {
         self.enqueue(IpcRequest::TaskUpsert(spec));
+    }
+
+    pub fn cancel_task(&mut self, task_id: impl Into<String>) {
+        self.enqueue(IpcRequest::TaskCancel {
+            task_id: task_id.into(),
+        });
+    }
+
+    pub fn delete_task(&mut self, task_id: impl Into<String>) {
+        self.enqueue(IpcRequest::TaskDelete {
+            task_id: task_id.into(),
+        });
     }
 
     pub fn submit_task_pow(&mut self, task_id: impl Into<String>, pow: PowEvidence) {
@@ -1570,6 +1928,10 @@ impl GuiController {
         content: impl Into<String>,
         note: Option<String>,
     ) {
+        let layer = match layer {
+            AssetLayer::Builtin => AssetLayer::Global,
+            other => other,
+        };
         let project_id = (layer == AssetLayer::Project)
             .then(|| self.selected_project_id.clone())
             .flatten();
@@ -1681,13 +2043,46 @@ impl GuiController {
     }
 
     pub fn upsert_capability_binding(&mut self, binding: CapabilityBinding) {
+        let prev = self
+            .capability_bindings
+            .iter()
+            .find(|b| b.id == binding.id)
+            .cloned();
+        self.binding_rollbacks.insert(binding.id.clone(), prev);
+        if let Some(slot) = self
+            .capability_bindings
+            .iter_mut()
+            .find(|b| b.id == binding.id)
+        {
+            *slot = binding.clone();
+        } else {
+            self.capability_bindings.push(binding.clone());
+        }
+        self.push_toast(
+            ToastLevel::Success,
+            humanized_binding_toast(self.locale, &binding),
+        );
         self.enqueue(IpcRequest::CapabilityBindingUpsert(binding));
     }
 
     pub fn delete_capability_binding(&mut self, binding_id: impl Into<String>) {
-        self.enqueue(IpcRequest::CapabilityBindingDelete {
-            binding_id: binding_id.into(),
-        });
+        let binding_id = binding_id.into();
+        let prev = self
+            .capability_bindings
+            .iter()
+            .find(|b| b.id == binding_id)
+            .cloned();
+        self.binding_rollbacks.insert(binding_id.clone(), prev);
+        self.capability_bindings.retain(|b| b.id != binding_id);
+        self.push_toast(
+            ToastLevel::Info,
+            if self.locale == Locale::Zh {
+                "已解绑"
+            } else {
+                "Unbound"
+            },
+        );
+        self.enqueue(IpcRequest::CapabilityBindingDelete { binding_id });
     }
 
     pub fn preview_capabilities(

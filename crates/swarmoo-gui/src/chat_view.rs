@@ -1,50 +1,31 @@
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
-use swarmoo_core::{EngineKind, Locale, TaskStatus, i18n};
+use swarmoo_core::{Locale, i18n};
 
 use crate::controller::{FocusTarget, GuiController, NavTab};
 use crate::theme::{
-    ACCENT, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, DANGER, PURPLE, SKY, SUCCESS,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, accent_button, badge, primary_cta,
-    sidebar_nav_row,
+    ACCENT, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, SKY, SUCCESS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, accent_button, badge, engine_color,
+    engine_short, format_ts, primary_cta, sidebar_nav_row, task_status_color,
 };
 
-fn engine_short(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::ClaudeCode => "Claude",
-        EngineKind::Codex => "Codex",
-        EngineKind::Agy => "AGY",
-        EngineKind::OpenCode => "OpenCode",
-        EngineKind::Pi => "Pi",
-        EngineKind::DshTui => "dsh",
-    }
-}
-
-fn engine_color(engine: EngineKind) -> Color32 {
-    match engine {
-        EngineKind::Codex => SUCCESS,
-        EngineKind::ClaudeCode => WARNING,
-        EngineKind::Agy => SKY,
-        EngineKind::OpenCode => PURPLE,
-        EngineKind::Pi => Color32::from_rgb(244, 114, 182),
-        EngineKind::DshTui => TEXT_MUTED,
-    }
-}
-
-fn task_dot_color(status: TaskStatus) -> Color32 {
-    match status {
-        TaskStatus::Done => SUCCESS,
-        TaskStatus::Blocked | TaskStatus::Escalated => DANGER,
-        TaskStatus::InProgress | TaskStatus::Ratcheting => SKY,
-        TaskStatus::ReadyForReview | TaskStatus::Reviewing | TaskStatus::RaceJudging => PURPLE,
-        TaskStatus::Rework => WARNING,
-        TaskStatus::Pending => TEXT_MUTED,
-    }
-}
-
-fn format_ts(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|dt| dt.format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| ts.to_string())
+/// Consumes a bare `Enter` key press (ignoring `Shift`, `Command`, `Ctrl`, and `Alt` chords)
+/// so `Shift+Enter` remains available to `TextEdit::multiline` for inserting newlines.
+pub fn consume_plain_enter(i: &mut egui::InputState) -> bool {
+    let Some(idx) = i.events.iter().position(|ev| {
+        matches!(
+            ev,
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.shift && !modifiers.command && !modifiers.ctrl && !modifiers.alt
+        )
+    }) else {
+        return false;
+    };
+    i.events.remove(idx);
+    true
 }
 
 fn append_mention(input: &mut String, mention: &str) {
@@ -140,7 +121,7 @@ pub fn render_chat_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                                     let resp = sidebar_nav_row(
                                         ui,
                                         &format!("# {}", task.title),
-                                        Some(("●".into(), task_dot_color(task.status))),
+                                        Some(("●".into(), task_status_color(task.status))),
                                         is_sel,
                                         true,
                                     )
@@ -182,7 +163,7 @@ pub fn render_chat_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                     badge(
                         ui,
                         i18n::task_status_label(loc, task.status),
-                        task_dot_color(task.status),
+                        task_status_color(task.status),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button(i18n::t(loc, "inbox.open_task")).clicked() {
@@ -434,8 +415,7 @@ pub fn render_chat_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                 let input_w = (ui.available_width() - 96.0).max(180.0);
                 let input_id = ui.make_persistent_id("chat_composer_input");
                 let is_focused = ui.memory(|m| m.has_focus(input_id));
-                let enter_submit = is_focused
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let enter_submit = is_focused && ui.input_mut(consume_plain_enter);
                 let resp = ui.add(
                     egui::TextEdit::multiline(&mut ctrl.drafts.chat_input)
                         .id(input_id)
@@ -469,4 +449,34 @@ pub fn render_chat_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
             let _ = (BG_ELEVATED, accent_button(""));
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn shift_enter_and_cmd_enter_do_not_submit_chat_while_plain_enter_does() {
+        let mut input = egui::InputState::default();
+        input.events = vec![key_event(egui::Key::Enter, egui::Modifiers::SHIFT)];
+        assert!(!consume_plain_enter(&mut input), "Shift+Enter must insert newline, not submit");
+        assert_eq!(input.events.len(), 1, "Shift+Enter event must remain for TextEdit");
+
+        input.events = vec![key_event(egui::Key::Enter, egui::Modifiers::COMMAND)];
+        assert!(!consume_plain_enter(&mut input), "Cmd+Enter must not submit chat");
+
+        input.events = vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)];
+        assert!(consume_plain_enter(&mut input), "plain Enter must submit chat");
+        assert!(input.events.is_empty(), "consumed Enter event must be removed");
+    }
 }

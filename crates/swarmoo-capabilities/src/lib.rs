@@ -58,6 +58,8 @@ pub enum CapabilityError {
     SizeLimitExceeded(String),
     #[error("project repository path is required for project layer operations")]
     MissingProjectRepo,
+    #[error("invalid skill directory: {0}")]
+    InvalidSkillDir(String),
     #[error("invalid archive: {0}")]
     InvalidArchive(String),
     #[error("template sanitization failed: {0:?}")]

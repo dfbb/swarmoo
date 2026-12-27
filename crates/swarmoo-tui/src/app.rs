@@ -331,6 +331,9 @@ impl TuiApp {
     pub(crate) fn needs_snapshot_refresh(&self, event: &IpcEvent) -> bool {
         matches!(
             event,
+            IpcEvent::WorkspaceChanged
+        ) || matches!(
+            event,
             IpcEvent::BotStateChanged { bot_id, state }
                 if *state == BotState::Done || !self.bots.iter().any(|b| b.id == *bot_id)
         )
@@ -394,7 +397,8 @@ impl TuiApp {
             IpcEvent::InboxUpdated { .. }
             | IpcEvent::ChatMessageAdded(_)
             | IpcEvent::TaskUpdated(_)
-            | IpcEvent::SchedulerNotice { .. } => {}
+            | IpcEvent::SchedulerNotice { .. }
+            | IpcEvent::WorkspaceChanged => {}
         }
     }
 

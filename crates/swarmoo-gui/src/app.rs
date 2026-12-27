@@ -10,13 +10,14 @@ use swarmoo_core::{
 };
 
 use crate::assets::SpriteAtlas;
-use crate::controller::{CloseAction, GuiController, NavTab, SettingsSubTab, ToastLevel};
+use crate::controller::{CloseAction, FocusTarget, GuiController, NavTab, SettingsSubTab, ToastLevel};
 use crate::ipc_bridge::{BridgeMessage, IpcBridge};
 use crate::jrpg::SpriteTextureCache;
 use crate::theme::{
     ACCENT, BG_APP, BG_BAR, BG_SIDEBAR, DANGER, PURPLE, SKY, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, WARNING, accent_button, apply_swarmoo_theme, badge, card_frame,
-    install_embedded_fonts, render_toast_overlay, segmented_control, sidebar_nav_row,
+    engine_display, engine_short, install_embedded_fonts, render_toast_overlay, segmented_control,
+    sidebar_nav_row, state_color,
 };
 
 pub struct SwarmooGuiApp {
@@ -559,8 +560,22 @@ impl eframe::App for SwarmooGuiApp {
         self.ctrl.now_secs = now;
         self.poll_bridge();
 
-        // Global keyboard shortcuts (⌘K, ⌘1..5, ⌘N, ⌘S, ⌘R, ⌘,, ⌘/, Esc).
+        // Global keyboard shortcuts (⌘K, ⌘B, ⌘1..5, ⌘N, ⌘S, ⌘R, ⌘,, ⌘/, Esc).
         crate::palette::handle_global_shortcuts(&mut self.ctrl, &ctx);
+
+        // Finder drag-and-drop import (skill dirs/packs OR 1..N project repos / workspace folder).
+        let (hovered_count, dropped_paths): (usize, Vec<std::path::PathBuf>) = ctx.input(|i| {
+            let paths = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            (i.raw.hovered_files.len(), paths)
+        });
+        if !dropped_paths.is_empty() {
+            crate::onboarding::handle_dropped_paths(&mut self.ctrl, &dropped_paths);
+        }
 
         let fast_scene = self.ctrl.show_scene
             && self.ctrl.active_tab == NavTab::Bots
@@ -629,10 +644,11 @@ impl eframe::App for SwarmooGuiApp {
                     badge(ui, format!("● {status_text}"), dot_col);
 
                     if let Some(proj) = &active_proj {
+                        let narrow_top = ui.ctx().content_rect().width() < 1120.0;
                         ui.separator();
                         let projects = self.ctrl.snapshot.projects.clone();
                         egui::ComboBox::from_id_salt("top_project_switcher")
-                            .width(180.0)
+                            .width(if narrow_top { 136.0 } else { 180.0 })
                             .selected_text(RichText::new(&proj.name).strong().color(TEXT_PRIMARY))
                             .show_ui(ui, |ui| {
                                 for p in &projects {
@@ -646,24 +662,28 @@ impl eframe::App for SwarmooGuiApp {
                                     .button(format!("+ {}", core_i18n::t(loc, "projects.new")))
                                     .clicked()
                                 {
+                                    self.ctrl.show_new_project_form = true;
                                     self.ctrl.on_tab_selected(NavTab::Projects);
+                                    self.ctrl.focus_next = Some(FocusTarget::ProjectRepoPath);
                                 }
                             });
-                        ui.add_sized(
-                            [220.0, 20.0],
-                            egui::Label::new(
-                                RichText::new(proj.primary_repo_path.display().to_string())
-                                    .monospace()
-                                    .small()
-                                    .color(TEXT_MUTED),
+                        if !narrow_top {
+                            ui.add_sized(
+                                [200.0, 20.0],
+                                egui::Label::new(
+                                    RichText::new(proj.primary_repo_path.display().to_string())
+                                        .monospace()
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(proj.primary_repo_path.display().to_string());
+                            .on_hover_text(proj.primary_repo_path.display().to_string());
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Safe Quit button (opens confirmation dialog, never kills daemon on 1 misclick).
+                        // Safe Quit button isolated cleanly from Refresh (prevents misclick daemon exit).
                         if ui
                             .button(RichText::new(core_i18n::t(loc, "status.quit")).color(TEXT_MUTED))
                             .on_hover_text(core_i18n::t(loc, "status.stop_daemon"))
@@ -671,6 +691,8 @@ impl eframe::App for SwarmooGuiApp {
                         {
                             self.ctrl.show_quit_confirm = true;
                         }
+
+                        ui.separator();
 
                         // Refresh
                         if ui
@@ -784,51 +806,136 @@ impl eframe::App for SwarmooGuiApp {
                 });
             });
 
-        Panel::left("swarmoo_nav")
-            .default_size(214.0)
-            .min_size(184.0)
-            .resizable(true)
-            .frame(
-                Frame::new()
-                    .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(10, 12)),
-            )
-            .show(ui, |ui| {
-                // 1. PROJECTS (Bounded scroll container + always-reachable '+ New' & 'Manage')
+        if self.ctrl.sidebar_collapsed {
+            Panel::left("swarmoo_nav_rail")
+                .exact_size(48.0)
+                .frame(
+                    Frame::new()
+                        .fill(BG_SIDEBAR)
+                        .inner_margin(Margin::symmetric(6, 10)),
+                )
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .small_button("»")
+                            .on_hover_text(format!("{} (⌘B)", core_i18n::t(loc, "sidebar.expand")))
+                            .clicked()
+                        {
+                            self.ctrl.toggle_sidebar();
+                        }
+                        ui.add_space(8.0);
+                        for (lbl, tab, tip) in [
+                            ("P", NavTab::Projects, "nav.projects"),
+                            ("T", NavTab::Kanban, "nav.kanban"),
+                            ("B", NavTab::Bots, "nav.bots"),
+                            ("C", NavTab::Chat, "nav.chat"),
+                            ("I", NavTab::Inbox, "nav.inbox"),
+                        ] {
+                            let enabled = has_projects
+                                || !matches!(tab, NavTab::Kanban | NavTab::Bots | NavTab::Chat);
+                            let active = collapsed_rail_tab_active(
+                                self.ctrl.active_tab,
+                                tab,
+                                has_projects,
+                            );
+                            let resp = ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::selectable(active, RichText::new(lbl).strong()),
+                                )
+                                .on_hover_text(core_i18n::t(loc, tip));
+                            if enabled && resp.clicked() {
+                                self.ctrl.on_tab_selected(tab);
+                            }
+                            ui.add_space(4.0);
+                        }
+                        let caps_active = self.ctrl.active_tab == NavTab::Settings
+                            && self.ctrl.settings_subtab == SettingsSubTab::Capabilities;
+                        if ui
+                            .selectable_label(caps_active, RichText::new("K").strong())
+                            .on_hover_text(core_i18n::t(loc, "nav.capabilities"))
+                            .clicked()
+                        {
+                            self.ctrl.open_capabilities();
+                        }
+                        ui.add_space(4.0);
+                        let set_active = self.ctrl.active_tab == NavTab::Settings
+                            && self.ctrl.settings_subtab != SettingsSubTab::Capabilities;
+                        if ui
+                            .selectable_label(set_active, RichText::new("S").strong())
+                            .on_hover_text(core_i18n::t(loc, "nav.settings"))
+                            .clicked()
+                        {
+                            if self.ctrl.settings_subtab == SettingsSubTab::Capabilities {
+                                self.ctrl.settings_subtab = SettingsSubTab::General;
+                            }
+                            self.ctrl.on_tab_selected(NavTab::Settings);
+                        }
+                    });
+                });
+        } else {
+            Panel::left("swarmoo_nav")
+                .default_size(214.0)
+                .min_size(184.0)
+                .resizable(true)
+                .frame(
+                    Frame::new()
+                        .fill(BG_SIDEBAR)
+                        .inner_margin(Margin::symmetric(10, 12)),
+                )
+                .show(ui, |ui| {
+                // 1. PROJECTS (2-row non-overlapping header + dynamic budget + overflow cue)
+                let total_projects = self.ctrl.snapshot.projects.len();
+                let sidebar_bots = self.ctrl.active_project_bots();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(core_i18n::t(loc, "sidebar.projects"))
-                            .small()
-                            .strong()
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "{} ({total_projects})",
+                            core_i18n::t(loc, "sidebar.projects")
+                        ))
+                        .small()
+                        .strong()
+                        .color(TEXT_MUTED),
                     );
-                    if has_projects {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let is_mgmt = self.ctrl.active_tab == NavTab::Projects;
-                            if ui
-                                .selectable_label(
-                                    is_mgmt,
-                                    RichText::new(core_i18n::t(loc, "projects.manage")).small(),
-                                )
-                                .clicked()
-                            {
-                                self.ctrl.on_tab_selected(NavTab::Projects);
-                            }
-                            if ui
-                                .small_button(if is_zh { "+ 新建" } else { "+ New" })
-                                .on_hover_text(core_i18n::t(loc, "projects.new"))
-                                .clicked()
-                            {
-                                self.ctrl.on_tab_selected(NavTab::Projects);
-                                self.ctrl.focus_next =
-                                    Some(crate::controller::FocusTarget::ProjectRepoPath);
-                            }
-                        });
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("«")
+                            .on_hover_text(format!(
+                                "{} (⌘B)",
+                                core_i18n::t(loc, "sidebar.collapse")
+                            ))
+                            .clicked()
+                        {
+                            self.ctrl.toggle_sidebar();
+                        }
+                    });
                 });
+                if has_projects {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button(if is_zh { "+ 新建" } else { "+ New" })
+                            .on_hover_text(core_i18n::t(loc, "projects.new"))
+                            .clicked()
+                        {
+                            self.ctrl.show_new_project_form = true;
+                            self.ctrl.on_tab_selected(NavTab::Projects);
+                            self.ctrl.focus_next = Some(FocusTarget::ProjectRepoPath);
+                        }
+                        let is_mgmt = self.ctrl.active_tab == NavTab::Projects;
+                        if ui
+                            .selectable_label(
+                                is_mgmt,
+                                RichText::new(core_i18n::t(loc, "projects.manage")).small(),
+                            )
+                            .clicked()
+                        {
+                            self.ctrl.on_tab_selected(NavTab::Projects);
+                        }
+                    });
+                }
                 ui.add_space(4.0);
-                let projects = self.ctrl.snapshot.projects.clone();
-                if projects.is_empty() {
+                let all_projects = self.ctrl.snapshot.projects.clone();
+                if all_projects.is_empty() {
                     if ui
                         .add_sized(
                             [ui.available_width(), 30.0],
@@ -836,13 +943,49 @@ impl eframe::App for SwarmooGuiApp {
                         )
                         .clicked()
                     {
+                        self.ctrl.show_new_project_form = true;
                         self.ctrl.on_tab_selected(NavTab::Projects);
-                        self.ctrl.focus_next = Some(crate::controller::FocusTarget::ProjectRepoPath);
+                        self.ctrl.focus_next = Some(FocusTarget::ProjectRepoPath);
                     }
                 } else {
-                    let proj_scroll_h = (ui.available_height() * 0.34).clamp(132.0, 224.0);
+                    if all_projects.len() > 6 {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ctrl.sidebar_project_filter)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(if is_zh { "筛选项目..." } else { "Filter projects..." }),
+                        );
+                        ui.add_space(3.0);
+                    }
+                    let q = self.ctrl.sidebar_project_filter.trim().to_ascii_lowercase();
+                    let projects: Vec<_> = all_projects
+                        .into_iter()
+                        .filter(|p| q.is_empty() || p.name.to_ascii_lowercase().contains(&q))
+                        .collect();
+                    let shown_total = projects.len();
+                    let bots_section_h = if has_projects && !sidebar_bots.is_empty() {
+                        28.0 + (sidebar_bots.len() as f32 * 30.0)
+                    } else {
+                        0.0
+                    };
+                    let lower_sections_h = 286.0 + bots_section_h;
+                    let base_scroll_h =
+                        sidebar_project_scroll_max_height(ui.available_height(), lower_sections_h);
+                    let row_est_h = 28.0;
+                    let approx_visible = (base_scroll_h / row_est_h).floor().max(1.0) as usize;
+                    let overflows = shown_total > approx_visible;
+                    let proj_scroll_h = if overflows {
+                        (base_scroll_h - 18.0).max(72.0)
+                    } else {
+                        base_scroll_h
+                    };
+                    let sb_vis = if shown_total > approx_visible {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    };
                     egui::ScrollArea::vertical()
                         .id_salt("sidebar_projects_scroll")
+                        .scroll_bar_visibility(sb_vis)
                         .max_height(proj_scroll_h)
                         .show(ui, |ui| {
                             for proj in projects {
@@ -881,6 +1024,21 @@ impl eframe::App for SwarmooGuiApp {
                                 }
                             }
                         });
+                    if overflows {
+                        let visible_now = (proj_scroll_h / row_est_h).floor().max(1.0) as usize;
+                        let hidden = shown_total.saturating_sub(visible_now);
+                        if hidden > 0 {
+                            ui.label(
+                                RichText::new(if is_zh {
+                                    format!("↓ 还有 {hidden} 个项目 · 可滚动")
+                                } else {
+                                    format!("↓ {hidden} more · scroll list")
+                                })
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    }
                 }
 
                 ui.add_space(10.0);
@@ -1030,6 +1188,7 @@ impl eframe::App for SwarmooGuiApp {
                     self.ctrl.on_tab_selected(NavTab::Settings);
                 }
             });
+        }
 
         CentralPanel::default()
             .frame(
@@ -1070,51 +1229,54 @@ impl eframe::App for SwarmooGuiApp {
             self.allow_close_once = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if hovered_count > 0 {
+            egui::Area::new(egui::Id::unique("swarmoo_drop_overlay"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 232))
+                        .stroke(egui::Stroke::new(2.0, ACCENT))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(36, 24))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if is_zh {
+                                    format!("释放以导入 {hovered_count} 个目录（自动识别项目或 SKILL.md 技能包）")
+                                } else {
+                                    format!("Drop to import {hovered_count} folder(s) — auto-detects Projects or SKILL.md packs")
+                                })
+                                .strong()
+                                .size(16.0)
+                                .color(Color32::WHITE),
+                            );
+                        });
+                });
+        }
+
         render_toast_overlay(&ctx, &mut self.ctrl.toast, now);
         self.flush_requests();
         let _ = (ACCENT, PURPLE);
     }
 }
 
-fn engine_display(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::ClaudeCode => "Claude Code",
-        EngineKind::Codex => "Codex",
-        EngineKind::Agy => "AGY",
-        EngineKind::OpenCode => "OpenCode",
-        EngineKind::Pi => "Pi",
-        EngineKind::DshTui => "dsh-tui",
-    }
+/// Keeps the sidebar project scroll bounded so `GLOBAL` (`Settings`) never clips at `1024x700`.
+pub fn sidebar_project_scroll_max_height(avail_height: f32, lower_sections_height: f32) -> f32 {
+    (avail_height - lower_sections_h_floor(lower_sections_height)).clamp(76.0, 230.0)
 }
 
-fn engine_short(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::ClaudeCode => "Claude",
-        EngineKind::Codex => "Codex",
-        EngineKind::Agy => "AGY",
-        EngineKind::OpenCode => "OpenCode",
-        EngineKind::Pi => "Pi",
-        EngineKind::DshTui => "dsh",
-    }
+fn lower_sections_h_floor(lower_sections_height: f32) -> f32 {
+    lower_sections_height.max(220.0)
 }
 
-
-fn state_color(state: BotState) -> Color32 {
-    match state {
-        BotState::Idle => Color32::from_rgb(52, 211, 153),
-        BotState::Thinking | BotState::WaitingHuman => Color32::from_rgb(250, 204, 21),
-        BotState::Coding | BotState::Running | BotState::Communicating => {
-            Color32::from_rgb(56, 189, 248)
-        }
-        BotState::Reviewing => Color32::from_rgb(167, 139, 250),
-        BotState::Done => Color32::from_rgb(148, 163, 184),
-        BotState::Error => Color32::from_rgb(248, 113, 113),
-        BotState::Sleeping => Color32::from_rgb(129, 140, 248),
+/// Only highlights enabled tabs in the collapsed 48px sidebar rail.
+pub fn collapsed_rail_tab_active(active_tab: NavTab, tab: NavTab, has_projects: bool) -> bool {
+    if !has_projects && matches!(tab, NavTab::Kanban | NavTab::Bots | NavTab::Chat) {
+        return false;
     }
+    active_tab == tab
 }
-
-
-
 
 pub fn run_gui(paths: SwarmooPaths) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {

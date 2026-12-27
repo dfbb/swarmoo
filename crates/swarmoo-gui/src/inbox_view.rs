@@ -1,12 +1,13 @@
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
 use swarmoo_core::{
-    BlackboardTask, Bot, EngineKind, InboxCategory, InboxItem, InboxStatus, Locale, Project, i18n,
+    BlackboardTask, Bot, InboxCategory, InboxItem, InboxStatus, Locale, Project, i18n,
 };
 
-use crate::controller::{GuiController, NavTab};
+use crate::controller::GuiController;
 use crate::theme::{
     ACCENT, ACCENT_FILL, BG_APP, BORDER_SUBTLE, DANGER, SKY, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING, accent_button, accent_card, badge, card_frame,
+    TEXT_SECONDARY, WARNING, accent_button, accent_card, badge, card_frame, engine_short,
+    format_ts,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,14 +21,19 @@ pub struct ParsedInboxCard {
     pub task_ref: Option<(String, String)>,
 }
 
-fn engine_short(engine: EngineKind) -> &'static str {
-    match engine {
-        EngineKind::ClaudeCode => "Claude",
-        EngineKind::Codex => "Codex",
-        EngineKind::Agy => "AGY",
-        EngineKind::OpenCode => "OpenCode",
-        EngineKind::Pi => "Pi",
-        EngineKind::DshTui => "dsh",
+fn humanize_machine_code(code: &str, is_zh: bool) -> Option<&'static str> {
+    match (code.trim(), is_zh) {
+        ("worker_run_failed", false) => Some("Worker run failed"),
+        ("worker_run_failed", true) => Some("Worker 执行失败"),
+        ("ratchet_failed", false) => Some("Automated check (Ratchet) failed"),
+        ("ratchet_failed", true) => Some("自动校验（Ratchet）失败"),
+        ("reviewer_missing_verdict", false) => Some("Reviewer exited without submitting a verdict"),
+        ("reviewer_missing_verdict", true) => Some("审校未提交评审结论"),
+        ("untrusted_skill_script", false) => Some("Untrusted skill script requires approval"),
+        ("untrusted_skill_script", true) => Some("未受信任的技能脚本等待审批"),
+        ("merge_conflict", false) => Some("Git merge conflict — manual resolution needed"),
+        ("merge_conflict", true) => Some("Git 合并冲突，需手动处理"),
+        _ => None,
     }
 }
 
@@ -116,7 +122,34 @@ pub fn parse_inbox_card_localized(
     });
 
     let headline = if let Some(v) = &parsed {
-        if let Some(q) = v.get("question").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty())
+        let machine_kind = v
+            .get("kind")
+            .or_else(|| v.get("reason"))
+            .or_else(|| v.get("blocker"))
+            .and_then(|s| s.as_str())
+            .and_then(|code| humanize_machine_code(code, is_zh));
+        let detail_txt = v
+            .get("summary")
+            .or_else(|| v.get("error"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(human_kind) = machine_kind {
+            if let Some(detail) = detail_txt {
+                if detail == human_kind {
+                    human_kind.to_string()
+                } else {
+                    format!("{human_kind} · {detail}")
+                }
+            } else if let Some(cmd) = &command_preview {
+                format!("{human_kind} · {cmd}")
+            } else {
+                human_kind.to_string()
+            }
+        } else if let Some(q) = v
+            .get("question")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
         {
             q.trim().to_string()
         } else if let Some(blk) = v
@@ -153,9 +186,12 @@ pub fn parse_inbox_card_localized(
         } else if let Some(err) = v
             .get("error")
             .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            err.trim().to_string()
+            humanize_machine_code(err, is_zh)
+                .map(String::from)
+                .unwrap_or_else(|| err.to_string())
         } else if let Some(cmd) = &command_preview {
             if is_zh {
                 format!("审批命令: {cmd}")
@@ -196,10 +232,99 @@ pub fn parse_inbox_card_localized(
     }
 }
 
-fn format_ts(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|dt| dt.format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| ts.to_string())
+/// Applies keyboard-first Inbox triage (`j`/`k`, `1..9`, `a`, `r`, `o`/`Enter`, `u`).
+pub fn apply_inbox_key_action(
+    ctrl: &mut GuiController,
+    pending: &[InboxItem],
+    projects: &[Project],
+    bots: &[Bot],
+    tasks: &[BlackboardTask],
+    key: egui::Key,
+) -> bool {
+    if key == egui::Key::U {
+        if let Some(id) = ctrl.last_resolved_inbox_id.clone() {
+            ctrl.reopen_inbox(id);
+            return true;
+        }
+        return false;
+    }
+    if pending.is_empty() {
+        return false;
+    }
+    ctrl.inbox_cursor = ctrl.inbox_cursor.min(pending.len() - 1);
+    match key {
+        egui::Key::J | egui::Key::ArrowDown => {
+            ctrl.inbox_cursor = (ctrl.inbox_cursor + 1) % pending.len();
+            true
+        }
+        egui::Key::K | egui::Key::ArrowUp => {
+            ctrl.inbox_cursor = if ctrl.inbox_cursor == 0 {
+                pending.len() - 1
+            } else {
+                ctrl.inbox_cursor - 1
+            };
+            true
+        }
+        egui::Key::A => {
+            let item = &pending[ctrl.inbox_cursor];
+            let parsed = parse_inbox_card_localized(ctrl.locale, item, projects, bots, tasks);
+            if item.category == InboxCategory::Decision && !parsed.decision_options.is_empty() {
+                return false;
+            }
+            ctrl.per_item_inbox_notes.remove(&item.id);
+            ctrl.resolve_inbox(&item.id, true, None);
+            true
+        }
+        egui::Key::R => {
+            let item = &pending[ctrl.inbox_cursor];
+            if item.category != InboxCategory::Approval {
+                return false;
+            }
+            ctrl.per_item_inbox_notes.remove(&item.id);
+            ctrl.resolve_inbox(&item.id, false, None);
+            true
+        }
+        egui::Key::O | egui::Key::Enter => {
+            let item = &pending[ctrl.inbox_cursor];
+            let parsed = parse_inbox_card_localized(ctrl.locale, item, projects, bots, tasks);
+            if let Some((tid, _)) = parsed.task_ref {
+                if let Some(pid) = &item.project_id {
+                    ctrl.select_project(pid.clone());
+                }
+                ctrl.selected_task_id = Some(tid);
+                ctrl.open_task_board();
+                return true;
+            }
+            false
+        }
+        other => {
+            let num_idx = match other {
+                egui::Key::Num1 => Some(0),
+                egui::Key::Num2 => Some(1),
+                egui::Key::Num3 => Some(2),
+                egui::Key::Num4 => Some(3),
+                egui::Key::Num5 => Some(4),
+                egui::Key::Num6 => Some(5),
+                egui::Key::Num7 => Some(6),
+                egui::Key::Num8 => Some(7),
+                egui::Key::Num9 => Some(8),
+                _ => None,
+            };
+            let Some(opt_idx) = num_idx else {
+                return false;
+            };
+            let item = &pending[ctrl.inbox_cursor];
+            let parsed = parse_inbox_card_localized(ctrl.locale, item, projects, bots, tasks);
+            if item.category == InboxCategory::Decision
+                && let Some(opt) = parsed.decision_options.get(opt_idx)
+            {
+                ctrl.per_item_inbox_notes.remove(&item.id);
+                ctrl.resolve_inbox(&item.id, true, Some(format!("choice: {opt}")));
+                return true;
+            }
+            false
+        }
+    }
 }
 
 fn pretty_json_or_raw(raw: &str) -> String {
@@ -299,6 +424,80 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
             .cloned()
             .collect();
 
+        if !pending.is_empty() && ctrl.inbox_cursor >= pending.len() {
+            ctrl.inbox_cursor = 0;
+        }
+        if !ui.ctx().egui_wants_keyboard_input()
+            && !ctrl.show_palette
+            && !ctrl.show_shortcuts_modal
+            && !ctrl.show_quit_confirm
+        {
+            let mut key_pressed: Option<egui::Key> = None;
+            ui.input_mut(|i| {
+                if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
+                    return;
+                }
+                for k in [
+                    egui::Key::J,
+                    egui::Key::K,
+                    egui::Key::ArrowDown,
+                    egui::Key::ArrowUp,
+                    egui::Key::A,
+                    egui::Key::R,
+                    egui::Key::O,
+                    egui::Key::Enter,
+                    egui::Key::U,
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                    egui::Key::Num9,
+                ] {
+                    if i.consume_key(egui::Modifiers::NONE, k) {
+                        key_pressed = Some(k);
+                        break;
+                    }
+                }
+            });
+            if let Some(k) = key_pressed {
+                apply_inbox_key_action(ctrl, &pending, &projects, &bots, &tasks, k);
+            }
+        }
+
+        // Crisp 1-line Undo bar for reversible resolved Inbox actions
+        if let Some(last_id) = ctrl.last_resolved_inbox_id.clone() {
+            Frame::new()
+                .fill(Color32::from_rgb(24, 38, 56))
+                .stroke(Stroke::new(1.0, ACCENT.linear_multiply(0.6)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if is_zh {
+                                "已处理上一条待办"
+                            } else {
+                                "Resolved previous item"
+                            })
+                            .small()
+                            .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .small_button(format!("{} (u)", i18n::t(loc, "action.undo")))
+                            .clicked()
+                        {
+                            ctrl.reopen_inbox(last_id);
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
         if pending.is_empty() {
             card_frame(false).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -308,24 +507,37 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                 });
             });
         } else {
-            ui.label(
-                RichText::new(format!(
-                    "{} ({})",
-                    i18n::t(loc, "inbox.action_required"),
-                    pending.len()
-                ))
-                .strong()
-                .color(TEXT_PRIMARY),
-            );
-            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        i18n::t(loc, "inbox.action_required"),
+                        pending.len()
+                    ))
+                    .strong()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(if is_zh {
+                        "j/k 移动 · 1-9 选择 · a 批准/忽略 · r 拒绝 · o 打开任务 · u 撤销"
+                    } else {
+                        "j/k move · 1-9 choose · a approve/dismiss · r reject · o open task · u undo"
+                    })
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+            });
+            ui.add_space(4.0);
 
-            for item in pending {
+            for (idx, item) in pending.into_iter().enumerate() {
                 let parsed = parse_inbox_card_localized(loc, &item, &projects, &bots, &tasks);
                 let cat_col = category_color(item.category);
+                let is_focused = idx == ctrl.inbox_cursor;
+                let frame_accent = if is_focused { ACCENT } else { cat_col };
 
-                accent_card(ui, cat_col, |ui| {
+                accent_card(ui, frame_accent, |ui| {
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        // Row 1: Provenance metadata (Category + Project + Bot + Timestamp)
+                        // Row 1: Provenance metadata + single linked Task shortcut + timestamp
                         ui.horizontal_wrapped(|ui| {
                             badge(ui, i18n::inbox_category_label(loc, item.category), cat_col);
                             if let Some(pname) = &parsed.project_name {
@@ -333,6 +545,21 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                             }
                             if let Some(blbl) = &parsed.bot_label {
                                 badge(ui, blbl, TEXT_SECONDARY);
+                            }
+                            if let Some((tid, ttitle)) = &parsed.task_ref
+                                && ui
+                                    .small_button(format!(
+                                        "{} · {}",
+                                        ttitle,
+                                        i18n::t(loc, "inbox.open_task")
+                                    ))
+                                    .clicked()
+                            {
+                                if let Some(pid) = &item.project_id {
+                                    ctrl.select_project(pid.clone());
+                                }
+                                ctrl.selected_task_id = Some(tid.clone());
+                                ctrl.open_task_board();
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
@@ -343,51 +570,24 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                             });
                         });
 
-                        ui.add_space(6.0);
+                        ui.add_space(3.0);
 
-                        // Row 2: Crisp, full-width human-readable headline (zero raw JSON!)
+                        // Row 2: Crisp human-readable headline (zero raw JSON/snake_case!)
                         ui.label(
                             RichText::new(&parsed.headline)
                                 .strong()
-                                .size(14.5)
+                                .size(14.0)
                                 .color(TEXT_PRIMARY),
                         );
 
-                        // Optional linked Task button (human-readable title, jumps directly to Task!)
-                        if let Some((tid, ttitle)) = &parsed.task_ref {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(if is_zh { "关联任务:" } else { "Related Task:" })
-                                        .small()
-                                        .color(TEXT_MUTED),
-                                );
-                                if ui
-                                    .small_button(format!(
-                                        "{} · {}",
-                                        ttitle,
-                                        i18n::t(loc, "inbox.open_task")
-                                    ))
-                                    .clicked()
-                                {
-                                    if let Some(pid) = &item.project_id {
-                                        ctrl.select_project(pid.clone());
-                                    }
-                                    ctrl.selected_task_id = Some(tid.clone());
-                                    ctrl.drafts.bb_subtab = 0;
-                                    ctrl.on_tab_selected(NavTab::Kanban);
-                                }
-                            });
-                        }
-
                         // Optional monospace command preview box for Approvals
                         if let Some(cmd) = &parsed.command_preview {
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             Frame::new()
                                 .fill(BG_APP)
                                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                                 .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
@@ -398,7 +598,7 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                                 });
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
 
                         // Per-card optional note + Action buttons
                         let has_options = item.category == InboxCategory::Decision
@@ -510,28 +710,7 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                                         }
                                         _ => i18n::t(loc, "action.resolve"),
                                     };
-                                    if let Some((tid, _)) = &parsed.task_ref
-                                        && item.category == InboxCategory::Blocker
-                                        && ui
-                                            .add(accent_button(i18n::t(loc, "inbox.open_task")))
-                                            .clicked()
-                                    {
-                                        if let Some(pid) = &item.project_id {
-                                            ctrl.select_project(pid.clone());
-                                        }
-                                        ctrl.selected_task_id = Some(tid.clone());
-                                        ctrl.drafts.bb_subtab = 0;
-                                        ctrl.on_tab_selected(NavTab::Kanban);
-                                    }
-                                    let is_blocker_with_task =
-                                        item.category == InboxCategory::Blocker
-                                            && parsed.task_ref.is_some();
-                                    let dismiss_clicked = if is_blocker_with_task {
-                                        ui.button(action_lbl).clicked()
-                                    } else {
-                                        ui.add(accent_button(action_lbl)).clicked()
-                                    };
-                                    if dismiss_clicked {
+                                    if ui.add(accent_button(action_lbl)).clicked() {
                                         ctrl.per_item_inbox_notes.remove(&item.id);
                                         ctrl.resolve_inbox(&item.id, true, user_note.clone());
                                     }

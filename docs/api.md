@@ -31,7 +31,7 @@ curl -s http://127.0.0.1:7788/api.md
 
 - **Success**: HTTP `200 OK` with JSON body (`text/markdown` for `/api.md`, `text/plain` for `terminal?format=text|ansi`, `text/event-stream` for `/api/v1/events/stream`).
 - **Error**: HTTP `4xx`/`5xx` with `{ "error": { "code": "<machine_code>", "message": "<details>" } }`.
-  - `400`: `invalid_json`, `invalid_input`, `invalid_dag_cycle`, `unknown_dependency`, `invalid_write_allowlist`, `spec_required_for_full_lane`, `race_requires_git_repo_with_head`, `invalid_blocker_finding`, `path_traversal`, `bad_request`
+  - `400`: `invalid_json`, `invalid_input`, `invalid_dag_cycle`, `unknown_dependency`, `invalid_write_allowlist`, `spec_required_for_full_lane`, `race_requires_git_repo_with_head`, `invalid_blocker_finding`, `invalid_skill_dir`, `path_traversal`, `bad_request`
   - `401`: `unauthorized`
   - `403`: `untrusted_ratchet_origin`
   - `404`: `not_found`
@@ -67,7 +67,7 @@ curl -s -X POST http://127.0.0.1:7788/api/v1/ipc \
 Cursor-based event polling (daemon keeps the last 512 events in memory). Returns `{ "latest_seq": 42, "events": [{ "seq": 41, "event": ... }] }`.
 
 ### `GET /api/v1/events/stream`
-Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (`BotStateChanged`, `ChatMessageAdded`, `InboxUpdated`, `TaskUpdated`, `WorkerRunUpdated`, `WorkerSnapshot`, `WorkerOutput`, `SchedulerNotice`, `PtySnapshot`, `PtyOutput`).
+Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (`BotStateChanged`, `ChatMessageAdded`, `InboxUpdated`, `TaskUpdated`, `WorkerRunUpdated`, `WorkerSnapshot`, `WorkerOutput`, `SchedulerNotice`, `PtySnapshot`, `PtyOutput`, `WorkspaceChanged`).
 
 ---
 
@@ -92,6 +92,9 @@ Creates or updates a project **without** auto-spawning an `Admin` bot unless `sp
 
 ### `DELETE /api/v1/projects/:project_id`
 Deletes a project, its leases/runs/bindings, and resident bots.
+
+### `POST /api/v1/projects/batch`
+Creates or updates multiple projects in one call and emits `WorkspaceChanged`. Body: `{ "projects": [<ProjectUpsertInput>, ...] }`. Returns `Project[]`.
 
 ### `POST /api/v1/projects/:project_id/template/export`
 Body: `{ "dest": "/path/to/template.zip" }`
@@ -149,6 +152,9 @@ Creates a new Inbox item (`InboxNew` JSON).
 ### `POST /api/v1/inbox/:item_id/resolve`
 Body: `{ "approved": true, "choice": "snake_case", "note": "Approved" }` (`choice` and `note` are optional; when provided, they are merged as `choice: <value>` / `choice: <value> — <note>` and persisted into the resolved item's `payload_json.resolution_note`).
 
+### `POST /api/v1/inbox/:item_id/reopen`
+Reopens a resolved reversible Inbox item (`Blocker`, `Deliverable`, or regular `Decision`) back to `pending` (for Undo). Returns `409 conflict` on irreversible `approval` items or `single_engine_race_confirm` decisions.
+
 ---
 
 ## 7. Kanban Tasks, Risk Lanes, PoW, Structured Review & Ratchets
@@ -174,6 +180,12 @@ Creates or updates a v2 `TaskSpec`. Rejects DAG cycles with `400 invalid_dag_cyc
   "ratchets": []
 }
 ```
+
+### `POST /api/v1/tasks/:task_id/cancel`
+Cancels any non-`done` task (works on `pending`/`blocked` as well as in-flight tasks), stops active worker runs, releases its **Scope Lease**, marks `status: "escalated"` with `pow_status: "cancelled"`, and suppresses `worker_run_failed` Blocker spam. Returns `404 not_found` if missing and `409 conflict` if already `done`.
+
+### `DELETE /api/v1/tasks/:task_id`
+Cancels active worker runs, releases its **Scope Lease**, tears down ephemeral headless task worktrees, deletes the SQLite task row, and emits `WorkspaceChanged`.
 
 ### `POST /api/v1/tasks/:task_id/pow`
 Submits Proof-of-Work (`PowEvidence`). On Track-2 headless tasks this stores supplemental metadata without bypassing Daemon **Ratchets**; on Track-1 resident Bot tasks it transitions `in_progress -> ratcheting`.
@@ -256,7 +268,7 @@ Lists append-only `CapabilityVersionRecord` snapshots.
 Body: `{ "layer": "global", "project_id": null, "target_version": 1 }` — appends a new snapshot `@v(N+1)` restoring `@vK`.
 
 ### `POST /api/v1/capabilities/skills/import`
-Body: `{ "src_dir": "/path/to/skill", "layer": "global", "project_id": null }` — symlink-safe external `SKILL.md` package import returning `ImportedSkillReport` (with `scripts_tree_sha256`; scripts default to `untrusted`).
+Body: `{ "src_dir": "/path/to/skill_or_pack", "layer": "global", "project_id": null }` — symlink-safe external `SKILL.md` package OR multi-skill parent pack import (e.g. `3rd/matt`, skipping hidden `.` dirs). Returns `ImportedSkillReport` (`asset`, `scripts_tree_sha256`, `imported_ids`, `batch`, `batch_script_hashes`; scripts default to `untrusted`). Missing or empty directories return `400 invalid_skill_dir`.
 
 ### `POST /api/v1/capabilities/skills/:id/trust`
 Body: `{ "layer": "global", "project_id": null, "trusted": true }` — Human gate trusting or revoking the current `scripts_tree_sha256`.

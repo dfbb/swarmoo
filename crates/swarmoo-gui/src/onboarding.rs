@@ -3,12 +3,131 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, Color32, RichText};
 use swarmoo_core::{BindingScope, JrpgTheme, Locale, ProjectSpec, SafetyMode, i18n};
 
-use crate::controller::{FocusTarget, GuiController, NavTab, infer_project_name_from_path};
+use crate::controller::{
+    FocusTarget, GuiController, NavTab, infer_project_name_from_path, natural_sort_key,
+};
 use crate::theme::{
     ACCENT, BG_SURFACE, BORDER_SUBTLE, DANGER, SKY, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, WARNING, badge, card_frame, confirm_danger_button, primary_cta,
     segmented_control,
 };
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DroppedImport {
+    pub skill_dirs: Vec<PathBuf>,
+    pub projects: Vec<ProjectSpec>,
+}
+
+fn has_direct_skill_child(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                return false;
+            }
+            let p = entry.path();
+            p.is_dir() && p.join("SKILL.md").exists()
+        })
+    })
+}
+
+fn make_project_spec(dir: &Path) -> ProjectSpec {
+    let name = infer_project_name_from_path(&dir.display().to_string());
+    ProjectSpec {
+        id: None,
+        name: if name.is_empty() {
+            "project".into()
+        } else {
+            name
+        },
+        primary_repo_path: dir.to_path_buf(),
+        readonly_repos: vec![],
+        safety_mode: SafetyMode::Tiered,
+        jrpg_theme: JrpgTheme::Office,
+        template_source: None,
+        config_json: None,
+        spawn_admin: false,
+    }
+}
+
+/// Classifies Finder-dropped or multi-selected folders into skill dirs/packs vs 1..N project repos.
+pub fn classify_dropped_paths(paths: &[PathBuf]) -> DroppedImport {
+    let mut out = DroppedImport::default();
+    for path in paths {
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join("SKILL.md").exists() || has_direct_skill_child(path) {
+            out.skill_dirs.push(path.clone());
+            continue;
+        }
+        if path.join(".git").exists() {
+            out.projects.push(make_project_spec(path));
+            continue;
+        }
+        let has_single_repo_marker = [
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            "Makefile",
+            "src",
+            "crates",
+        ]
+        .iter()
+        .any(|m| path.join(m).exists());
+        let mut child_dirs: Vec<PathBuf> = std::fs::read_dir(path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name();
+                if n.to_string_lossy().starts_with('.') {
+                    return None;
+                }
+                let p = e.path();
+                p.is_dir().then_some(p)
+            })
+            .collect();
+        child_dirs.sort_by_key(|p| natural_sort_key(&p.file_name().unwrap_or_default().to_string_lossy()));
+        let has_git_child = child_dirs.iter().any(|c| c.join(".git").exists());
+        if has_git_child || (!has_single_repo_marker && child_dirs.len() >= 2) {
+            for child in child_dirs {
+                out.projects.push(make_project_spec(&child));
+            }
+        } else {
+            out.projects.push(make_project_spec(path));
+        }
+    }
+    out
+}
+
+pub fn handle_dropped_paths(ctrl: &mut GuiController, paths: &[PathBuf]) {
+    let classified = classify_dropped_paths(paths);
+    if !classified.skill_dirs.is_empty() {
+        let layer = if ctrl.drafts.cap_selected_layer == swarmoo_core::AssetLayer::Project
+            && ctrl.active_project().is_some()
+        {
+            swarmoo_core::AssetLayer::Project
+        } else {
+            swarmoo_core::AssetLayer::Global
+        };
+        for dir in classified.skill_dirs {
+            ctrl.import_skill_dir(dir, layer);
+        }
+        ctrl.open_capabilities();
+    }
+    if !classified.projects.is_empty() {
+        if classified.projects.len() == 1 {
+            ctrl.navigate_after_project_create = Some(NavTab::Kanban);
+            ctrl.upsert_project(classified.projects[0].clone());
+        } else {
+            ctrl.batch_upsert_projects(classified.projects);
+            ctrl.on_tab_selected(NavTab::Kanban);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathStatus {
@@ -65,7 +184,26 @@ pub fn render_welcome_launchpad(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                 // Main single-step onboarding card.
                 render_create_project_card(ctrl, ui, true);
 
-                ui.add_space(20.0);
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    let is_zh = loc == Locale::Zh;
+                    if ui.button(i18n::t(loc, "projects.batch_import")).clicked()
+                        && let Some(dirs) = rfd::FileDialog::new().pick_folders()
+                    {
+                        handle_dropped_paths(ctrl, &dirs);
+                    }
+                    ui.label(
+                        RichText::new(if is_zh {
+                            "支持拖拽项目目录、工作区文件夹或 SKILL.md 技能包到窗口"
+                        } else {
+                            "Tip: drag & drop project repos, a workspace folder, or SKILL.md packs onto the window"
+                        })
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(16.0);
 
                 // 3-pillar mental model overview (concise, zero jargon).
                 ui.columns(3, |cols| {
@@ -117,11 +255,38 @@ pub fn render_projects_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
     }
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading(i18n::t(loc, "nav.projects"));
             badge(ui, format!("{}", projects.len()), ACCENT);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(i18n::t(loc, "projects.batch_import")).clicked()
+                    && let Some(dirs) = rfd::FileDialog::new().pick_folders()
+                {
+                    handle_dropped_paths(ctrl, &dirs);
+                }
+                let toggle_lbl = if ctrl.show_new_project_form {
+                    format!("− {}", i18n::t(loc, "projects.new"))
+                } else {
+                    format!("+ {}", i18n::t(loc, "projects.new"))
+                };
+                if ui
+                    .add(crate::theme::accent_button(toggle_lbl))
+                    .clicked()
+                {
+                    ctrl.show_new_project_form = !ctrl.show_new_project_form;
+                    if ctrl.show_new_project_form {
+                        ctrl.focus_next = Some(FocusTarget::ProjectRepoPath);
+                    }
+                }
+            });
         });
         ui.add_space(8.0);
+
+        // Pinned at TOP so + New Project is NEVER buried below 10+ project cards!
+        if ctrl.show_new_project_form {
+            render_create_project_card(ctrl, ui, false);
+            ui.add_space(10.0);
+        }
 
         for proj in projects {
             let selected = ctrl.selected_project_id.as_deref() == Some(proj.id.as_str());
@@ -208,8 +373,9 @@ pub fn render_projects_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
             ui.add_space(6.0);
         }
 
-        ui.add_space(10.0);
-        render_create_project_card(ctrl, ui, false);
+        if !ctrl.show_new_project_form {
+            ui.add_space(6.0);
+        }
 
         if let Some(pid) = ctrl.active_project().map(|p| p.id.clone()) {
             ui.add_space(12.0);
@@ -499,6 +665,7 @@ fn render_create_project_card(ctrl: &mut GuiController, ui: &mut egui::Ui, is_we
                 ctrl.drafts.proj_repo.clear();
                 ctrl.drafts.proj_spawn_admin = false;
                 ctrl.proj_name_manually_edited = false;
+                ctrl.show_new_project_form = false;
                 ctrl.navigate_after_project_create = Some(if spawn_admin {
                     NavTab::Bots
                 } else {
