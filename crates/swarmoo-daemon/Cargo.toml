@@ -42,6 +42,9 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 dirs.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 rcgen.workspace = true

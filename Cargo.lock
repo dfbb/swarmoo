@@ -4301,6 +4301,7 @@ dependencies = [
  "toml_edit 0.22.27",
  "tracing",
  "uuid",
+ "windows 0.61.3",
 ]
 
 [[package]]

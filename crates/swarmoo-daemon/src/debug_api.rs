@@ -808,7 +808,13 @@ async fn handle_request(
                 spec_key: input.spec_key,
                 race_engines: input.race_engines,
                 assignee_bot_id: input.assignee_bot_id,
-                actor_id: input.actor_id,
+                actor_id: input.actor_id.map(|raw| {
+                    if raw.trim().eq_ignore_ascii_case("human") {
+                        "untrusted-http-actor".into()
+                    } else {
+                        raw
+                    }
+                }),
                 branch: input.branch,
                 status: input.status,
             };

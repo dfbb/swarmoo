@@ -1721,9 +1721,9 @@ async fn dispatch_pending_task(
             BotRole::Worker,
         ) {
             Ok(b) => b,
-            Err(e) => {
-                release_task_lease(core, &task.id).await;
-                return Err(e);
+            Err((code, msg)) => {
+                escalate_spawn_failure(core, &task, &code, &msg).await;
+                return Err((code, msg));
             }
         };
         if let Err((code, msg)) = apply_effective_lane(core, &project, &mut task, &bundle) {
@@ -1755,20 +1755,20 @@ async fn dispatch_pending_task(
         core.emit_event(IpcEvent::TaskUpdated(task.clone()));
 
         let prompt = format_implementer_prompt(&task, None);
-        spawn_worker_run(
+        if let Err((code, msg)) = spawn_worker_run(
             core,
             &project,
             &task,
             &bundle,
             SpawnRunParams {
-                run_id: run_a_id,
+                run_id: run_a_id.clone(),
                 parent_run_id: None,
                 attempt: 1,
                 role: WorkerRunRole::RaceCandidateA,
                 engine: eng_a,
                 model: model_a,
                 effort: effort_a,
-                worktree_path: wt_a,
+                worktree_path: wt_a.clone(),
                 branch: Some(br_a),
                 extra_read_dirs: Vec::new(),
                 resume_session_id: None,
@@ -1777,8 +1777,14 @@ async fn dispatch_pending_task(
                 now,
             },
         )
-        .await?;
-        spawn_worker_run(
+        .await
+        {
+            let _ = core.worktrees.teardown(&project.primary_repo_path, &wt_a, true);
+            let _ = core.worktrees.teardown(&project.primary_repo_path, &wt_b, true);
+            escalate_spawn_failure(core, &task, "worker_spawn_failed", &msg).await;
+            return Err((code, msg));
+        }
+        if let Err((code, msg)) = spawn_worker_run(
             core,
             &project,
             &task,
@@ -1791,7 +1797,7 @@ async fn dispatch_pending_task(
                 engine: eng_b,
                 model: model_b,
                 effort: effort_b,
-                worktree_path: wt_b,
+                worktree_path: wt_b.clone(),
                 branch: Some(br_b),
                 extra_read_dirs: Vec::new(),
                 resume_session_id: None,
@@ -1800,7 +1806,16 @@ async fn dispatch_pending_task(
                 now,
             },
         )
-        .await?;
+        .await
+        {
+            if let Some(cancel_flag) = core.scheduler.active_cancels.lock().remove(&run_a_id) {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let _ = core.worktrees.teardown(&project.primary_repo_path, &wt_a, true);
+            let _ = core.worktrees.teardown(&project.primary_repo_path, &wt_b, true);
+            escalate_spawn_failure(core, &task, "worker_spawn_failed", &msg).await;
+            return Err((code, msg));
+        }
         return Ok(());
     }
 
@@ -1833,9 +1848,9 @@ async fn dispatch_pending_task(
         BotRole::Worker,
     ) {
         Ok(b) => b,
-        Err(e) => {
-            release_task_lease(core, &task.id).await;
-            return Err(e);
+        Err((code, msg)) => {
+            escalate_spawn_failure(core, &task, &code, &msg).await;
+            return Err((code, msg));
         }
     };
     if let Err((code, msg)) = apply_effective_lane(core, &project, &mut task, &bundle) {
@@ -1866,7 +1881,8 @@ async fn dispatch_pending_task(
     core.emit_event(IpcEvent::TaskUpdated(task.clone()));
 
     let prompt = format_implementer_prompt(&task, None);
-    spawn_worker_run(
+    let wt_for_cleanup = worktree_path.clone();
+    if let Err((code, msg)) = spawn_worker_run(
         core,
         &project,
         &task,
@@ -1889,6 +1905,16 @@ async fn dispatch_pending_task(
         },
     )
     .await
+    {
+        if wt_for_cleanup != project.primary_repo_path {
+            let _ = core
+                .worktrees
+                .teardown(&project.primary_repo_path, &wt_for_cleanup, true);
+        }
+        escalate_spawn_failure(core, &task, "worker_spawn_failed", &msg).await;
+        return Err((code, msg));
+    }
+    Ok(())
 }
 
 fn allocate_task_worktree(

@@ -1502,7 +1502,12 @@ async fn dispatch_task(paths: &SwarmooPaths, action: TaskAction) -> Result<i32> 
                     spec_key,
                     race_engines: parsed_race_engines,
                     assignee_bot_id: assignee,
-                    actor_id: env_run_id().or(ctx.bot_id),
+                    actor_id: env_run_id().or(ctx.bot_id).or_else(|| {
+                        std::env::var("SWARMOO_BUNDLE_HASH")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|_| "worker-untrusted".into())
+                    }),
                     branch,
                     status: status_enum,
                 }),

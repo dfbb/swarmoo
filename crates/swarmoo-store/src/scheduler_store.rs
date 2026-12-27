@@ -496,14 +496,6 @@ pub(crate) fn reconcile_crashed_runs_and_leases(
     )?;
 
     {
-        let mut stmt = tx.prepare("SELECT task_id FROM scope_leases")?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            task_ids.insert(row?);
-        }
-    }
-    let released_leases = tx.execute("DELETE FROM scope_leases", [])?;
-
-    {
         let mut stmt = tx.prepare(
             "SELECT id FROM blackboard_tasks
              WHERE status IN ('in_progress', 'ratcheting', 'reviewing', 'race_judging')",
@@ -523,6 +515,15 @@ pub(crate) fn reconcile_crashed_runs_and_leases(
         )?;
         reset_tasks += changed;
     }
+
+    // Retain leases for tasks still holding scope across ReadyForReview/Rework; release all others.
+    let released_leases = tx.execute(
+        "DELETE FROM scope_leases
+         WHERE task_id NOT IN (
+             SELECT id FROM blackboard_tasks WHERE status IN ('ready_for_review', 'rework')
+         )",
+        [],
+    )?;
 
     Ok(ReconcileReport {
         failed_runs,

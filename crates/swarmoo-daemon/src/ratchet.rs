@@ -16,7 +16,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::lease::{glob_match, normalize_rel_path};
-use crate::worker_runner::{configure_process_group, kill_process_group};
+use crate::worker_runner::{ProcessGroupGuard, configure_process_group, kill_process_group};
 
 pub const MAX_RATCHET_OUTPUT_BYTES: usize = 4 * 1024;
 pub const PROTECTED_SWARMOO_RATCHET_ID: &str = "__protected_swarmoo_dir__";
@@ -75,6 +75,7 @@ impl RatchetRunner for NativeRatchetRunner {
                 }
             };
             let pgid = child.id();
+            let mut job_guard = ProcessGroupGuard::attach(&child);
             let mut stdout = child.stdout.take();
             let mut stderr = child.stderr.take();
 
@@ -110,7 +111,8 @@ impl RatchetRunner for NativeRatchetRunner {
                     };
                 }
                 Err(_) => {
-                    kill_process_group(pgid, &mut child, Duration::from_millis(500)).await;
+                    kill_process_group(pgid, &mut job_guard, &mut child, Duration::from_millis(500))
+                        .await;
                     (-1, true)
                 }
             };
@@ -267,7 +269,20 @@ fn walk_snapshot(
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_dir() {
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path)?;
+            let mut hasher = Sha256::new();
+            hasher.update(b"symlink:");
+            hasher.update(target.to_string_lossy().as_bytes());
+            out.insert(
+                rel,
+                FileFingerprint {
+                    size: target.to_string_lossy().len() as u64,
+                    mtime_ns: 0,
+                    sha256: format!("{:x}", hasher.finalize()),
+                },
+            );
+        } else if meta.file_type().is_dir() {
             walk_snapshot(root, &path, out)?;
         } else if meta.file_type().is_file() {
             let bytes = fs::read(&path)?;
@@ -545,12 +560,66 @@ struct AllowlistFailure {
     result: RatchetResult,
 }
 
+fn find_swarmoo_symlink(worktree_path: &Path) -> Option<String> {
+    let root = worktree_path.join(".swarmoo");
+    let root_meta = match fs::symlink_metadata(&root) {
+        Ok(m) => m,
+        Err(_) => return None,
+    };
+    if root_meta.file_type().is_symlink() {
+        return Some(".swarmoo".into());
+    }
+    if !root_meta.file_type().is_dir() {
+        return None;
+    }
+    fn walk(worktree_path: &Path, dir: &Path) -> Option<String> {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                return Some(
+                    p.strip_prefix(worktree_path)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+            if meta.file_type().is_dir()
+                && let Some(found) = walk(worktree_path, &p)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(worktree_path, &root)
+}
+
 fn verify_tree_allowlist(
     worktree_path: &Path,
     primary_repo: &Path,
     allowlist: &[String],
     pre_snapshot: Option<&FileSnapshot>,
 ) -> Option<AllowlistFailure> {
+    if let Some(sym_rel) = find_swarmoo_symlink(worktree_path) {
+        return Some(AllowlistFailure {
+            ratchet_id: PROTECTED_SWARMOO_RATCHET_ID,
+            result: RatchetResult {
+                ratchet_id: PROTECTED_SWARMOO_RATCHET_ID.to_string(),
+                command: "check_write_allowlist".into(),
+                exit_code: -1,
+                timed_out: false,
+                duration_ms: 0,
+                summary: format!("symlink detected under protected .swarmoo/** path: {sym_rel}"),
+                verified_by_daemon: true,
+            },
+            violations: vec![sym_rel],
+        });
+    }
+
     let changed = match pre_snapshot {
         Some(before) => match FileSnapshot::capture(worktree_path) {
             Ok(after) => before.diff_changed_files(&after),

@@ -67,14 +67,90 @@ pub(crate) fn configure_process_group(cmd: &mut Command) {
     let _ = cmd;
 }
 
-/// Sends `SIGTERM` to the child process group, waits up to `grace`, then escalates to `SIGKILL`.
+/// Cross-platform child process-group/Job Object guard so cancel and timeout reap descendants.
+pub(crate) struct ProcessGroupGuard {
+    #[cfg(windows)]
+    job: Option<isize>,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn attach(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            };
+            use windows::core::PCWSTR;
+
+            let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.ok();
+            if let Some(job_handle) = job {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_cfg = unsafe {
+                    SetInformationJobObject(
+                        job_handle,
+                        JobObjectExtendedLimitInformation,
+                        (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                }
+                .is_ok();
+                if ok_cfg
+                    && let Some(raw_proc) = child.raw_handle()
+                    && unsafe { AssignProcessToJobObject(job_handle, HANDLE(raw_proc)) }.is_ok()
+                {
+                    return Self {
+                        job: Some(job_handle.0 as isize),
+                    };
+                }
+                unsafe {
+                    let _ = CloseHandle(job_handle);
+                }
+            }
+            Self { job: None }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn terminate(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        if let Some(raw) = self.job.take() {
+            let h = HANDLE(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = TerminateJobObject(h, 1);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// Sends `SIGTERM` to the child process group (or terminates the Windows Job Object), waits up to
+/// `grace`, then escalates to `SIGKILL`.
 pub(crate) async fn kill_process_group(
     pgid: Option<u32>,
+    job_guard: &mut ProcessGroupGuard,
     child: &mut Child,
     grace: Duration,
 ) -> Option<i32> {
     #[cfg(unix)]
     {
+        let _ = job_guard;
         if let Some(id) = pgid {
             let pgrp = -(id as i32);
             // Signal the entire group created by `setpgid(0, 0)`.
@@ -108,9 +184,19 @@ pub(crate) async fn kill_process_group(
             _ => None,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = (pgid, grace);
+        job_guard.terminate();
+        let _ = child.kill().await;
+        match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+            Ok(Ok(status)) => status.code(),
+            _ => None,
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = (pgid, job_guard, grace);
         let _ = child.kill().await;
         match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
             Ok(Ok(status)) => status.code(),
@@ -140,6 +226,7 @@ enum StreamLine {
 struct NativeWorkerHandle {
     engine: EngineKind,
     pgid: Option<u32>,
+    job_guard: ProcessGroupGuard,
     child: Child,
     rx: mpsc::Receiver<StreamLine>,
     pending: VecDeque<WorkerStreamEvent>,
@@ -185,8 +272,13 @@ impl WorkerHandle for NativeWorkerHandle {
                 return Ok(());
             }
             self.cancelled = true;
-            let code =
-                kill_process_group(self.pgid, &mut self.child, Duration::from_millis(500)).await;
+            let code = kill_process_group(
+                self.pgid,
+                &mut self.job_guard,
+                &mut self.child,
+                Duration::from_millis(500),
+            )
+            .await;
             if let Some(t) = self.stdout_task.take() {
                 t.abort();
             }
@@ -256,6 +348,7 @@ impl WorkerBackend for NativeWorkerBackend {
 
             let mut child = cmd.spawn()?;
             let pgid = child.id();
+            let job_guard = ProcessGroupGuard::attach(&child);
             let stdout = child.stdout.take().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "missing worker stdout pipe")
             })?;
@@ -285,6 +378,7 @@ impl WorkerBackend for NativeWorkerBackend {
             Ok(Box::new(NativeWorkerHandle {
                 engine,
                 pgid,
+                job_guard,
                 child,
                 rx,
                 pending: VecDeque::new(),
@@ -320,7 +414,7 @@ pub struct ScriptedWorkerBackend {
 #[derive(Default)]
 struct ScriptedWorkerState {
     by_run_id: BTreeMap<String, ScriptedWorkerRun>,
-    queue: VecDeque<ScriptedWorkerRun>,
+    queue: VecDeque<Result<ScriptedWorkerRun, String>>,
     spawned: Vec<(SpawnedWorkerCall, Arc<AtomicBool>)>,
 }
 
@@ -334,7 +428,11 @@ impl ScriptedWorkerBackend {
     }
 
     pub fn enqueue_run(&self, run: ScriptedWorkerRun) {
-        self.inner.lock().queue.push_back(run);
+        self.inner.lock().queue.push_back(Ok(run));
+    }
+
+    pub fn enqueue_spawn_error(&self, message: impl Into<String>) {
+        self.inner.lock().queue.push_back(Err(message.into()));
     }
 
     pub fn spawned_calls(&self) -> Vec<SpawnedWorkerCall> {
@@ -387,17 +485,24 @@ impl WorkerBackend for ScriptedWorkerBackend {
         plan: WorkerLaunchPlan,
     ) -> WorkerFuture<'_, io::Result<Box<dyn WorkerHandle>>> {
         let mut state = self.inner.lock();
-        let script = state
+        let next = state
             .by_run_id
             .remove(run_id)
+            .map(Ok)
             .or_else(|| state.queue.pop_front())
-            .unwrap_or(ScriptedWorkerRun {
-                events: Vec::new(),
-                exit_status: WorkerExitStatus {
-                    exit_code: Some(0),
-                    cancelled: false,
-                },
+            .unwrap_or_else(|| {
+                Ok(ScriptedWorkerRun {
+                    events: Vec::new(),
+                    exit_status: WorkerExitStatus {
+                        exit_code: Some(0),
+                        cancelled: false,
+                    },
+                })
             });
+        let script = match next {
+            Ok(s) => s,
+            Err(msg) => return Box::pin(async move { Err(io::Error::other(msg)) }),
+        };
         let cancelled = Arc::new(AtomicBool::new(false));
         state.spawned.push((
             SpawnedWorkerCall {

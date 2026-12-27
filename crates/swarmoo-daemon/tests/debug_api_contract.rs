@@ -3334,5 +3334,21 @@ async fn cross_project_inbox_and_chat_mentions_route_and_normalize_canonically()
         "unmentioned cross-project post must default-wake destination Admin: {unm_wake_b}"
     );
 
+    // 6. Untrusted actor_id (including spoofed "human") with custom ratchets returns 403.
+    let spoof = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/tasks",
+        None,
+        Some(json!({
+            "project_id": "proj-a",
+            "title": "Spoofed ratchet",
+            "actor_id": "human",
+            "ratchets": [{ "id": "r1", "command": "true", "args": [], "timeout_secs": 10 }]
+        })),
+    )
+    .await;
+    assert_eq!(spoof.status, StatusCode::FORBIDDEN, "{}", spoof.text());
+
     harness.shutdown().await;
 }

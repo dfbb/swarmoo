@@ -831,7 +831,12 @@ fn plan_tool_call(tool: &str, args: Value, ctx: &McpContext) -> Result<PlannedCa
                 spec_key: a.spec_key,
                 race_engines: a.race_engines.unwrap_or_default(),
                 assignee_bot_id: a.assignee_bot_id,
-                actor_id: ctx.run_id.clone().or_else(|| rc.bot_id.clone()),
+                actor_id: Some(
+                    ctx.run_id
+                        .clone()
+                        .or_else(|| rc.bot_id.clone())
+                        .unwrap_or_else(|| "mcp-untrusted".into()),
+                ),
                 branch: a.branch,
                 status: a.status,
             })))

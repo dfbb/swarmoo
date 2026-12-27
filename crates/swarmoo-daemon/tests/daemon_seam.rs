@@ -2814,3 +2814,89 @@ async fn race_winner_with_blocker_reworks_and_lands_after_round2_approval() {
     );
     assert!(!wt_a.exists(), "winner worktree must be torn down after Done");
 }
+
+#[tokio::test]
+async fn dispatch_spawn_failure_escalates_and_releases_lease_and_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    h.workers().enqueue_spawn_error("simulated binary ENOENT");
+    let mut spec = empty_task_spec(project_id.clone(), Some("t-spawn-fail"), "Broken spawn");
+    spec.lane = RiskLane::Fast;
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    h.tick().await;
+    let task = h.core().store().get_task("t-spawn-fail").unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Escalated);
+    assert!(task.active_run_ids.is_empty());
+    assert!(
+        h.core()
+            .store()
+            .get_scope_lease_by_task("t-spawn-fail")
+            .unwrap()
+            .is_none(),
+        "failed initial dispatch must release ScopeLease"
+    );
+    let wt_dir = tmp
+        .path()
+        .join("home")
+        .join("worktrees")
+        .join(&project_id)
+        .join("t-spawn-fail");
+    assert!(!wt_dir.exists(), "failed initial dispatch must tear down ephemeral worktree");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_under_protected_swarmoo_dir_fails_ratchet_audit() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("ratchets.yaml"), "ratchets: []\n").unwrap();
+
+    let repo = tmp.path().join("non-git-proj");
+    std::fs::create_dir_all(&repo).unwrap();
+    symlink(&outside, repo.join(".swarmoo")).unwrap();
+
+    let h = DaemonHarness::start(tmp.path().join("home")).await;
+    let project_id = upsert_default_project(&h, &repo, SafetyMode::Tiered).await;
+
+    h.workers().enqueue_run(ScriptedWorkerRun {
+        events: vec![WorkerStreamEvent::TurnCompleted {
+            is_error: false,
+            summary: "done".into(),
+        }],
+        exit_status: WorkerExitStatus {
+            exit_code: Some(0),
+            cancelled: false,
+        },
+    });
+    let mut spec = empty_task_spec(project_id.clone(), Some("t-sym"), "Symlink check");
+    spec.lane = RiskLane::Fast;
+    let _ = h.request(IpcRequest::TaskUpsert(spec)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        h.tick().await;
+        if h.core().store().get_task("t-sym").unwrap().unwrap().status == TaskStatus::Escalated {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let inbox = h
+        .core()
+        .store()
+        .list_user_inbox(Some(&project_id), Some(InboxStatus::Pending))
+        .unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|i| i.payload_json.contains(".swarmoo") || i.payload_json.contains("symlink")),
+        "expected protected .swarmoo symlink blocker in inbox: {inbox:?}"
+    );
+}

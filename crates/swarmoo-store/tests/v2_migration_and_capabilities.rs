@@ -370,4 +370,48 @@ async fn worker_runs_scope_leases_filtered_tasks_and_crash_reconciliation() {
     assert_eq!(store.get_task("t-rev").unwrap().unwrap().status, TaskStatus::Pending);
     assert_eq!(store.get_task("t-done").unwrap().unwrap().status, TaskStatus::Done);
     assert_eq!(store.get_task("t-blk").unwrap().unwrap().status, TaskStatus::Blocked);
+
+    // ReadyForReview and Rework tasks MUST retain both status and scope_leases across restart.
+    let mut t_ready = store.get_task("t-run").unwrap().unwrap();
+    t_ready.id = "t-ready".into();
+    t_ready.status = TaskStatus::ReadyForReview;
+    store.upsert_task(t_ready).await.unwrap();
+
+    let mut t_rework = store.get_task("t-run").unwrap().unwrap();
+    t_rework.id = "t-rework".into();
+    t_rework.status = TaskStatus::Rework;
+    store.upsert_task(t_rework).await.unwrap();
+
+    store
+        .acquire_scope_lease(ScopeLeaseRecord {
+            lease_id: "lease-ready".into(),
+            project_id: "p1".into(),
+            task_id: "t-ready".into(),
+            holder_run_id: "run-done".into(),
+            scope: "ready-scope".into(),
+            write_allowlist: vec!["src/a.rs".into()],
+            acquired_at: 200,
+        })
+        .await
+        .unwrap();
+    store
+        .acquire_scope_lease(ScopeLeaseRecord {
+            lease_id: "lease-rework".into(),
+            project_id: "p1".into(),
+            task_id: "t-rework".into(),
+            holder_run_id: "run-done".into(),
+            scope: "rework-scope".into(),
+            write_allowlist: vec!["src/b.rs".into()],
+            acquired_at: 201,
+        })
+        .await
+        .unwrap();
+
+    let report2 = store.reconcile_crashed_runs_and_leases(1000).await.unwrap();
+    assert_eq!(report2.released_leases, 0);
+    assert_eq!(report2.reset_tasks, 0);
+    assert_eq!(store.get_task("t-ready").unwrap().unwrap().status, TaskStatus::ReadyForReview);
+    assert_eq!(store.get_task("t-rework").unwrap().unwrap().status, TaskStatus::Rework);
+    assert!(store.get_scope_lease_by_task("t-ready").unwrap().is_some());
+    assert!(store.get_scope_lease_by_task("t-rework").unwrap().is_some());
 }

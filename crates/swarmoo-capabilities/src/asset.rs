@@ -282,7 +282,22 @@ pub fn parse_scenario_yaml(
 }
 
 pub fn load_project_ratchets(project_repo: &Path) -> Result<Vec<RatchetSpec>, CapabilityError> {
-    let path = project_repo.join(".swarmoo").join("ratchets.yaml");
+    let swarmoo_dir = project_repo.join(".swarmoo");
+    if let Ok(meta) = fs::symlink_metadata(&swarmoo_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CapabilityError::InvalidScenario(
+            ".swarmoo directory must not be a symlink".into(),
+        ));
+    }
+    let path = swarmoo_dir.join("ratchets.yaml");
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CapabilityError::InvalidScenario(
+            ".swarmoo/ratchets.yaml must not be a symlink".into(),
+        ));
+    }
     let raw = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
