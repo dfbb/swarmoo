@@ -741,13 +741,22 @@ async fn handle_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            let merged_note = match (
+                input.choice.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                input.note.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(c), Some(n)) => Some(format!("choice: {c} — {n}")),
+                (Some(c), None) => Some(format!("choice: {c}")),
+                (None, Some(n)) => Some(n.to_string()),
+                (None, None) => None,
+            };
             ipc_to_http(
                 state
                     .core
                     .handle_request(IpcRequest::InboxResolve {
                         item_id: percent_decode(item_id),
                         approved: input.approved,
-                        note: input.note,
+                        note: merged_note,
                     })
                     .await,
             )
@@ -1857,7 +1866,7 @@ struct ChatPostInput {
     project_id: String,
     #[serde(default = "default_main_channel")]
     channel_id: String,
-    #[serde(default = "default_human_sender")]
+    #[serde(default = "default_human_sender", alias = "sender_bot_id", alias = "sender")]
     sender_id: String,
     content: String,
 }
@@ -1873,6 +1882,8 @@ fn default_human_sender() -> String {
 #[derive(Deserialize)]
 struct ResolveInboxInput {
     approved: bool,
+    #[serde(default)]
+    choice: Option<String>,
     #[serde(default)]
     note: Option<String>,
 }

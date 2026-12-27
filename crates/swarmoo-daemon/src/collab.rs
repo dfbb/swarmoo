@@ -411,7 +411,7 @@ pub(crate) async fn resolve_inbox(
     core: &Arc<DaemonCore>,
     item_id: &str,
     approved: bool,
-    _note: Option<String>,
+    note: Option<String>,
 ) -> Result<InboxItem, (String, String)> {
     let was_pending = matches!(
         core.store.get_inbox_item(item_id).ok().flatten(),
@@ -424,7 +424,7 @@ pub(crate) async fn resolve_inbox(
     };
     let resolved = core
         .store
-        .resolve_inbox_item(item_id, status)
+        .resolve_inbox_item_with_note(item_id, status, note)
         .await
         .map_err(err_store)?;
     let had_shim_waiter = if let Some(tx) = core.pending_approvals.lock().remove(item_id) {

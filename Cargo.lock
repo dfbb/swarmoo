@@ -4317,6 +4317,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "serde_yaml",
  "swarmoo-core",
  "swarmoo-vt",
  "tempfile",

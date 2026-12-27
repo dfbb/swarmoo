@@ -291,9 +291,18 @@ impl SwarmooStore {
     }
 
     pub async fn resolve_inbox_item(&self, id: &str, status: InboxStatus) -> Result<InboxItem> {
+        self.resolve_inbox_item_with_note(id, status, None).await
+    }
+
+    pub async fn resolve_inbox_item_with_note(
+        &self,
+        id: &str,
+        status: InboxStatus,
+        note: Option<String>,
+    ) -> Result<InboxItem> {
         let id = id.to_owned();
         self.writer
-            .write(move |tx| writer::resolve_inbox_item(tx, &id, status))
+            .write(move |tx| writer::resolve_inbox_item_with_note(tx, &id, status, note.as_deref()))
             .await
     }
 

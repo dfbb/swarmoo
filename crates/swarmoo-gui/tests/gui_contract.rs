@@ -1255,3 +1255,167 @@ fn quick_spawn_bot_inherits_project_safety_mode_and_enables_mcp() {
     assert_eq!(spawn.safety_mode, None);
     assert!(spawn.mcp_enabled);
 }
+
+#[test]
+fn ux_helpers_infer_project_name_natural_sort_inbox_cards_and_scopes() {
+    use swarmoo_core::BindingScope;
+    use swarmoo_gui::capabilities_view::format_binding_scope;
+    use swarmoo_gui::controller::{infer_project_name_from_path, natural_sort_key};
+    use swarmoo_gui::inbox_view::parse_inbox_card;
+    use swarmoo_gui::palette::{build_palette_entries, filter_palette_entries};
+
+    // 1. Auto-infer project name from typed/pasted repo paths.
+    assert_eq!(infer_project_name_from_path("/Users/dfbb/Sites/project-1/"), "project-1");
+    assert_eq!(infer_project_name_from_path("  /tmp/my-app  "), "my-app");
+    assert_eq!(infer_project_name_from_path(""), "");
+
+    // 2. Natural numeric project ordering (project-2 before project-10).
+    let mut names = vec!["project-10", "project-2", "project-1", "project-9"];
+    names.sort_by_key(|s| natural_sort_key(s));
+    assert_eq!(names, vec!["project-1", "project-2", "project-9", "project-10"]);
+
+    // 3. Human-readable Inbox card parsing (Decision options, Blocker UUID -> task title, Approval command).
+    let mut ctrl = GuiController::new();
+    let proj = Project {
+        id: "proj-1".into(),
+        name: "project-1".into(),
+        primary_repo_path: PathBuf::from("/tmp/project-1"),
+        readonly_repos: vec![],
+        safety_mode: SafetyMode::Tiered,
+        jrpg_theme: JrpgTheme::Office,
+        template_source: None,
+        config_json: "{}".into(),
+    };
+    let task = BlackboardTask {
+        id: "task-abc123".into(),
+        project_id: "proj-1".into(),
+        swarm_id: None,
+        title: "Security audit".into(),
+        description: String::new(),
+        deps: vec![],
+        lane: RiskLane::Full,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
+        assignee_bot_id: None,
+        branch: None,
+        status: TaskStatus::Blocked,
+        pow_status: None,
+        pow_evidence_json: None,
+        review_rounds: 0,
+        ratchet_attempts: 0,
+        review_reports: vec![],
+    };
+    ctrl.snapshot.projects = vec![proj.clone()];
+    ctrl.snapshot.tasks = vec![task.clone()];
+    ctrl.selected_project_id = Some("proj-1".into());
+
+    let decision_item = InboxItem {
+        id: "inb-dec".into(),
+        project_id: Some("proj-1".into()),
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Decision,
+        priority: 1,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"question":"Use snake_case?","options":["snake_case","camelCase"],"bot":"Cody"}"#.into(),
+        pow_evidence_json: None,
+        created_at: 10,
+    };
+    let parsed_dec = parse_inbox_card(&decision_item, &ctrl.snapshot.projects, &[], &ctrl.snapshot.tasks);
+    assert_eq!(parsed_dec.headline, "Use snake_case?");
+    assert_eq!(parsed_dec.decision_options, vec!["snake_case", "camelCase"]);
+    assert_eq!(parsed_dec.project_name.as_deref(), Some("project-1"));
+    assert_eq!(parsed_dec.bot_label.as_deref(), Some("Cody"));
+
+    let blocker_item = InboxItem {
+        id: "inb-blk".into(),
+        project_id: Some("proj-1".into()),
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Blocker,
+        priority: 1,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"task_id":"task-abc123","run_id":"run-999","blocker":"Missing exit code"}"#.into(),
+        pow_evidence_json: None,
+        created_at: 11,
+    };
+    let parsed_blk = parse_inbox_card(&blocker_item, &ctrl.snapshot.projects, &[], &ctrl.snapshot.tasks);
+    assert_eq!(parsed_blk.headline, "Missing exit code");
+    assert_eq!(
+        parsed_blk.task_ref,
+        Some(("task-abc123".into(), "Security audit".into()))
+    );
+
+    // 4. Human-readable BindingScope (zero raw Rust Debug UUIDs).
+    let scope_txt = format_binding_scope(&ctrl, &BindingScope::Project("proj-1".into()));
+    assert_eq!(scope_txt, "Project: project-1");
+    assert!(!scope_txt.contains("proj-1"));
+
+    // 5. Command palette fuzzy filtering includes navigation, actions, projects, and tasks.
+    let entries = build_palette_entries(&ctrl);
+    assert!(!filter_palette_entries(&entries, "security").is_empty());
+    assert!(!filter_palette_entries(&entries, "capabilities").is_empty());
+
+    // 6. Full-lane auto-spec keys support Unicode titles and never collide with existing Blackboard keys.
+    use swarmoo_gui::tasks_view::{slugify_spec_key, unique_auto_spec_key};
+    assert_eq!(slugify_spec_key(""), None);
+    assert_eq!(slugify_spec_key("修复认证漏洞").as_deref(), Some("spec/修复认证漏洞"));
+    assert_eq!(
+        unique_auto_spec_key("修复认证漏洞", &["spec/修复认证漏洞"]),
+        "spec/修复认证漏洞-2"
+    );
+    assert_eq!(
+        unique_auto_spec_key("!!!", &["spec/task", "spec/task-2"]),
+        "spec/task-3"
+    );
+
+    // 7. Localized Chinese Inbox card headlines eliminate hardcoded English leaks.
+    use swarmoo_gui::inbox_view::parse_inbox_card_localized;
+    let approval_item = InboxItem {
+        id: "inb-app".into(),
+        project_id: Some("proj-1".into()),
+        scope: InboxScope::User,
+        target_bot_id: None,
+        category: InboxCategory::Approval,
+        priority: 1,
+        status: InboxStatus::Pending,
+        payload_json: r#"{"command":"git push origin main"}"#.into(),
+        pow_evidence_json: None,
+        created_at: 12,
+    };
+    let zh_app = parse_inbox_card_localized(
+        Locale::Zh,
+        &approval_item,
+        &ctrl.snapshot.projects,
+        &[],
+        &ctrl.snapshot.tasks,
+    );
+    assert_eq!(zh_app.headline, "审批命令: git push origin main");
+
+    // 8. + New Scenario template uses valid display_name field and list_capabilities fetches unfiltered skills.
+    ctrl.capabilities_subtab = CapabilitiesSubTab::Scenarios;
+    ctrl.start_new_capability_draft();
+    assert!(ctrl.drafts.cap_editor_content.contains("display_name:"));
+    assert!(!ctrl.drafts.cap_editor_content.contains("\nname:"));
+    let _ = ctrl.drain_requests();
+    ctrl.list_capabilities();
+    let reqs = ctrl.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::CapabilityList {
+            kind: None,
+            query: None,
+            ..
+        }
+    )));
+}

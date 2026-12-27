@@ -132,7 +132,7 @@ Waits for `state_in`, `contains_text`, `not_contains_text`, or `chat_after_id` u
 Lists chat messages in chronological order.
 
 ### `POST /api/v1/chat`
-Body: `{ "project_id": "...", "channel_id": "main", "sender_id": "human", "content": "..." }`
+Body: `{ "project_id": "...", "channel_id": "main", "sender_id": "human", "content": "..." }` (also accepts `"sender_bot_id"` / `"sender"` as aliases for `"sender_id"`).
 
 Supports local `@all`, `@BotNickname`, and cross-project `@<project>:<bot>` wakeup routing.
 
@@ -147,7 +147,7 @@ Lists Inbox items (`scope` defaults to `"user"`).
 Creates a new Inbox item (`InboxNew` JSON).
 
 ### `POST /api/v1/inbox/:item_id/resolve`
-Body: `{ "approved": true, "note": "Approved" }`
+Body: `{ "approved": true, "choice": "snake_case", "note": "Approved" }` (`choice` and `note` are optional; when provided, they are merged as `choice: <value>` / `choice: <value> — <note>` and persisted into the resolved item's `payload_json.resolution_note`).
 
 ---
 

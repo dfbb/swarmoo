@@ -3350,5 +3350,87 @@ async fn cross_project_inbox_and_chat_mentions_route_and_normalize_canonically()
     .await;
     assert_eq!(spoof.status, StatusCode::FORBIDDEN, "{}", spoof.text());
 
+    // 7. ChatPost accepts sender_bot_id alias and InboxResolve merges structured `choice` into note.
+    let daemon_chat = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/chat",
+        None,
+        Some(json!({
+            "project_id": "proj-a",
+            "channel_id": "main",
+            "sender_bot_id": "daemon",
+            "content": "Structured system notice"
+        })),
+    )
+    .await;
+    assert_eq!(daemon_chat.status, StatusCode::OK, "{}", daemon_chat.text());
+    assert_eq!(daemon_chat.json()["sender_bot_id"], "daemon");
+
+    let dec_inb = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        None,
+        Some(json!({
+            "project_id": "proj-a",
+            "scope": "user",
+            "category": "decision",
+            "priority": 1,
+            "payload_json": r#"{"question":"Pick key case","options":["snake_case","camelCase"]}"#
+        })),
+    )
+    .await;
+    assert_eq!(dec_inb.status, StatusCode::OK, "{}", dec_inb.text());
+    let dec_id = dec_inb.json()["id"].as_str().unwrap().to_string();
+    let dec_res = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{dec_id}/resolve"),
+        None,
+        Some(json!({
+            "approved": true,
+            "choice": "snake_case",
+            "note": "matches Rust serde"
+        })),
+    )
+    .await;
+    assert_eq!(dec_res.status, StatusCode::OK, "{}", dec_res.text());
+    assert_eq!(dec_res.json()["status"], "approved");
+    let resolved_payload: serde_json::Value = serde_json::from_str(
+        dec_res.json()["payload_json"]
+            .as_str()
+            .expect("resolved payload_json string"),
+    )
+    .expect("valid json payload");
+    assert_eq!(
+        resolved_payload["resolution_note"],
+        "choice: snake_case — matches Rust serde"
+    );
+
+    let listed_inbox = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/inbox?scope=user&project_id=proj-a",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(listed_inbox.status, StatusCode::OK, "{}", listed_inbox.text());
+    let persisted = listed_inbox
+        .json()
+        .as_array()
+        .expect("inbox array")
+        .iter()
+        .find(|it| it["id"] == dec_id)
+        .expect("resolved decision item in inbox listing")
+        .clone();
+    let persisted_payload: serde_json::Value =
+        serde_json::from_str(persisted["payload_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        persisted_payload["resolution_note"],
+        "choice: snake_case — matches Rust serde"
+    );
+
     harness.shutdown().await;
 }

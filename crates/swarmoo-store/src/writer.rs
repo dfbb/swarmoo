@@ -535,17 +535,50 @@ pub(crate) fn row_to_inbox_item(r: &Row<'_>) -> rusqlite::Result<Result<InboxIte
     })())
 }
 
-pub(crate) fn resolve_inbox_item(
+pub(crate) fn resolve_inbox_item_with_note(
     tx: &Transaction<'_>,
     id: &str,
     status: swarmoo_core::InboxStatus,
+    note: Option<&str>,
 ) -> Result<InboxItem> {
-    let changed = tx.execute(
-        "UPDATE inbox_items SET status = ?1 WHERE id = ?2",
-        params![enum_to_str(&status)?, id],
-    )?;
-    if changed == 0 {
-        return Err(StoreError::NotFound(format!("inbox:{id}")));
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(note_text) = clean_note {
+        let existing_payload: String = tx
+            .query_row(
+                "SELECT payload_json FROM inbox_items WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound(format!("inbox:{id}")),
+                other => StoreError::Sqlite(other),
+            })?;
+        let merged_payload = match serde_json::from_str::<serde_json::Value>(&existing_payload) {
+            Ok(serde_json::Value::Object(mut obj)) => {
+                obj.insert(
+                    "resolution_note".into(),
+                    serde_json::Value::String(note_text.to_string()),
+                );
+                serde_json::Value::Object(obj).to_string()
+            }
+            _ => serde_json::json!({
+                "raw": existing_payload,
+                "resolution_note": note_text,
+            })
+            .to_string(),
+        };
+        tx.execute(
+            "UPDATE inbox_items SET status = ?1, payload_json = ?2 WHERE id = ?3",
+            params![enum_to_str(&status)?, merged_payload, id],
+        )?;
+    } else {
+        let changed = tx.execute(
+            "UPDATE inbox_items SET status = ?1 WHERE id = ?2",
+            params![enum_to_str(&status)?, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("inbox:{id}")));
+        }
     }
     tx.query_row(
         "SELECT id, scope, target_bot_id, project_id, category, status,

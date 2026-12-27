@@ -107,6 +107,78 @@ pub enum CloseAction {
     StopDaemonAndExit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToastMessage {
+    pub level: ToastLevel,
+    pub text: String,
+    pub created_at_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    ProjectRepoPath,
+    TaskTitle,
+    PaletteInput,
+    ChatInput,
+    BotNickname,
+}
+
+/// Natural alphanumeric comparison key so `project-2` sorts before `project-10`.
+pub fn natural_sort_key(s: &str) -> Vec<(u8, u64, String)> {
+    let mut parts = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            let mut num_str = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    num_str.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let n = num_str.parse::<u64>().unwrap_or(u64::MAX);
+            parts.push((1, n, String::new()));
+        } else {
+            let mut text = String::new();
+            while let Some(&ch) = chars.peek() {
+                if !ch.is_ascii_digit() {
+                    text.extend(ch.to_lowercase());
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            parts.push((0, 0, text));
+        }
+    }
+    parts
+}
+
+/// Derives a clean default project name from a typed or browsed filesystem path.
+pub fn infer_project_name_from_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 #[derive(Debug, Default)]
 pub struct KanbanColumns<'a> {
     pub pending: Vec<&'a BlackboardTask>,
@@ -283,8 +355,24 @@ pub struct GuiController {
     pub last_bb_entry: Option<BlackboardEntry>,
     pub keep_daemon_resident_on_close: bool,
     pub status_banner: Option<String>,
+    pub toast: Option<ToastMessage>,
+    pub now_secs: f64,
     pub connection_status: String,
     pub anim_tick: u64,
+    pub show_palette: bool,
+    pub palette_query: String,
+    pub palette_index: usize,
+    pub show_shortcuts_modal: bool,
+    pub show_quit_confirm: bool,
+    pub confirm_delete_key: Option<String>,
+    pub focus_next: Option<FocusTarget>,
+    pub proj_name_manually_edited: bool,
+    pub navigate_after_project_create: Option<NavTab>,
+    pub per_item_inbox_notes: HashMap<String, String>,
+    pub task_search_query: String,
+    pub chat_channel_query: String,
+    pub cap_editor_dirty: bool,
+    pub inbox_active_project_only: bool,
     pub drafts: FormDrafts,
     pub terminals: HashMap<String, TerminalCanvasState>,
     pub worker_terminals: HashMap<String, TerminalCanvasState>,
@@ -326,8 +414,24 @@ impl GuiController {
             last_bb_entry: None,
             keep_daemon_resident_on_close: true,
             status_banner: None,
+            toast: None,
+            now_secs: 0.0,
             connection_status: "connecting".into(),
             anim_tick: 0,
+            show_palette: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            show_shortcuts_modal: false,
+            show_quit_confirm: false,
+            confirm_delete_key: None,
+            focus_next: Some(FocusTarget::ProjectRepoPath),
+            proj_name_manually_edited: false,
+            navigate_after_project_create: None,
+            per_item_inbox_notes: HashMap::new(),
+            task_search_query: String::new(),
+            chat_channel_query: String::new(),
+            cap_editor_dirty: false,
+            inbox_active_project_only: false,
             drafts: FormDrafts::default(),
             terminals: HashMap::new(),
             worker_terminals: HashMap::new(),
@@ -398,7 +502,7 @@ impl GuiController {
                     .apply_event(&ev);
             }
             IpcEvent::SchedulerNotice { code, message, .. } => {
-                self.status_banner = Some(format!("{code}: {message}"));
+                self.push_toast(ToastLevel::Info, format!("{code}: {message}"));
             }
         }
     }
@@ -443,7 +547,9 @@ impl GuiController {
                         s.raw_markdown.clone(),
                     ),
                     CapabilityAsset::Scenario(sc) => {
-                        let yaml = serde_json::to_string_pretty(sc).unwrap_or_default();
+                        let yaml = serde_yaml::to_string(sc)
+                            .or_else(|_| serde_json::to_string_pretty(sc))
+                            .unwrap_or_default();
                         (CapabilityKind::Scenario, sc.id.clone(), sc.layer, yaml)
                     }
                 };
@@ -454,11 +560,13 @@ impl GuiController {
                 self.drafts.cap_editor_content = content;
                 self.selected_capability = Some(asset);
                 if matches!(request, IpcRequest::CapabilitySave { .. }) {
-                    self.status_banner = Some(format!("Saved {kind:?} '{id}'"));
+                    self.cap_editor_dirty = false;
+                    self.push_toast(ToastLevel::Success, format!("Saved {kind:?} '{id}'"));
                     self.list_capabilities();
                     self.list_capability_versions(kind, id, self.drafts.cap_selected_layer);
                 } else if matches!(request, IpcRequest::CapabilityRollback { .. }) {
-                    self.status_banner = Some(format!("Rolled back {kind:?} '{id}'"));
+                    self.cap_editor_dirty = false;
+                    self.push_toast(ToastLevel::Success, format!("Rolled back {kind:?} '{id}'"));
                     self.list_capabilities();
                     self.list_capability_versions(kind, id, self.drafts.cap_selected_layer);
                 }
@@ -476,7 +584,11 @@ impl GuiController {
                 self.drafts.cap_selected_id = id.clone();
                 self.drafts.cap_editor_content = report.asset.raw_markdown.clone();
                 self.selected_capability = Some(CapabilityAsset::Skill(report.asset));
-                self.status_banner = Some(format!("Imported skill '{id}'{trust_note}"));
+                self.cap_editor_dirty = false;
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Imported skill '{id}'{trust_note}"),
+                );
                 self.list_capabilities();
             }
             IpcResponse::SkillFile {
@@ -491,7 +603,10 @@ impl GuiController {
                 self.capability_bindings = bindings;
             }
             IpcResponse::CapabilityBinding(binding) => {
-                self.status_banner = Some(format!("Saved binding '{}'", binding.id));
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Saved binding '{}'", binding.id),
+                );
                 self.list_capability_bindings();
             }
             IpcResponse::CapabilityPreview(preview) => {
@@ -506,18 +621,28 @@ impl GuiController {
                     .iter()
                     .filter(|r| r.exit_code != 0 || r.timed_out)
                     .count();
-                self.status_banner = Some(format!(
-                    "Ratchets finished: {} passed, {} failed",
-                    results.len().saturating_sub(failed),
-                    failed
-                ));
+                self.push_toast(
+                    if failed > 0 {
+                        ToastLevel::Warning
+                    } else {
+                        ToastLevel::Success
+                    },
+                    format!(
+                        "Ratchets finished: {} passed, {} failed",
+                        results.len().saturating_sub(failed),
+                        failed
+                    ),
+                );
                 self.refresh_snapshot();
             }
             IpcResponse::WorkerRuns(runs) => {
                 self.snapshot.active_runs = runs;
             }
             IpcResponse::WorkerRun(run) => {
-                self.status_banner = Some(format!("Worker run '{}' ({:?})", run.id, run.status));
+                self.push_toast(
+                    ToastLevel::Info,
+                    format!("Worker run '{}' ({:?})", run.id, run.status),
+                );
                 if let Some(existing) = self
                     .snapshot
                     .active_runs
@@ -533,7 +658,7 @@ impl GuiController {
                 self.snapshot.scope_leases = leases;
             }
             IpcResponse::BackupResult { backup } => {
-                self.status_banner = Some(format!("ok: backup={backup}"));
+                self.push_toast(ToastLevel::Success, format!("ok: backup={backup}"));
             }
             IpcResponse::BlackboardEntry(entry) => {
                 if let Some(entry) = entry {
@@ -544,28 +669,43 @@ impl GuiController {
                     let ver = entry.version;
                     self.last_bb_entry = Some(entry);
                     if matches!(request, IpcRequest::BbCasSet { .. }) {
-                        self.status_banner = Some(format!("Saved {ns}/{key} (v{ver})"));
+                        self.push_toast(ToastLevel::Success, format!("Saved {ns}/{key} (v{ver})"));
                         self.list_bb(ns);
                     }
                 } else {
                     self.last_bb_entry = None;
-                    self.status_banner = Some("Key not found in Blackboard".into());
+                    self.push_toast(ToastLevel::Warning, "Key not found in Blackboard");
                 }
             }
             IpcResponse::BlackboardEntries(entries) => {
                 self.bb_entries = entries;
             }
             IpcResponse::SearchHits(hits) => {
-                self.status_banner = Some(format!("Found {} search hit(s)", hits.len()));
+                self.push_toast(
+                    ToastLevel::Info,
+                    format!("Found {} search hit(s)", hits.len()),
+                );
                 self.search_hits = hits;
             }
             IpcResponse::Project(proj) => {
-                self.status_banner = Some(format!("Project '{}' ready", proj.name));
+                let msg = match self.locale {
+                    Locale::Zh => format!("项目「{}」已就绪", proj.name),
+                    Locale::En => format!("Project '{}' ready", proj.name),
+                };
+                self.push_toast(ToastLevel::Success, msg);
                 self.selected_project_id = Some(proj.id.clone());
                 self.selected_bot_id = None;
                 self.drafts.bb_namespace = format!("project:{}", proj.id);
+                if let Some(target_tab) = self.navigate_after_project_create.take() {
+                    self.active_tab = target_tab;
+                    if target_tab == NavTab::Kanban {
+                        self.focus_next = Some(FocusTarget::TaskTitle);
+                    }
+                }
                 self.refresh_snapshot();
                 self.select_chat_channel("main");
+                self.list_capabilities();
+                self.list_capability_bindings();
             }
             IpcResponse::Bot(bot) => {
                 let verb = if matches!(request, IpcRequest::BotRestart { .. }) {
@@ -573,7 +713,10 @@ impl GuiController {
                 } else {
                     "spawned"
                 };
-                self.status_banner = Some(format!("Bot '{}' ({:?}) {verb}", bot.nickname, bot.engine));
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Bot '{}' ({:?}) {verb}", bot.nickname, bot.engine),
+                );
                 self.selected_bot_id = Some(bot.id.clone());
                 self.refresh_snapshot();
                 self.enqueue(IpcRequest::PtyAttach {
@@ -583,11 +726,25 @@ impl GuiController {
                 });
             }
             IpcResponse::InboxItem(item) => {
-                self.status_banner = Some(format!("Inbox item {:?}: {:?}", item.category, item.status));
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!(
+                        "{}: {}",
+                        swarmoo_core::i18n::inbox_category_label(self.locale, item.category),
+                        swarmoo_core::i18n::inbox_status_label(self.locale, item.status)
+                    ),
+                );
                 self.refresh_snapshot();
             }
             IpcResponse::Task(task) => {
-                self.status_banner = Some(format!("Task '{}' ({:?})", task.title, task.status));
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!(
+                        "{} ({})",
+                        task.title,
+                        swarmoo_core::i18n::task_status_label(self.locale, task.status)
+                    ),
+                );
                 self.selected_task_id = Some(task.id.clone());
                 if let Some(existing) = self.snapshot.tasks.iter_mut().find(|t| t.id == task.id) {
                     *existing = task;
@@ -597,36 +754,53 @@ impl GuiController {
                 self.refresh_snapshot();
             }
             IpcResponse::Config(_) => {
-                self.status_banner = Some("Configuration saved".into());
+                let msg = match self.locale {
+                    Locale::Zh => "设置已保存",
+                    Locale::En => "Settings saved",
+                };
+                self.push_toast(ToastLevel::Success, msg);
                 self.refresh_snapshot();
             }
             IpcResponse::RemoteStatus(st) => {
-                self.status_banner = Some(if st.enabled {
-                    format!(
-                        "Remote access enabled ({})",
-                        st.lan_url.as_deref().unwrap_or("listening")
-                    )
-                } else {
-                    "Remote access disabled".into()
-                });
+                self.push_toast(
+                    ToastLevel::Info,
+                    if st.enabled {
+                        format!(
+                            "Remote access enabled ({})",
+                            st.lan_url.as_deref().unwrap_or("listening")
+                        )
+                    } else {
+                        "Remote access disabled".into()
+                    },
+                );
                 self.refresh_snapshot();
             }
             IpcResponse::Quota(q) => {
-                self.status_banner = Some(format!("Quota probed ({} window(s))", q.windows.len()));
+                self.push_toast(
+                    ToastLevel::Info,
+                    format!("Quota probed ({} window(s))", q.windows.len()),
+                );
                 self.refresh_snapshot();
             }
             IpcResponse::Sleepytoken(res) => {
-                self.status_banner = Some(if res.ran {
-                    format!(
-                        "Sleepytoken dispatched: {}",
-                        res.candidate_text.as_deref().unwrap_or("task")
-                    )
-                } else {
-                    format!(
-                        "Sleepytoken skipped: {}",
-                        res.reason.as_deref().unwrap_or("no eligible quota")
-                    )
-                });
+                self.push_toast(
+                    if res.ran {
+                        ToastLevel::Success
+                    } else {
+                        ToastLevel::Info
+                    },
+                    if res.ran {
+                        format!(
+                            "Sleepytoken dispatched: {}",
+                            res.candidate_text.as_deref().unwrap_or("task")
+                        )
+                    } else {
+                        format!(
+                            "Sleepytoken skipped: {}",
+                            res.reason.as_deref().unwrap_or("no eligible quota")
+                        )
+                    },
+                );
                 self.refresh_snapshot();
             }
             IpcResponse::Ack { message } => {
@@ -669,31 +843,42 @@ impl GuiController {
                         | IpcRequest::Ping
                         | IpcRequest::SubscribeEvents
                 ) {
-                    self.status_banner = Some(message);
+                    self.push_toast(ToastLevel::Info, message);
                 }
             }
             IpcResponse::PathResult { path } => {
-                self.status_banner = Some(format!("ok: {}", path.display()));
+                self.push_toast(ToastLevel::Success, format!("ok: {}", path.display()));
             }
             IpcResponse::InboxItems(_) | IpcResponse::Projects(_) | IpcResponse::Bots(_) => {}
             IpcResponse::CasConflict {
                 current_version,
                 current_value_json,
             } => {
-                self.status_banner = Some(format!(
-                    "CAS conflict (version={current_version}): {current_value_json}"
-                ));
+                self.push_toast(
+                    ToastLevel::Error,
+                    format!("CAS conflict (version={current_version}): {current_value_json}"),
+                );
             }
             IpcResponse::ShimVerdict { allow, reason, .. } => {
-                self.status_banner = Some(format!("shim allow={allow}: {reason:?}"));
+                self.push_toast(
+                    if allow {
+                        ToastLevel::Info
+                    } else {
+                        ToastLevel::Warning
+                    },
+                    format!("shim allow={allow}: {reason:?}"),
+                );
             }
             IpcResponse::Error { code, message } => {
-                self.status_banner = Some(format!("{code}: {message}"));
+                self.push_toast(ToastLevel::Error, format!("{code}: {message}"));
             }
         }
     }
 
-    pub fn apply_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+    pub fn apply_snapshot(&mut self, mut snapshot: WorkspaceSnapshot) {
+        snapshot
+            .projects
+            .sort_by_key(|p| natural_sort_key(&p.name));
         self.locale = snapshot.config.locale;
         let prev_project = self.selected_project_id.clone();
         if self
@@ -740,6 +925,8 @@ impl GuiController {
             self.enqueue(IpcRequest::BbList {
                 namespace: format!("project:{pid}"),
             });
+            self.list_capabilities();
+            self.list_capability_bindings();
         }
         self.snapshot = snapshot;
     }
@@ -772,6 +959,8 @@ impl GuiController {
         self.enqueue(IpcRequest::BbList {
             namespace: format!("project:{project_id}"),
         });
+        self.list_capabilities();
+        self.list_capability_bindings();
     }
 
     pub fn on_tab_selected(&mut self, tab: NavTab) {
@@ -799,6 +988,15 @@ impl GuiController {
                 if !ns.is_empty() {
                     self.list_bb(ns);
                 }
+                let pid = self.active_project().map(|p| p.id.as_str());
+                let has_tasks = self
+                    .snapshot
+                    .tasks
+                    .iter()
+                    .any(|t| pid.is_none_or(|p| t.project_id == p));
+                if !has_tasks && self.drafts.bb_subtab == 0 {
+                    self.focus_next = Some(FocusTarget::TaskTitle);
+                }
             }
             _ => {}
         }
@@ -812,12 +1010,70 @@ impl GuiController {
         }
     }
 
+    pub fn open_capabilities(&mut self) {
+        self.active_tab = NavTab::Settings;
+        self.settings_subtab = SettingsSubTab::Capabilities;
+        self.list_capabilities();
+        self.list_capability_bindings();
+    }
+
+    pub fn start_new_capability_draft(&mut self) {
+        self.selected_capability = None;
+        self.capability_versions.clear();
+        self.selected_skill_file = None;
+        self.drafts.cap_skill_file_tab = 0;
+        self.drafts.cap_selected_layer = if self.active_project().is_some() {
+            AssetLayer::Project
+        } else {
+            AssetLayer::Global
+        };
+        match self.capabilities_subtab {
+            CapabilitiesSubTab::Skills => {
+                self.drafts.cap_selected_id = "my-custom-skill".into();
+                self.drafts.cap_editor_content = "---\nname: my-custom-skill\ndescription: Concise summary of when and how to apply this skill\ndefault_mode: on_demand\n---\n\n# My Custom Skill\n\n## Instructions\n- Step 1\n- Step 2\n".into();
+            }
+            CapabilitiesSubTab::Prompts => {
+                self.drafts.cap_selected_id = "worker".into();
+                self.drafts.cap_editor_content = "---\nrole: worker\ndisplay_name: Custom Worker\nmodel_slot: coder\nread_only: false\n---\n\n# Worker Instructions\n\nDescribe the behavior and verification bar here.\n".into();
+            }
+            CapabilitiesSubTab::Scenarios => {
+                self.drafts.cap_selected_id = "custom-workflow".into();
+                self.drafts.cap_editor_content = "display_name: Custom Workflow\ndescription: Standard feature workflow with checks\ndefault_lane: standard\nprompt_override: null\nprompt_version:\n  kind: latest\nskills: []\nratchets: []\n".into();
+            }
+        }
+        self.cap_editor_dirty = true;
+    }
+
+    pub fn push_toast(&mut self, level: ToastLevel, text: impl Into<String>) {
+        let text = text.into();
+        self.status_banner = Some(text.clone());
+        self.toast = Some(ToastMessage {
+            level,
+            text,
+            created_at_secs: self.now_secs,
+        });
+    }
+
+    pub fn set_locale(&mut self, next: Locale) {
+        if self.locale == next {
+            return;
+        }
+        self.locale = next;
+        self.update_config(ConfigPatch {
+            locale: Some(next),
+            ..ConfigPatch::default()
+        });
+    }
+
     pub fn on_capabilities_subtab(&mut self, sub: CapabilitiesSubTab) {
         self.capabilities_subtab = sub;
         self.selected_capability = None;
         self.capability_versions.clear();
         self.selected_skill_file = None;
+        self.drafts.cap_selected_id.clear();
+        self.drafts.cap_editor_content.clear();
         self.drafts.cap_skill_file_tab = 0;
+        self.cap_editor_dirty = false;
         self.list_capabilities();
     }
 
@@ -959,7 +1215,8 @@ impl GuiController {
                 kind,
                 from_bot_id: item.target_bot_id.clone().or(payload_bot_id),
                 to_bot_id: None,
-                label: format!("{:?}", item.category),
+                label: swarmoo_core::i18n::inbox_category_label(self.locale, item.category)
+                    .to_string(),
             });
         }
         let mut seen_senders: Vec<&str> = Vec::new();
@@ -1290,9 +1547,9 @@ impl GuiController {
 
     pub fn list_capabilities(&mut self) {
         self.enqueue(IpcRequest::CapabilityList {
-            kind: Some(self.capabilities_subtab.kind()),
+            kind: None,
             project_id: self.selected_project_id.clone(),
-            query: non_empty(&self.drafts.cap_query),
+            query: None,
         });
     }
 
@@ -1508,9 +1765,4 @@ pub fn parse_version_pin(raw: &str) -> VersionPin {
         Ok(v) if v >= 1 => VersionPin::Pinned(v),
         _ => VersionPin::Latest,
     }
-}
-
-fn non_empty(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
