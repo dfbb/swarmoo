@@ -11,7 +11,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use swarmoo_core::{BotState, IpcClient, IpcEvent, IpcRequest, SwarmooPaths};
+use swarmoo_core::{AuditLayer, BotState, IpcClient, IpcEvent, IpcRequest, SwarmooPaths};
 use swarmoo_daemon::{
     DaemonCore, DaemonDeps, DaemonHarness, DaemonOptions, DebugApiConfig, run_server_loop,
 };
@@ -45,6 +45,17 @@ async fn http_req(
     auth_bearer: Option<&str>,
     body: Option<Value>,
 ) -> HttpResp {
+    http_req_with_worker_token(addr, method, path_and_query, auth_bearer, None, body).await
+}
+
+async fn http_req_with_worker_token(
+    addr: SocketAddr,
+    method: Method,
+    path_and_query: &str,
+    auth_bearer: Option<&str>,
+    worker_token: Option<&str>,
+    body: Option<Value>,
+) -> HttpResp {
     let stream = TcpStream::connect(addr)
         .await
         .expect("connect debug api");
@@ -62,6 +73,9 @@ async fn http_req(
         .header(header::HOST, addr.to_string());
     if let Some(tok) = auth_bearer {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(wtok) = worker_token {
+        builder = builder.header("X-Swarmoo-Worker-Token", wtok);
     }
     let payload = match body {
         Some(v) => {
@@ -3774,6 +3788,1106 @@ async fn v2_ux_batch_projects_pack_import_task_cancel_delete_and_inbox_reopen() 
     ] {
         assert!(api_md.contains(route), "docs/api.md missing {route}");
     }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestration_lifecycle_goals_alias_workers_filter_and_sse_events() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-orch", "Orch", &repo).await;
+
+    // Subscribe to SSE before emitting orchestration mutations.
+    let mut sse = TcpStream::connect(addr).await.unwrap();
+    sse.write_all(
+        format!("GET /api/v1/events/stream HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Goal alias rejects missing CompletionCriterion with 400 goal_requires_completion_criterion.
+    let bad_goal = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/goals",
+        None,
+        Some(json!({
+            "project_id": "proj-orch",
+            "objective": "Ship cleanly",
+            "criteria": []
+        })),
+    )
+    .await;
+    assert_eq!(bad_goal.status, StatusCode::BAD_REQUEST, "{}", bad_goal.text());
+    assert_eq!(bad_goal.json()["error"]["code"], "goal_requires_completion_criterion");
+
+    // POST /api/v1/goals normalizes to strategy=teamwork, entry_alias="goal" even if strategy omitted.
+    let goal = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/goals",
+        None,
+        Some(json!({
+            "project_id": "proj-orch",
+            "objective": "Ensure README exists",
+            "criteria": [{ "kind": "file_exists", "path": "src/lib.rs" }],
+            "config": { "max_generations": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(goal.status, StatusCode::OK, "{}", goal.text());
+    let goal_json = goal.json();
+    let run_id = goal_json["summary"]["id"].as_str().unwrap().to_string();
+    assert_eq!(goal_json["summary"]["strategy"], "teamwork");
+    assert_eq!(goal_json["summary"]["entry_alias"], "goal");
+    assert_eq!(goal_json["summary"]["status"], "running");
+    assert_eq!(goal_json["milestones"][0]["id"], "ms-goal-1");
+
+    // Start a regular teamwork run via POST /api/v1/orchestrations (empty milestones -> planning).
+    let tw = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        None,
+        Some(json!({
+            "project_id": "proj-orch",
+            "strategy": "teamwork",
+            "objective": "Regular teamwork"
+        })),
+    )
+    .await;
+    assert_eq!(tw.status, StatusCode::OK, "{}", tw.text());
+    let tw_id = tw.json()["summary"]["id"].as_str().unwrap().to_string();
+    assert_eq!(tw.json()["summary"]["strategy"], "teamwork");
+    assert!(tw.json()["summary"]["entry_alias"].is_null());
+
+    // GET /api/v1/orchestrations?strategy=goal filters strictly by entry_alias="goal".
+    let goals_only = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/orchestrations?project_id=proj-orch&strategy=goal&status=running&limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(goals_only.status, StatusCode::OK, "{}", goals_only.text());
+    let arr = goals_only.json();
+    let list = arr.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], run_id);
+
+    // GET /api/v1/orchestrations/:run_id returns full detail.
+    let detail = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/orchestrations/{run_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text());
+    assert_eq!(detail.json()["summary"]["id"], run_id);
+
+    // Pause -> Resume (with steering_note, add_constraints, budget_top_up) -> Rotate -> Handoffs -> Cancel.
+    let paused = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/pause"),
+        None,
+        Some(json!({ "reason": "check progress" })),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    assert_eq!(paused.json()["summary"]["status"], "paused");
+
+    let resumed = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/resume"),
+        None,
+        Some(json!({
+            "steering_note": "keep diff tight",
+            "add_constraints": ["no unsafe"],
+            "budget_top_up": { "extra_generations": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text());
+    assert_eq!(resumed.json()["summary"]["status"], "running");
+    assert_eq!(resumed.json()["audit_config_version"], 2);
+
+    let rotated = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/rotate"),
+        None,
+        Some(json!({ "reason": "manual_test" })),
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text());
+    let handoff = rotated.json();
+    let handoff_id = handoff["id"].as_str().unwrap().to_string();
+    let handoff_gen = handoff["generation_to"].as_u64().unwrap();
+
+    let ho_by_gen = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/orchestrations/{run_id}/handoffs?generation={handoff_gen}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ho_by_gen.status, StatusCode::OK, "{}", ho_by_gen.text());
+    assert_eq!(ho_by_gen.json()["id"], handoff_id);
+
+    let ho_by_id = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/orchestrations/{run_id}/handoffs?handoff_id={handoff_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ho_by_id.status, StatusCode::OK, "{}", ho_by_id.text());
+    assert_eq!(ho_by_id.json()["id"], handoff_id);
+
+    let bad_gen = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/orchestrations/{run_id}/handoffs?generation=abc"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bad_gen.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_gen.json()["error"]["code"], "invalid_input");
+
+    // GET /api/v1/workers?orchestration_run_id=... filters worker runs cleanly.
+    let now = harness.core().now_utc_ts();
+    for (wid, orid) in [("w-orch-1", Some(run_id.clone())), ("w-orch-2", Some(tw_id.clone()))] {
+        harness
+            .core()
+            .store()
+            .upsert_worker_run(swarmoo_core::WorkerRunRecord {
+                id: wid.into(),
+                project_id: "proj-orch".into(),
+                task_id: "ms-goal-1".into(),
+                parent_run_id: None,
+                attempt: 1,
+                role: swarmoo_core::WorkerRunRole::Implementer,
+                engine: swarmoo_core::EngineKind::ClaudeCode,
+                model: None,
+                effort: None,
+                cli_session_id: None,
+                worktree_path: repo.clone(),
+                branch: None,
+                bundle_hash: "0".repeat(64),
+                read_only: false,
+                status: swarmoo_core::WorkerRunStatus::Succeeded,
+                exit_code: Some(0),
+                input_tokens: 0,
+                output_tokens: 0,
+                fallback_warning: None,
+                error_summary: None,
+                started_at: now,
+                finished_at: Some(now),
+                orchestration_run_id: orid,
+                milestone_id: None,
+                generation: None,
+            })
+            .await
+            .unwrap();
+    }
+    let filtered_workers = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/workers?orchestration_run_id={run_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(filtered_workers.status, StatusCode::OK, "{}", filtered_workers.text());
+    let fw = filtered_workers.json();
+    let fw_arr = fw.as_array().unwrap();
+    assert!(!fw_arr.is_empty());
+    assert!(fw_arr.iter().all(|w| w["orchestration_run_id"] == run_id));
+    assert!(fw_arr.iter().any(|w| w["id"] == "w-orch-1"));
+    assert!(!fw_arr.iter().any(|w| w["id"] == "w-orch-2"));
+
+    let cancelled = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/cancel"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text());
+    assert_eq!(cancelled.json()["summary"]["status"], "cancelled");
+
+    // Emit the remaining milestone/audit/bus event variants to confirm SSE streams all 5 orchestration events.
+    harness
+        .core()
+        .emit_event(IpcEvent::OrchestrationMilestoneUpdated {
+            run_id: run_id.clone(),
+            milestone: swarmoo_core::MilestoneRecord {
+                run_id: run_id.clone(),
+                id: "ms-goal-1".into(),
+                seq_order: 1,
+                title: "probe".into(),
+                description: String::new(),
+                deps: vec![],
+                execution_mode: swarmoo_core::MilestoneExecutionMode::SingleWorker,
+                scope: "ms-goal-1".into(),
+                write_allowlist: vec![],
+                protected_paths: vec![],
+                allow_test_modification: false,
+                required_audit_layers: vec![AuditLayer::DeterministicRatchet],
+                criteria: vec![],
+                ratchet_ids: vec![],
+                status: swarmoo_core::MilestoneStatus::Auditing,
+                audit_attempts: 1,
+                audit_base_commit_sha: None,
+                checkpoint_commit_sha: None,
+                worktree_path: None,
+                updated_at: now,
+            },
+        });
+    harness
+        .core()
+        .emit_event(IpcEvent::OrchestrationAuditRecorded {
+            run_id: run_id.clone(),
+            milestone_scope: "ms-goal-1".into(),
+            layer: AuditLayer::DeterministicRatchet,
+            attempt: 1,
+            approved: true,
+        });
+    harness
+        .core()
+        .emit_event(IpcEvent::SwarmBusMessageAdded(swarmoo_core::SwarmBusMessage {
+            run_id: run_id.clone(),
+            seq: 99,
+            channel: "general".into(),
+            sender_id: "human".into(),
+            kind: swarmoo_core::SwarmBusKind::Progress,
+            content: "sse-probe".into(),
+            mentions: vec![],
+            reply_to_seq: None,
+            requires_ack: false,
+            acked_by: vec![],
+            created_at: now,
+        }));
+
+    let mut sse_buf = String::new();
+    let mut chunk = vec![0u8; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if [
+            "OrchestrationUpdated",
+            "OrchestrationMilestoneUpdated",
+            "OrchestrationGenerationRotated",
+            "OrchestrationAuditRecorded",
+            "SwarmBusMessageAdded",
+        ]
+        .iter()
+        .all(|k| sse_buf.contains(k))
+        {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(200), sse.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => sse_buf.push_str(&String::from_utf8_lossy(&chunk[..n])),
+            _ => break,
+        }
+    }
+    for ev_name in [
+        "OrchestrationUpdated",
+        "OrchestrationMilestoneUpdated",
+        "OrchestrationGenerationRotated",
+        "OrchestrationAuditRecorded",
+        "SwarmBusMessageAdded",
+    ] {
+        assert!(
+            sse_buf.contains(ev_name),
+            "SSE stream missing {ev_name}; got:\n{sse_buf}"
+        );
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestration_plan_ratchet_audit_adjudicate_and_swarm_bus_routes() {
+    use swarmoo_daemon::orchestrator::auth::WorkerTokenBinding;
+    use swarmoo_daemon::orchestrator::audit::run_milestone_layer1;
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-tw", "TW", &repo).await;
+
+    // 1. Planning -> Plan proposal (with ProposedRatchet) -> Approve plan -> PendingRatchetApproval -> Approve ratchet.
+    let tw = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        None,
+        Some(json!({
+            "project_id": "proj-tw",
+            "strategy": "teamwork",
+            "objective": "Ship audited milestone",
+            "config": {
+                "require_plan_approval": true,
+                "protected_paths": ["Cargo.lock"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(tw.status, StatusCode::OK, "{}", tw.text());
+    let run_id = tw.json()["summary"]["id"].as_str().unwrap().to_string();
+
+    // Forbidden security downgrade from Planner worker token -> 403 forbidden_security_downgrade.
+    let planner_tok = harness.core().worker_tokens().issue(WorkerTokenBinding {
+        worker_run_id: "w-planner".into(),
+        role: swarmoo_core::WorkerRunRole::Planner,
+        read_only: true,
+        run_id: Some(run_id.clone()),
+        milestone_scope: None,
+        audit_attempt: None,
+        layer: None,
+        clean_profile_dir: None,
+    });
+    let downgrade = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/plan"),
+        None,
+        Some(&planner_tok),
+        Some(json!({
+            "milestones": [{
+                "id": "ms-1",
+                "seq_order": 1,
+                "title": "bad",
+                "allow_test_modification": true
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(downgrade.status, StatusCode::FORBIDDEN, "{}", downgrade.text());
+    assert_eq!(downgrade.json()["error"]["code"], "forbidden_security_downgrade");
+
+    // Valid plan proposal with a ProposedRatchet.
+    let planned = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/plan"),
+        None,
+        Some(json!({
+            "summary": "initial plan",
+            "milestones": [{
+                "id": "ms-1",
+                "seq_order": 1,
+                "title": "first",
+                "write_allowlist": ["src/**"],
+                "protected_paths": ["Cargo.lock"]
+            }],
+            "proposed_ratchets": [{
+                "milestone_id": "ms-1",
+                "ratchet": {
+                    "id": "r-smoke",
+                    "command": "echo",
+                    "args": ["ok"],
+                    "timeout_secs": 10
+                },
+                "rationale": "smoke check"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(planned.status, StatusCode::OK, "{}", planned.text());
+    let pj = planned.json();
+    assert_eq!(pj["summary"]["status"], "awaiting_plan_approval");
+    let prat_id = pj["proposed_ratchets"][0]["id"].as_str().unwrap().to_string();
+
+    // Approve plan -> pauses pending ratchet approval.
+    let approved_plan = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/plan/approve"),
+        None,
+        Some(json!({ "approved": true, "note": "plan ok" })),
+    )
+    .await;
+    assert_eq!(approved_plan.status, StatusCode::OK, "{}", approved_plan.text());
+    assert_eq!(approved_plan.json()["summary"]["status"], "paused");
+
+    // Plain resume before ratchet approval -> 409 pending_ratchet_approval.
+    let blocked = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/resume"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(blocked.status, StatusCode::CONFLICT, "{}", blocked.text());
+    assert_eq!(blocked.json()["error"]["code"], "pending_ratchet_approval");
+
+    // Approve ProposedRatchet -> transitions to approved & run resumes.
+    let prat = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/ratchets/{prat_id}/approve"),
+        None,
+        Some(json!({ "approved": true, "note": "safe" })),
+    )
+    .await;
+    assert_eq!(prat.status, StatusCode::OK, "{}", prat.text());
+    assert_eq!(prat.json()["status"], "approved");
+
+    // 2. Audit submission (token-gated) & finding adjudication.
+    let run_rec = harness
+        .core()
+        .store()
+        .get_orchestration_run(&run_id)
+        .unwrap()
+        .unwrap();
+    let project = harness
+        .core()
+        .store()
+        .get_project("proj-tw")
+        .unwrap()
+        .unwrap();
+    let ms = harness
+        .core()
+        .store()
+        .get_orchestration_milestone(&run_id, "ms-1")
+        .unwrap()
+        .unwrap();
+    let int_wt = ms.worktree_path.clone().unwrap_or_else(|| repo.clone());
+
+    let now = harness.core().now_utc_ts();
+    harness
+        .core()
+        .store()
+        .upsert_worker_run(swarmoo_core::WorkerRunRecord {
+            id: "w-aud-l2".into(),
+            project_id: "proj-tw".into(),
+            task_id: "ms-1".into(),
+            parent_run_id: None,
+            attempt: 1,
+            role: swarmoo_core::WorkerRunRole::SpecAuditor,
+            engine: swarmoo_core::EngineKind::Codex,
+            model: None,
+            effort: None,
+            cli_session_id: Some("sess-l2".into()),
+            worktree_path: int_wt.clone(),
+            branch: run_rec.branch.clone(),
+            bundle_hash: "0".repeat(64),
+            read_only: true,
+            status: swarmoo_core::WorkerRunStatus::Running,
+            exit_code: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            fallback_warning: None,
+            error_summary: None,
+            started_at: now,
+            finished_at: None,
+            orchestration_run_id: Some(run_id.clone()),
+            milestone_id: Some("ms-1".into()),
+            generation: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let (l1_ok, _, _, _) =
+        run_milestone_layer1(harness.core(), &run_rec, &project, &ms, &int_wt, None, &[])
+            .await
+            .unwrap();
+    assert!(l1_ok);
+
+    let tok_l2 = harness.core().worker_tokens().issue(WorkerTokenBinding {
+        worker_run_id: "w-aud-l2".into(),
+        role: swarmoo_core::WorkerRunRole::SpecAuditor,
+        read_only: true,
+        run_id: Some(run_id.clone()),
+        milestone_scope: Some("ms-1".into()),
+        audit_attempt: Some(1),
+        layer: Some(AuditLayer::SpecConformance),
+        clean_profile_dir: Some(dir.path().join("clean-l2")),
+    });
+
+    // Missing token -> 403 untrusted_audit_origin.
+    let no_tok = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/milestones/ms-1/audit"),
+        None,
+        Some(json!({
+            "layer": "spec_conformance",
+            "approved": true,
+            "summary": "spoof"
+        })),
+    )
+    .await;
+    assert_eq!(no_tok.status, StatusCode::FORBIDDEN, "{}", no_tok.text());
+    assert_eq!(no_tok.json()["error"]["code"], "untrusted_audit_origin");
+
+    // Layer 1 submission via REST -> 403 untrusted_audit_origin even with token.
+    let l1_spoof = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/milestones/ms-1/audit"),
+        None,
+        Some(&tok_l2),
+        Some(json!({
+            "layer": "deterministic_ratchet",
+            "approved": true,
+            "summary": "spoof l1"
+        })),
+    )
+    .await;
+    assert_eq!(l1_spoof.status, StatusCode::FORBIDDEN, "{}", l1_spoof.text());
+    assert_eq!(l1_spoof.json()["error"]["code"], "untrusted_audit_origin");
+
+    // Valid L2 auditor rejects with 1 blocker.
+    let l2_rej = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/milestones/ms-1/audit"),
+        None,
+        Some(&tok_l2),
+        Some(json!({
+            "layer": "spec_conformance",
+            "approved": false,
+            "summary": "missing doc",
+            "findings": [{
+                "severity": "blocker",
+                "file": "src/lib.rs",
+                "line": 1,
+                "rationale": "document public api"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(l2_rej.status, StatusCode::OK, "{}", l2_rej.text());
+    assert_eq!(l2_rej.json()["approved"], false);
+
+    // Human adjudicates blocker -> drop.
+    let adj = http_req(
+        addr,
+        Method::POST,
+        &format!(
+            "/api/v1/orchestrations/{run_id}/milestones/ms-1/findings/1/spec_conformance/0/adjudicate"
+        ),
+        None,
+        Some(json!({ "adjudication": "drop", "note": "not required" })),
+    )
+    .await;
+    assert_eq!(adj.status, StatusCode::OK, "{}", adj.text());
+    assert_eq!(adj.json()["findings"][0]["adjudication"], "drop");
+
+    // 3. Swarm Bus POST / GET (filter by channel & mention) / ACK.
+    let m1 = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/bus"),
+        None,
+        Some(json!({
+            "channel": "dev",
+            "kind": "assign",
+            "content": "handle parser",
+            "mentions": ["worker-a"]
+        })),
+    )
+    .await;
+    assert_eq!(m1.status, StatusCode::OK, "{}", m1.text());
+    let seq1 = m1.json()["seq"].as_u64().unwrap();
+
+    let m2 = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/bus"),
+        None,
+        Some(json!({
+            "channel": "general",
+            "kind": "progress",
+            "content": "other channel"
+        })),
+    )
+    .await;
+    assert_eq!(m2.status, StatusCode::OK, "{}", m2.text());
+
+    let filtered = http_req(
+        addr,
+        Method::GET,
+        &format!("/api/v1/orchestrations/{run_id}/bus?channel=dev&since_seq=0&limit=10&mention=worker-a"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.text());
+    let msgs = filtered.json();
+    let msg_arr = msgs.as_array().unwrap();
+    assert_eq!(msg_arr.len(), 1);
+    assert_eq!(msg_arr[0]["seq"], seq1);
+
+    let acked = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/bus/{seq1}/ack"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(acked.status, StatusCode::OK, "{}", acked.text());
+    assert_eq!(acked.json()["acked_by"][0]["actor_id"], "human");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestration_worker_token_auth_error_mapping_and_api_md_parity() {
+    use swarmoo_daemon::orchestrator::auth::WorkerTokenBinding;
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let (harness, addr) = DaemonHarness::start_with_debug_api(
+        dir.path().to_path_buf(),
+        DebugApiConfig {
+            port: 0,
+            allow_cors: true,
+            bearer_token: Some("api-secret".into()),
+        },
+    )
+    .await;
+
+    // 1. Bearer auth guards orchestration & goal endpoints (401).
+    let unauth_list = http_req(addr, Method::GET, "/api/v1/orchestrations", None, None).await;
+    assert_eq!(unauth_list.status, StatusCode::UNAUTHORIZED);
+    let unauth_goal = http_req(addr, Method::POST, "/api/v1/goals", None, Some(json!({}))).await;
+    assert_eq!(unauth_goal.status, StatusCode::UNAUTHORIZED);
+
+    // CORS opt-in exposes X-Swarmoo-Worker-Token.
+    let preflight = http_req(addr, Method::OPTIONS, "/api/v1/orchestrations", None, None).await;
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    let allow_hdrs = preflight
+        .headers
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        allow_hdrs.to_ascii_lowercase().contains("x-swarmoo-worker-token"),
+        "missing X-Swarmoo-Worker-Token in Access-Control-Allow-Headers: {allow_hdrs}"
+    );
+
+    // Create project & user inbox item & task.
+    let proj = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/projects",
+        Some("api-secret"),
+        Some(json!({
+            "id": "proj-sec",
+            "name": "Sec",
+            "primary_repo_path": repo,
+            "spawn_admin": false
+        })),
+    )
+    .await;
+    assert_eq!(proj.status, StatusCode::OK, "{}", proj.text());
+
+    let inbox_item = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/inbox",
+        Some("api-secret"),
+        Some(json!({
+            "scope": "user",
+            "target_bot_id": null,
+            "project_id": "proj-sec",
+            "category": "decision",
+            "payload_json": "{\"title\":\"Human decision\"}",
+            "pow_evidence_json": null,
+            "priority": 1
+        })),
+    )
+    .await;
+    assert_eq!(inbox_item.status, StatusCode::OK, "{}", inbox_item.text());
+    let inbox_id = inbox_item.json()["id"].as_str().unwrap().to_string();
+
+    let worker_tok = harness.core().worker_tokens().issue(WorkerTokenBinding {
+        worker_run_id: "w-sec-1".into(),
+        role: swarmoo_core::WorkerRunRole::Implementer,
+        read_only: false,
+        run_id: None,
+        milestone_scope: None,
+        audit_attempt: None,
+        layer: None,
+        clean_profile_dir: None,
+    });
+
+    // 2. X-Swarmoo-Worker-Token enforced on non-orchestration REST routes (User Inbox, Task adjudicate).
+    let w_inbox = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{inbox_id}/resolve"),
+        Some("api-secret"),
+        Some(&worker_tok),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(w_inbox.status, StatusCode::FORBIDDEN, "{}", w_inbox.text());
+    assert_eq!(w_inbox.json()["error"]["code"], "forbidden_worker_action");
+
+    let w_reopen = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{inbox_id}/reopen"),
+        Some("api-secret"),
+        Some(&worker_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(w_reopen.status, StatusCode::FORBIDDEN, "{}", w_reopen.text());
+    assert_eq!(w_reopen.json()["error"]["code"], "forbidden_worker_action");
+
+    let w_task_adj = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        "/api/v1/tasks/any-task/findings/1/0/adjudicate",
+        Some("api-secret"),
+        Some(&worker_tok),
+        Some(json!({ "adjudication": "drop" })),
+    )
+    .await;
+    assert_eq!(w_task_adj.status, StatusCode::FORBIDDEN, "{}", w_task_adj.text());
+    assert_eq!(w_task_adj.json()["error"]["code"], "forbidden_worker_action");
+
+    // Empty X-Swarmoo-Worker-Token header fails closed (403 untrusted_audit_origin), never falls back to Human.
+    let empty_tok = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        &format!("/api/v1/inbox/{inbox_id}/resolve"),
+        Some("api-secret"),
+        Some(""),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(empty_tok.status, StatusCode::FORBIDDEN, "{}", empty_tok.text());
+    assert_eq!(empty_tok.json()["error"]["code"], "untrusted_audit_origin");
+
+    // 3. Worker token enforced across human-only orchestration REST routes.
+    let start_as_worker = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        Some("api-secret"),
+        Some(&worker_tok),
+        Some(json!({
+            "project_id": "proj-sec",
+            "strategy": "teamwork",
+            "objective": "Nested spawn attempt"
+        })),
+    )
+    .await;
+    assert_eq!(start_as_worker.status, StatusCode::FORBIDDEN);
+    assert_eq!(start_as_worker.json()["error"]["code"], "forbidden_worker_action");
+
+    let run = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/goals",
+        Some("api-secret"),
+        Some(json!({
+            "project_id": "proj-sec",
+            "objective": "Guarded goal",
+            "criteria": [{ "kind": "clean_git_status" }]
+        })),
+    )
+    .await;
+    assert_eq!(run.status, StatusCode::OK, "{}", run.text());
+    let run_id = run.json()["summary"]["id"].as_str().unwrap().to_string();
+
+    for (path, body) in [
+        (format!("/api/v1/orchestrations/{run_id}/pause"), json!({})),
+        (format!("/api/v1/orchestrations/{run_id}/resume"), json!({})),
+        (format!("/api/v1/orchestrations/{run_id}/cancel"), json!({})),
+        (format!("/api/v1/orchestrations/{run_id}/rotate"), json!({})),
+        (format!("/api/v1/orchestrations/{run_id}/plan/approve"), json!({ "approved": true })),
+        (format!("/api/v1/orchestrations/{run_id}/ratchets/r-1/approve"), json!({ "approved": true })),
+        (
+            format!("/api/v1/orchestrations/{run_id}/milestones/ms-goal-1/findings/1/spec_conformance/0/adjudicate"),
+            json!({ "adjudication": "drop" }),
+        ),
+    ] {
+        let r = http_req_with_worker_token(
+            addr,
+            Method::POST,
+            &path,
+            Some("api-secret"),
+            Some(&worker_tok),
+            Some(body),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "forbidden_worker_action", "{path}");
+    }
+
+    // 4. Generic POST /api/v1/ipc returns HTTP 200 OK wrapping IpcResponse::Error and honors X-Swarmoo-Worker-Token.
+    let ipc_worker = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        "/api/v1/ipc",
+        Some("api-secret"),
+        Some(&worker_tok),
+        Some(json!({ "OrchestrationPause": { "run_id": run_id, "reason": null } })),
+    )
+    .await;
+    assert_eq!(ipc_worker.status, StatusCode::OK, "{}", ipc_worker.text());
+    assert_eq!(ipc_worker.json()["Error"]["code"], "forbidden_worker_action");
+
+    let ipc_bad_tok = http_req_with_worker_token(
+        addr,
+        Method::POST,
+        "/api/v1/ipc",
+        Some("api-secret"),
+        Some("bad-token"),
+        Some(json!("Ping")),
+    )
+    .await;
+    assert_eq!(ipc_bad_tok.status, StatusCode::OK, "{}", ipc_bad_tok.text());
+    assert_eq!(ipc_bad_tok.json()["Error"]["code"], "untrusted_audit_origin");
+
+    // 5. Domain error HTTP status mapping (400 / 404 / 409).
+    let bad_explore = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        Some("api-secret"),
+        Some(json!({
+            "project_id": "proj-sec",
+            "strategy": "boost",
+            "objective": "Bad candidates",
+            "config": { "explore_candidates": 9 }
+        })),
+    )
+    .await;
+    assert_eq!(bad_explore.status, StatusCode::BAD_REQUEST, "{}", bad_explore.text());
+    assert_eq!(bad_explore.json()["error"]["code"], "invalid_explore_candidates");
+
+    let bad_secret = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        Some("api-secret"),
+        Some(json!({
+            "project_id": "proj-sec",
+            "strategy": "teamwork",
+            "objective": "Use sk-1234567890abcdefghijklmnop"
+        })),
+    )
+    .await;
+    assert_eq!(bad_secret.status, StatusCode::BAD_REQUEST, "{}", bad_secret.text());
+    assert_eq!(bad_secret.json()["error"]["code"], "secret_detected_in_input");
+
+    let bad_budget = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        Some("api-secret"),
+        Some(json!({
+            "project_id": "proj-sec",
+            "strategy": "teamwork",
+            "objective": "Huge",
+            "constraints": ["x".repeat(40_000)],
+            "config": { "hot_memory_budget": 100 }
+        })),
+    )
+    .await;
+    assert_eq!(bad_budget.status, StatusCode::BAD_REQUEST, "{}", bad_budget.text());
+    assert_eq!(bad_budget.json()["error"]["code"], "constraints_exceed_hot_budget");
+
+    let missing_run = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/orchestrations/no-such-run",
+        Some("api-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(missing_run.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_run.json()["error"]["code"], "not_found");
+
+    let cancelled = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/cancel"),
+        Some("api-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK);
+    let pause_cancelled = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/pause"),
+        Some("api-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(pause_cancelled.status, StatusCode::CONFLICT, "{}", pause_cancelled.text());
+    assert_eq!(pause_cancelled.json()["error"]["code"], "invalid_state_transition");
+
+    // 6. Live GET /api.md parity for all 17 new routes, headers, events, and error codes.
+    let api_md = http_req(addr, Method::GET, "/api.md", None, None).await.text();
+    for needle in [
+        "X-Swarmoo-Worker-Token",
+        "orchestration_run_id",
+        "GET /api/v1/orchestrations",
+        "POST /api/v1/orchestrations",
+        "POST /api/v1/goals",
+        "GET /api/v1/orchestrations/:run_id",
+        "POST /api/v1/orchestrations/:run_id/pause",
+        "POST /api/v1/orchestrations/:run_id/resume",
+        "POST /api/v1/orchestrations/:run_id/cancel",
+        "POST /api/v1/orchestrations/:run_id/rotate",
+        "POST /api/v1/orchestrations/:run_id/plan",
+        "POST /api/v1/orchestrations/:run_id/plan/approve",
+        "POST /api/v1/orchestrations/:run_id/ratchets/:proposed_id/approve",
+        "POST /api/v1/orchestrations/:run_id/milestones/:milestone_scope/audit",
+        "POST /api/v1/orchestrations/:run_id/milestones/:milestone_scope/findings/:attempt/:layer/:idx/adjudicate",
+        "GET /api/v1/orchestrations/:run_id/handoffs",
+        "GET /api/v1/orchestrations/:run_id/bus",
+        "POST /api/v1/orchestrations/:run_id/bus",
+        "POST /api/v1/orchestrations/:run_id/bus/:seq/ack",
+        "OrchestrationUpdated",
+        "OrchestrationMilestoneUpdated",
+        "OrchestrationGenerationRotated",
+        "OrchestrationAuditRecorded",
+        "SwarmBusMessageAdded",
+        "untrusted_audit_origin",
+        "forbidden_worker_action",
+        "forbidden_security_downgrade",
+        "goal_requires_completion_criterion",
+        "pending_ratchet_approval",
+        "managed_by_orchestration",
+    ] {
+        assert!(api_md.contains(needle), "docs/api.md missing {needle}");
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestration_swarm_start_payload_and_empty_tasks_rejection() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let (harness, addr) =
+        DaemonHarness::start_with_debug_api(dir.path().to_path_buf(), DebugApiConfig::disabled())
+            .await;
+    create_project(addr, "proj-swarm", "Swarm", &repo).await;
+
+    let empty = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        None,
+        Some(json!({
+            "project_id": "proj-swarm",
+            "strategy": "swarm",
+            "objective": "Reject empty DAG",
+            "swarm_tasks": []
+        })),
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST, "{}", empty.text());
+    assert_eq!(empty.json()["error"]["code"], "invalid_input");
+
+    let started = http_req(
+        addr,
+        Method::POST,
+        "/api/v1/orchestrations",
+        None,
+        Some(json!({
+            "project_id": "proj-swarm",
+            "strategy": "swarm",
+            "objective": "Split refactor",
+            "swarm_tasks": [
+                {
+                    "local_task_id": "t1",
+                    "title": "Refactor parser",
+                    "deps": [],
+                    "write_allowlist": ["src/a.rs"],
+                    "lane": "fast"
+                },
+                {
+                    "local_task_id": "t2",
+                    "title": "Wire CLI",
+                    "deps": ["t1"],
+                    "write_allowlist": ["src/b.rs"],
+                    "lane": "standard"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let detail = started.json();
+    let run_id = detail["summary"]["id"].as_str().unwrap().to_string();
+    assert_eq!(detail["summary"]["strategy"], "swarm");
+    assert_eq!(detail["summary"]["status"], "running");
+    assert_eq!(detail["milestones"].as_array().unwrap().len(), 0);
+
+    let tasks_resp = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/tasks?project_id=proj-swarm",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(tasks_resp.status, StatusCode::OK, "{}", tasks_resp.text());
+    let tasks_val = tasks_resp.json();
+    let tasks = tasks_val.as_array().unwrap();
+    let t1 = tasks
+        .iter()
+        .find(|t| t["local_task_id"] == "t1")
+        .expect("t1 created");
+    let t2 = tasks
+        .iter()
+        .find(|t| t["local_task_id"] == "t2")
+        .expect("t2 created");
+    assert_eq!(t1["orchestration_run_id"], run_id);
+    assert_eq!(t1["status"], "pending");
+    assert_eq!(t1["lane"], "fast");
+    assert_eq!(t1["write_allowlist"], json!(["src/a.rs"]));
+    assert_eq!(t2["orchestration_run_id"], run_id);
+    assert_eq!(t2["status"], "blocked");
+    assert_eq!(t2["lane"], "standard");
+    assert_eq!(t2["write_allowlist"], json!(["src/b.rs"]));
+    assert_eq!(t2["deps"], json!([format!("{run_id}:t1")]));
+
+    let cancelled = http_req(
+        addr,
+        Method::POST,
+        &format!("/api/v1/orchestrations/{run_id}/cancel"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text());
+    assert_eq!(cancelled.json()["summary"]["status"], "cancelled");
 
     harness.shutdown().await;
 }

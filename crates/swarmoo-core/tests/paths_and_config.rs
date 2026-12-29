@@ -31,6 +31,15 @@ fn resolves_default_home_and_all_locked_subpaths() {
         paths.worktree_dir("proj-1", "task-a"),
         Path::new("/fake/home/.swarmoo/worktrees/proj-1/task-a")
     );
+    assert_eq!(
+        paths.orchestration_dir("proj-1", "orch-1"),
+        Path::new("/fake/home/.swarmoo/projects/proj-1/orchestrations/orch-1")
+    );
+    assert!(
+        !paths
+            .orchestration_dir("proj-1", "orch-1")
+            .starts_with(paths.worktree_dir("proj-1", "task-a"))
+    );
     assert_eq!(paths.backups_dir(), Path::new("/fake/home/.swarmoo/backups"));
     assert_eq!(paths.logs_dir(), Path::new("/fake/home/.swarmoo/logs"));
     assert_eq!(

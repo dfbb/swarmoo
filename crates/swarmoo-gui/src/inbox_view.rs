@@ -14,11 +14,15 @@ use crate::theme::{
 pub struct ParsedInboxCard {
     pub headline: String,
     pub command_preview: Option<String>,
+    pub working_subdir: Option<String>,
     pub decision_options: Vec<String>,
     pub project_name: Option<String>,
     pub bot_id: Option<String>,
     pub bot_label: Option<String>,
     pub task_ref: Option<(String, String)>,
+    pub orchestration_run_id: Option<String>,
+    pub branch_name: Option<String>,
+    pub landing_fallback_reason: Option<String>,
 }
 
 fn humanize_machine_code(code: &str, is_zh: bool) -> Option<&'static str> {
@@ -103,9 +107,43 @@ pub fn parse_inbox_card_localized(
         })
         .unwrap_or_default();
 
+    let orchestration_run_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("run_id").and_then(|r| r.as_str()).map(String::from));
+    let branch_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("branch").and_then(|b| b.as_str()).map(String::from));
+    let landing_fallback_reason = parsed
+        .as_ref()
+        .and_then(|v| v.get("landing_status"))
+        .filter(|ls| ls.get("status").and_then(|s| s.as_str()) == Some("fallback_keep_branch"))
+        .and_then(|ls| ls.get("reason").and_then(|r| r.as_str()).map(String::from));
+
+    let ratchet_obj = parsed.as_ref().and_then(|v| v.get("ratchet"));
+    let working_subdir = parsed
+        .as_ref()
+        .and_then(|v| v.get("working_subdir").or_else(|| v.get("cwd")))
+        .or_else(|| ratchet_obj.and_then(|r| r.get("working_subdir")))
+        .and_then(|s| s.as_str())
+        .map(String::from);
+
     let command_preview = parsed.as_ref().and_then(|v| {
         if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
             return Some(cmd.to_string());
+        }
+        if let Some(r) = ratchet_obj
+            && let Some(cmd) = r.get("command").and_then(|c| c.as_str())
+        {
+            let args: Vec<&str> = r
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            return Some(if args.is_empty() {
+                cmd.to_string()
+            } else {
+                format!("{cmd} {}", args.join(" "))
+            });
         }
         v.get("program").and_then(|p| p.as_str()).map(|prog| {
             let args: Vec<&str> = v
@@ -122,6 +160,69 @@ pub fn parse_inbox_card_localized(
     });
 
     let headline = if let Some(v) = &parsed {
+        let raw_kind = v.get("kind").and_then(|s| s.as_str());
+        let orch_headline = match raw_kind {
+            Some("orchestration_plan_approval" | "plan_approval") => {
+                let lbl = i18n::t(locale, "inbox.plan_approval");
+                let detail = v
+                    .get("summary")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match detail {
+                    Some(d) => format!("{lbl} · {d}"),
+                    None => lbl.to_string(),
+                })
+            }
+            Some("proposed_ratchet_approval") => {
+                let lbl = i18n::t(locale, "inbox.proposed_ratchet_approval");
+                let detail = v
+                    .get("rationale")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match detail {
+                    Some(d) => format!("{lbl} · {d}"),
+                    None => lbl.to_string(),
+                })
+            }
+            Some(
+                "orchestration_escalation"
+                | "milestone_audit_escalated"
+                | "boost_stopped_by_limit"
+                | "swarm_task_escalated"
+                | "stall_dead_end_dag",
+            ) => {
+                let lbl = i18n::t(locale, "inbox.orchestration_escalation");
+                let detail = v
+                    .get("detail")
+                    .or_else(|| v.get("summary"))
+                    .or_else(|| v.get("stop_reason"))
+                    .or_else(|| v.get("milestone_id"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match detail {
+                    Some(d) => format!("{lbl} · {d}"),
+                    None => lbl.to_string(),
+                })
+            }
+            Some("orchestration_deliverable") => {
+                let lbl = i18n::t(locale, "inbox.orchestration_deliverable");
+                let mode = v
+                    .get("entry_alias")
+                    .or_else(|| v.get("strategy"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                Some(match (mode, branch_name.as_deref()) {
+                    (Some(m), Some(b)) => format!("{lbl} · {m} ({b})"),
+                    (Some(m), None) => format!("{lbl} · {m}"),
+                    (None, Some(b)) => format!("{lbl} · {b}"),
+                    (None, None) => lbl.to_string(),
+                })
+            }
+            _ => None,
+        };
         let machine_kind = v
             .get("kind")
             .or_else(|| v.get("reason"))
@@ -134,7 +235,9 @@ pub fn parse_inbox_card_localized(
             .and_then(|s| s.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(human_kind) = machine_kind {
+        if let Some(h) = orch_headline {
+            h
+        } else if let Some(human_kind) = machine_kind {
             if let Some(detail) = detail_txt {
                 if detail == human_kind {
                     human_kind.to_string()
@@ -224,11 +327,15 @@ pub fn parse_inbox_card_localized(
     ParsedInboxCard {
         headline,
         command_preview,
+        working_subdir,
         decision_options,
         project_name,
         bot_id,
         bot_label,
         task_ref,
+        orchestration_run_id,
+        branch_name,
+        landing_fallback_reason,
     }
 }
 
@@ -293,6 +400,14 @@ pub fn apply_inbox_key_action(
                 }
                 ctrl.selected_task_id = Some(tid);
                 ctrl.open_task_board();
+                return true;
+            }
+            if let Some(rid) = parsed.orchestration_run_id {
+                if let Some(pid) = &item.project_id {
+                    ctrl.select_project(pid.clone());
+                }
+                ctrl.open_runs();
+                ctrl.select_orchestration(rid);
                 return true;
             }
             false
@@ -561,6 +676,24 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                                 ctrl.selected_task_id = Some(tid.clone());
                                 ctrl.open_task_board();
                             }
+                            if let Some(rid) = &parsed.orchestration_run_id
+                                && ui
+                                    .small_button(format!(
+                                        "{} · {}",
+                                        i18n::t(loc, "kanban.runs"),
+                                        rid
+                                    ))
+                                    .clicked()
+                            {
+                                if let Some(pid) = &item.project_id {
+                                    ctrl.select_project(pid.clone());
+                                }
+                                ctrl.open_runs();
+                                ctrl.select_orchestration(rid.clone());
+                            }
+                            if let Some(br) = &parsed.branch_name {
+                                badge(ui, br, SKY);
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format_ts(item.created_at))
@@ -594,6 +727,35 @@ pub fn render_inbox_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
                                         RichText::new(cmd)
                                             .monospace()
                                             .color(Color32::from_rgb(253, 224, 71)),
+                                    );
+                                    if let Some(cwd) = &parsed.working_subdir {
+                                        ui.label(
+                                            RichText::new(format!("cwd: {cwd}"))
+                                                .monospace()
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
+                        }
+
+                        // Fallback notice when fast_forward_base fell back to keep_branch
+                        if let Some(reason) = &parsed.landing_fallback_reason {
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(Color32::from_rgb(48, 36, 16))
+                                .stroke(Stroke::new(1.0, WARNING.linear_multiply(0.75)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({reason})",
+                                            i18n::t(loc, "inbox.landing_fallback_notice")
+                                        ))
+                                        .small()
+                                        .color(WARNING),
                                     );
                                 });
                         }

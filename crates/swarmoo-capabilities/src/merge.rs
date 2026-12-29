@@ -12,9 +12,10 @@ use crate::asset::{load_project_ratchets, sha256_hex};
 use crate::version::{atomic_write_bytes, layer_root, resolve_in_layer};
 use crate::{CapabilityError, CapabilityLibrary};
 
-const MUTATING_SWARMOO_TOOLS: [&str; 4] = [
+const MUTATING_SWARMOO_TOOLS: [&str; 5] = [
     "bb_cas_set",
     "bot_spawn",
+    "inbox_ack",
     "task_create",
     "task_submit_pow",
 ];
@@ -34,6 +35,11 @@ fn default_prompt_id(role: BotRole, worker_role: Option<WorkerRunRole>) -> &'sta
     match worker_role {
         Some(WorkerRunRole::FinalReviewer) => "final_reviewer",
         Some(WorkerRunRole::SpecialistReviewer) => "reviewer",
+        Some(WorkerRunRole::Planner) => "planner",
+        Some(WorkerRunRole::Challenger) => "challenger",
+        Some(WorkerRunRole::SpecAuditor) => "spec_auditor",
+        Some(WorkerRunRole::AdversarialAuditor) => "adversarial_auditor",
+        Some(WorkerRunRole::HandoffDistiller) => "handoff_distiller",
         Some(
             WorkerRunRole::Implementer
             | WorkerRunRole::RaceCandidateA
@@ -48,9 +54,52 @@ fn default_prompt_id(role: BotRole, worker_role: Option<WorkerRunRole>) -> &'sta
     }
 }
 
-fn default_tools_for_role(role: BotRole) -> Vec<String> {
-    let tools: &[&str] = match role {
-        BotRole::Admin => &[
+fn default_tools_for_role(role: BotRole, worker_role: Option<WorkerRunRole>) -> Vec<String> {
+    let tools: &[&str] = match worker_role {
+        Some(WorkerRunRole::HandoffDistiller) => &[
+            "bb_get",
+            "bb_search",
+            "orchestration_list",
+            "orchestration_status",
+            "orchestration_handoff_get",
+            "swarm_bus_read",
+            "skill_list",
+            "skill_read",
+        ],
+        Some(
+            WorkerRunRole::Challenger
+            | WorkerRunRole::SpecAuditor
+            | WorkerRunRole::AdversarialAuditor,
+        ) => &[
+            "bb_get",
+            "bb_search",
+            "orchestration_list",
+            "orchestration_status",
+            "orchestration_handoff_get",
+            "orchestration_audit_submit",
+            "swarm_bus_post",
+            "swarm_bus_read",
+            "skill_list",
+            "skill_read",
+        ],
+        Some(WorkerRunRole::Planner) => &[
+            "bb_get",
+            "bb_search",
+            "inbox_send",
+            "chat_post",
+            "orchestration_list",
+            "orchestration_status",
+            "orchestration_handoff_get",
+            "orchestration_propose_plan",
+            "swarm_bus_read",
+            "skill_list",
+            "skill_read",
+        ],
+        Some(
+            WorkerRunRole::Implementer
+            | WorkerRunRole::RaceCandidateA
+            | WorkerRunRole::RaceCandidateB,
+        ) => &[
             "bb_get",
             "bb_cas_set",
             "bb_search",
@@ -59,63 +108,130 @@ fn default_tools_for_role(role: BotRole) -> Vec<String> {
             "inbox_ack",
             "chat_post",
             "chat_list",
-            "bot_list",
-            "bot_spawn",
-            "project_list",
-            "task_create",
-            "task_list",
-            "task_submit_pow",
-            "task_review",
-            "skill_list",
-            "skill_read",
-        ],
-        BotRole::Planner => &[
-            "bb_get",
-            "bb_search",
-            "inbox_send",
-            "chat_post",
-            "skill_list",
-            "skill_read",
-        ],
-        BotRole::Worker => &[
-            "bb_get",
-            "bb_cas_set",
-            "bb_search",
-            "inbox_send",
-            "inbox_list",
-            "inbox_ack",
-            "chat_post",
-            "chat_list",
             "project_list",
             "task_submit_pow",
+            "orchestration_list",
+            "orchestration_status",
+            "orchestration_handoff_get",
+            "swarm_bus_post",
+            "swarm_bus_read",
+            "swarm_bus_ack",
             "skill_list",
             "skill_read",
         ],
-        BotRole::Reviewer => &[
+        Some(WorkerRunRole::SpecialistReviewer | WorkerRunRole::FinalReviewer) => &[
             "bb_get",
             "bb_search",
             "inbox_send",
             "inbox_list",
-            "inbox_ack",
             "chat_post",
             "chat_list",
             "bot_list",
             "project_list",
             "task_list",
             "task_review",
+            "orchestration_list",
+            "orchestration_status",
+            "orchestration_handoff_get",
+            "swarm_bus_read",
             "skill_list",
             "skill_read",
         ],
+        None => match role {
+            BotRole::Admin => &[
+                "bb_get",
+                "bb_cas_set",
+                "bb_search",
+                "inbox_send",
+                "inbox_list",
+                "inbox_ack",
+                "chat_post",
+                "chat_list",
+                "bot_list",
+                "bot_spawn",
+                "project_list",
+                "task_create",
+                "task_list",
+                "task_submit_pow",
+                "task_review",
+                "orchestration_list",
+                "orchestration_status",
+                "orchestration_handoff_get",
+                "swarm_bus_read",
+                "skill_list",
+                "skill_read",
+            ],
+            BotRole::Planner => &[
+                "bb_get",
+                "bb_search",
+                "inbox_send",
+                "chat_post",
+                "orchestration_list",
+                "orchestration_status",
+                "orchestration_handoff_get",
+                "orchestration_propose_plan",
+                "swarm_bus_read",
+                "skill_list",
+                "skill_read",
+            ],
+            BotRole::Worker => &[
+                "bb_get",
+                "bb_cas_set",
+                "bb_search",
+                "inbox_send",
+                "inbox_list",
+                "inbox_ack",
+                "chat_post",
+                "chat_list",
+                "project_list",
+                "task_submit_pow",
+                "orchestration_list",
+                "orchestration_status",
+                "orchestration_handoff_get",
+                "swarm_bus_post",
+                "swarm_bus_read",
+                "swarm_bus_ack",
+                "skill_list",
+                "skill_read",
+            ],
+            BotRole::Reviewer => &[
+                "bb_get",
+                "bb_search",
+                "inbox_send",
+                "inbox_list",
+                "chat_post",
+                "chat_list",
+                "bot_list",
+                "project_list",
+                "task_list",
+                "task_review",
+                "orchestration_list",
+                "orchestration_status",
+                "orchestration_handoff_get",
+                "swarm_bus_read",
+                "skill_list",
+                "skill_read",
+            ],
+        },
     };
     tools.iter().map(|s| (*s).to_string()).collect()
 }
 
 fn role_forces_read_only(role: BotRole, worker_role: Option<WorkerRunRole>) -> bool {
-    role.is_read_only()
-        || matches!(
-            worker_role,
-            Some(WorkerRunRole::SpecialistReviewer | WorkerRunRole::FinalReviewer)
+    role.is_read_only() || worker_role.is_some_and(WorkerRunRole::is_read_only)
+}
+
+fn is_specialized_orchestration_role(worker_role: Option<WorkerRunRole>) -> bool {
+    matches!(
+        worker_role,
+        Some(
+            WorkerRunRole::Planner
+                | WorkerRunRole::Challenger
+                | WorkerRunRole::SpecAuditor
+                | WorkerRunRole::AdversarialAuditor
+                | WorkerRunRole::HandoffDistiller
         )
+    )
 }
 
 fn apply_skill_ops(
@@ -177,21 +293,26 @@ fn apply_binding(
     active_skills: &mut BTreeMap<String, (SkillActivationMode, VersionPin)>,
     effective_lane: &mut RiskLane,
     scenario_ratchets: &mut Vec<RatchetSpec>,
+    allow_prompt_override: bool,
 ) -> Result<(), CapabilityError> {
-    apply_prompt_override(
-        prompt_sel,
-        binding.prompt_override.as_deref(),
-        &binding.prompt_version,
-    );
+    if allow_prompt_override {
+        apply_prompt_override(
+            prompt_sel,
+            binding.prompt_override.as_deref(),
+            &binding.prompt_version,
+        );
+    }
     apply_skill_ops(active_skills, &binding.skill_ops);
     for scenario_id in &binding.scenarios {
         let scenario = load_scenario(lib, scenario_id, project_repo)?;
         *effective_lane = (*effective_lane).max(scenario.default_lane);
-        apply_prompt_override(
-            prompt_sel,
-            scenario.prompt_override.as_deref(),
-            &scenario.prompt_version,
-        );
+        if allow_prompt_override {
+            apply_prompt_override(
+                prompt_sel,
+                scenario.prompt_override.as_deref(),
+                &scenario.prompt_version,
+            );
+        }
         apply_skill_ops(active_skills, &scenario.skills);
         merge_ratchets(scenario_ratchets, &scenario.ratchets);
     }
@@ -229,6 +350,8 @@ pub fn resolve_bundle(
         default_prompt_id(req.role, req.worker_role).to_string(),
         VersionPin::Latest,
     );
+    // Keep specialized orchestration prompt IDs isolated from generic Global/Project/Role overrides.
+    let allow_generic_prompt_override = !is_specialized_orchestration_role(req.worker_role);
     let mut active_skills: BTreeMap<String, (SkillActivationMode, VersionPin)> = BTreeMap::new();
     let mut effective_lane = req.task.map_or(RiskLane::Standard, |t| t.lane);
 
@@ -252,6 +375,7 @@ pub fn resolve_bundle(
             &mut active_skills,
             &mut effective_lane,
             &mut ratchets,
+            allow_generic_prompt_override,
         )?;
     }
 
@@ -268,6 +392,7 @@ pub fn resolve_bundle(
             &mut active_skills,
             &mut effective_lane,
             &mut ratchets,
+            allow_generic_prompt_override,
         )?;
     }
 
@@ -283,6 +408,7 @@ pub fn resolve_bundle(
             &mut active_skills,
             &mut effective_lane,
             &mut ratchets,
+            allow_generic_prompt_override,
         )?;
     }
     for binding in req.bindings.iter().filter(|b| {
@@ -296,6 +422,7 @@ pub fn resolve_bundle(
             &mut active_skills,
             &mut effective_lane,
             &mut ratchets,
+            allow_generic_prompt_override,
         )?;
     }
     if let Some(bot_id) = req.bot_id {
@@ -311,6 +438,7 @@ pub fn resolve_bundle(
                 &mut active_skills,
                 &mut effective_lane,
                 &mut ratchets,
+                true,
             )?;
         }
     }
@@ -329,6 +457,7 @@ pub fn resolve_bundle(
                 &mut active_skills,
                 &mut effective_lane,
                 &mut ratchets,
+                true,
             )?;
         }
         for scenario_id in &task.scenarios {
@@ -408,7 +537,7 @@ pub fn resolve_bundle(
         .unwrap_or_else(|| req.role.default_model_slot());
 
     let mut allowed_swarmoo_tools = if prompt_asset.frontmatter.tools.is_empty() {
-        default_tools_for_role(req.role)
+        default_tools_for_role(req.role, req.worker_role)
     } else {
         prompt_asset.frontmatter.tools.clone()
     };
@@ -416,6 +545,22 @@ pub fn resolve_bundle(
         if !allowed_swarmoo_tools.iter().any(|t| t == required) {
             allowed_swarmoo_tools.push(required.to_string());
         }
+    }
+    let is_planner = matches!(req.worker_role, Some(WorkerRunRole::Planner))
+        || (req.worker_role.is_none() && req.role == BotRole::Planner);
+    let is_orch_auditor = matches!(
+        req.worker_role,
+        Some(
+            WorkerRunRole::Challenger
+                | WorkerRunRole::SpecAuditor
+                | WorkerRunRole::AdversarialAuditor
+        )
+    );
+    if !is_planner {
+        allowed_swarmoo_tools.retain(|t| t != "orchestration_propose_plan");
+    }
+    if !is_orch_auditor {
+        allowed_swarmoo_tools.retain(|t| t != "orchestration_audit_submit");
     }
     if read_only {
         allowed_swarmoo_tools.retain(|t| !MUTATING_SWARMOO_TOOLS.contains(&t.as_str()));

@@ -1,7 +1,9 @@
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use swarmoo_core::SafetyMode;
 
+use crate::error::WorktreeError;
 use crate::git::{SAFE_GIT_ARGS, canonical_or_original, run_git};
 use crate::workspace::check_write_allowlist;
 
@@ -501,6 +503,102 @@ fn strict_descendant_within(root: &Path, cwd: &Path, raw_target: &str) -> Option
         return None;
     }
     resolved.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
+}
+
+/// Resolves a relative path strictly inside `worktree_root`, canonicalizing existing
+/// ancestors and following symlinks so `..`, absolute paths, `~`, symlink escapes
+/// (including dangling symlinks), and symlink loops are rejected with `PathEscape`.
+pub fn resolve_contained_path(
+    worktree_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, WorktreeError> {
+    let escape = |reason: String| WorktreeError::PathEscape {
+        path: PathBuf::from(rel_path),
+        reason,
+    };
+    if rel_path.trim().is_empty() || rel_path.starts_with('~') {
+        return Err(escape("path must be a non-empty relative path".into()));
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return Err(escape("absolute paths are not allowed".into()));
+    }
+    let canon_root = canonical_or_original(worktree_root);
+    let mut current = canon_root.clone();
+    let mut hops: u32 = 0;
+
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                if current == canon_root || !current.pop() || !current.starts_with(&canon_root) {
+                    return Err(escape("path traverses outside worktree".into()));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(escape("absolute path component is not allowed".into()));
+            }
+            Component::Normal(seg) => {
+                current.push(seg);
+                current = follow_and_check_contained(&canon_root, current, &mut hops, rel_path)?;
+            }
+        }
+    }
+
+    if current == canon_root || !current.starts_with(&canon_root) {
+        return Err(escape("resolved path escapes or equals worktree root".into()));
+    }
+    Ok(current)
+}
+
+fn follow_and_check_contained(
+    canon_root: &Path,
+    mut candidate: PathBuf,
+    hops: &mut u32,
+    raw_rel: &str,
+) -> Result<PathBuf, WorktreeError> {
+    let escape = |reason: String| WorktreeError::PathEscape {
+        path: PathBuf::from(raw_rel),
+        reason,
+    };
+    loop {
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            if !canon.starts_with(canon_root) {
+                return Err(escape("symlink target escapes worktree".into()));
+            }
+            return Ok(canon);
+        }
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            // Non-existent child under an already-canonicalized in-tree parent.
+            if !candidate.starts_with(canon_root) {
+                return Err(escape("path escapes worktree".into()));
+            }
+            return Ok(candidate);
+        };
+        if !meta.file_type().is_symlink() {
+            let resolved = canonical_or_original(&candidate);
+            if !resolved.starts_with(canon_root) {
+                return Err(escape("path escapes worktree".into()));
+            }
+            return Ok(resolved);
+        }
+        *hops += 1;
+        if *hops > 32 {
+            return Err(escape("symlink loop exceeds hop limit".into()));
+        }
+        let target = fs::read_link(&candidate)?;
+        let next = if target.is_absolute() {
+            lexical_normalize(&target)
+        } else {
+            let parent = candidate.parent().unwrap_or(canon_root);
+            lexical_normalize(&parent.join(&target))
+        };
+        let next_resolved = resolve_deepest_existing(&next).unwrap_or(next);
+        if !next_resolved.starts_with(canon_root) {
+            return Err(escape("dangling symlink target escapes worktree".into()));
+        }
+        candidate = next_resolved;
+    }
 }
 
 fn resolve_deepest_existing(lexical: &Path) -> Option<PathBuf> {

@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -29,6 +29,7 @@ use crate::bot_hub::{self, release_bot_sessions_on_shutdown};
 use crate::bot_session::BotRuntime;
 use crate::collab;
 use crate::debug_api::DebugApiConfig;
+use crate::orchestrator::auth::{CallerPrincipal, WorkerTokenRegistry, authorize_request};
 use crate::pty_backend::{NativePtyBackend, PtyBackend};
 use crate::ratchet::{NativeRatchetRunner, RatchetExecutor, RatchetRunner};
 use crate::remote::RemoteActor;
@@ -126,6 +127,9 @@ pub struct DaemonCore {
     pub(crate) anti_sleep: AntiSleepController,
     pub(crate) scheduler: Scheduler,
     pub(crate) scheduler_notify: Arc<Notify>,
+    pub(crate) worker_tokens: WorkerTokenRegistry,
+    pub(crate) orchestration: crate::orchestrator::OrchestrationState,
+    dispatch_orch_first: AtomicBool,
     event_seq: AtomicU64,
     event_log: Mutex<VecDeque<EventRecord>>,
     event_tx: broadcast::Sender<IpcEvent>,
@@ -156,6 +160,7 @@ impl DaemonCore {
             deps.remote_bind_addr,
             deps.tunnel_backend,
         ));
+        crate::orchestrator::reconcile_on_boot(&store, &worktrees, &paths, now).await?;
         let scheduler = Scheduler::new();
         if let Ok(leases) = store.list_scope_leases(None) {
             scheduler.hydrate_leases(leases);
@@ -186,6 +191,9 @@ impl DaemonCore {
             anti_sleep: AntiSleepController::new(enable_os_inhibit),
             scheduler,
             scheduler_notify: Arc::new(Notify::new()),
+            worker_tokens: WorkerTokenRegistry::new(),
+            orchestration: crate::orchestrator::OrchestrationState::new(),
+            dispatch_orch_first: AtomicBool::new(false),
             event_seq: AtomicU64::new(0),
             event_log: Mutex::new(VecDeque::with_capacity(EVENT_LOG_CAPACITY)),
             event_tx,
@@ -209,6 +217,10 @@ impl DaemonCore {
 
     pub fn scheduler(&self) -> &Scheduler {
         &self.scheduler
+    }
+
+    pub fn worker_tokens(&self) -> &WorkerTokenRegistry {
+        &self.worker_tokens
     }
 
     pub fn scheduler_notify(&self) -> &Arc<Notify> {
@@ -357,12 +369,25 @@ impl DaemonCore {
 
     pub async fn dispatch_scheduler(self: &Arc<Self>, now: i64) {
         let _ = collab::dispatch_next_event(self, now).await;
-        scheduler::dispatch_ready(self, now).await;
+        if self.dispatch_orch_first.fetch_xor(true, Ordering::AcqRel) {
+            crate::orchestrator::dispatch_tick(self, now).await;
+            scheduler::dispatch_ready(self, now).await;
+        } else {
+            scheduler::dispatch_ready(self, now).await;
+            crate::orchestrator::dispatch_tick(self, now).await;
+        }
     }
 
     pub async fn maintenance_tick(self: &Arc<Self>, now: i64) {
         bot_hub::run_session_maintenance(self, now).await;
-        scheduler::dispatch_ready(self, now).await;
+        crate::orchestrator::stall_monitor_tick(self, now).await;
+        if self.dispatch_orch_first.fetch_xor(true, Ordering::AcqRel) {
+            crate::orchestrator::dispatch_tick(self, now).await;
+            scheduler::dispatch_ready(self, now).await;
+        } else {
+            scheduler::dispatch_ready(self, now).await;
+            crate::orchestrator::dispatch_tick(self, now).await;
+        }
     }
 
     pub async fn tick(self: &Arc<Self>, now: i64) {
@@ -414,6 +439,10 @@ impl DaemonCore {
             .list_worker_runs(None, None, Some(WorkerRunStatus::Running), None)
             .map_err(err_store)?;
         let scope_leases = self.scheduler.list_leases(None);
+        let orchestrations = self
+            .store
+            .list_orchestration_run_summaries(None, None, None)
+            .unwrap_or_default();
         let quota = self.last_quota.lock().clone();
         let remote = self.remote.status();
         let config = self.config.lock().clone();
@@ -425,6 +454,7 @@ impl DaemonCore {
             user_inbox,
             active_runs,
             scope_leases,
+            orchestrations,
             quota,
             ledger,
             remote,
@@ -433,6 +463,21 @@ impl DaemonCore {
     }
 
     pub async fn handle_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
+        self.handle_request_with_token(req, None).await
+    }
+
+    pub async fn handle_request_with_token(
+        self: &Arc<Self>,
+        req: IpcRequest,
+        worker_token: Option<&str>,
+    ) -> IpcResponse {
+        let principal = match self.worker_tokens.resolve(worker_token) {
+            Ok(p) => p,
+            Err((code, message)) => return IpcResponse::Error { code, message },
+        };
+        if let Err((code, message)) = authorize_request(self, &principal, &req) {
+            return IpcResponse::Error { code, message };
+        }
         let emits_workspace_change = matches!(
             &req,
             IpcRequest::ProjectUpsert(_)
@@ -452,7 +497,7 @@ impl DaemonCore {
                 | IpcRequest::TaskDelete { .. }
                 | IpcRequest::TemplateImport { .. }
         );
-        match self.dispatch_request(req).await {
+        match Box::pin(self.dispatch_request(req, &principal)).await {
             Ok(resp) => {
                 if emits_workspace_change && resp.is_ok() {
                     self.emit_event(IpcEvent::WorkspaceChanged);
@@ -466,6 +511,7 @@ impl DaemonCore {
     async fn dispatch_request(
         self: &Arc<Self>,
         req: IpcRequest,
+        principal: &CallerPrincipal,
     ) -> Result<IpcResponse, (String, String)> {
         match req {
             IpcRequest::Ping => Ok(IpcResponse::ack("pong")),
@@ -753,11 +799,18 @@ impl DaemonCore {
             IpcRequest::WorkerRunList {
                 project_id,
                 task_id,
+                orchestration_run_id,
                 status,
                 limit,
             } => Ok(IpcResponse::WorkerRuns(
                 self.store
-                    .list_worker_runs(project_id.as_deref(), task_id.as_deref(), status, limit)
+                    .list_worker_runs_filtered(
+                        project_id.as_deref(),
+                        task_id.as_deref(),
+                        orchestration_run_id.as_deref(),
+                        status,
+                        limit,
+                    )
                     .map_err(err_store)?,
             )),
             IpcRequest::WorkerRunGet { run_id } => {
@@ -974,6 +1027,191 @@ impl DaemonCore {
                     .map_err(|e| ("remote_error".into(), e))?;
                 Ok(IpcResponse::RemoteStatus(status))
             }
+            IpcRequest::OrchestrationStart(spec) => Ok(IpcResponse::OrchestrationRun(
+                Box::pin(crate::orchestrator::start_run(self, spec)).await?,
+            )),
+            IpcRequest::OrchestrationList {
+                project_id,
+                strategy,
+                status,
+                limit,
+            } => Ok(IpcResponse::OrchestrationRuns(
+                crate::orchestrator::list_runs(
+                    self,
+                    project_id.as_deref(),
+                    strategy,
+                    status,
+                    limit,
+                )?,
+            )),
+            IpcRequest::OrchestrationGet { run_id } => Ok(IpcResponse::OrchestrationRun(
+                crate::orchestrator::get_run(self, &run_id)?,
+            )),
+            IpcRequest::OrchestrationCancel { run_id } => Ok(IpcResponse::OrchestrationRun(
+                Box::pin(crate::orchestrator::cancel_run(self, &run_id)).await?,
+            )),
+            IpcRequest::OrchestrationAuditSubmit {
+                run_id,
+                milestone_scope,
+                layer,
+                approved,
+                summary,
+                findings,
+                winner_candidate,
+            } => Ok(IpcResponse::AuditVerdict(
+                Box::pin(crate::orchestrator::submit_audit(
+                    self,
+                    principal,
+                    &run_id,
+                    &milestone_scope,
+                    layer,
+                    approved,
+                    summary,
+                    findings,
+                    winner_candidate,
+                ))
+                .await?,
+            )),
+            IpcRequest::SwarmBusPost {
+                run_id,
+                channel,
+                kind,
+                content,
+                mentions,
+                reply_to_seq,
+                requires_ack,
+            } => Ok(IpcResponse::SwarmBusMessage(
+                Box::pin(crate::orchestrator::bus::post_bus_message(
+                    self,
+                    principal,
+                    &run_id,
+                    channel,
+                    kind,
+                    content,
+                    mentions,
+                    reply_to_seq,
+                    requires_ack,
+                ))
+                .await?,
+            )),
+            IpcRequest::SwarmBusRead {
+                run_id,
+                channel,
+                since_seq,
+                limit,
+                mention_target,
+            } => Ok(IpcResponse::SwarmBusMessages(
+                crate::orchestrator::bus::read_bus_messages(
+                    self,
+                    &run_id,
+                    channel.as_deref(),
+                    since_seq,
+                    limit,
+                    mention_target.as_deref(),
+                )?,
+            )),
+            IpcRequest::SwarmBusAck { run_id, seq } => Ok(IpcResponse::SwarmBusMessage(
+                Box::pin(crate::orchestrator::bus::ack_bus_message(
+                    self, principal, &run_id, seq,
+                ))
+                .await?,
+            )),
+            IpcRequest::OrchestrationPause { run_id, reason } => Ok(IpcResponse::OrchestrationRun(
+                Box::pin(crate::orchestrator::teamwork::pause_run(self, &run_id, reason)).await?,
+            )),
+            IpcRequest::OrchestrationResume {
+                run_id,
+                steering_note,
+                add_constraints,
+                budget_top_up,
+                retry_milestone_id,
+            } => Ok(IpcResponse::OrchestrationRun(
+                Box::pin(crate::orchestrator::teamwork::resume_run(
+                    self,
+                    &run_id,
+                    steering_note,
+                    add_constraints,
+                    budget_top_up,
+                    retry_milestone_id,
+                ))
+                .await?,
+            )),
+            IpcRequest::OrchestrationRotate { run_id, reason } => {
+                let ho = Box::pin(crate::orchestrator::handoff_ops::rotate_generation(
+                    self,
+                    &run_id,
+                    reason.as_deref().unwrap_or("manual_rotate"),
+                    true,
+                ))
+                .await?;
+                Ok(IpcResponse::GenerationHandoff(Some(ho)))
+            }
+            IpcRequest::OrchestrationProposePlan { run_id, proposal } => {
+                Ok(IpcResponse::OrchestrationRun(
+                    Box::pin(crate::orchestrator::teamwork::propose_plan(
+                        self, principal, &run_id, proposal,
+                    ))
+                    .await?,
+                ))
+            }
+            IpcRequest::OrchestrationApprovePlan {
+                run_id,
+                approved,
+                note,
+            } => Ok(IpcResponse::OrchestrationRun(
+                Box::pin(crate::orchestrator::teamwork::approve_plan(
+                    self, &run_id, approved, note,
+                ))
+                .await?,
+            )),
+            IpcRequest::OrchestrationApproveRatchet {
+                run_id,
+                proposed_ratchet_id,
+                approved,
+                note,
+            } => Ok(IpcResponse::ProposedRatchet(
+                Box::pin(crate::orchestrator::teamwork::approve_ratchet(
+                    self,
+                    &run_id,
+                    &proposed_ratchet_id,
+                    approved,
+                    note,
+                ))
+                .await?,
+            )),
+            IpcRequest::OrchestrationAdjudicateFinding {
+                run_id,
+                milestone_scope,
+                audit_attempt,
+                layer,
+                finding_index,
+                adjudication,
+                note,
+            } => Ok(IpcResponse::AuditVerdict(
+                Box::pin(crate::orchestrator::audit::adjudicate_finding(
+                    self,
+                    &run_id,
+                    &milestone_scope,
+                    audit_attempt,
+                    layer,
+                    finding_index,
+                    adjudication,
+                    note,
+                ))
+                .await?,
+            )),
+            IpcRequest::OrchestrationHandoffGet {
+                run_id,
+                generation,
+                handoff_id,
+            } => Ok(IpcResponse::GenerationHandoff(
+                crate::orchestrator::handoff_ops::get_handoff(
+                    self,
+                    &run_id,
+                    generation,
+                    handoff_id.as_deref(),
+                )?,
+            )),
         }
     }
 

@@ -39,6 +39,10 @@ fn mk_task(id: &str, project_id: &str, lane: RiskLane, status: TaskStatus) -> Bl
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     }
 }
 
@@ -66,6 +70,9 @@ fn mk_run(id: &str, project_id: &str, task_id: &str, status: WorkerRunStatus, si
         error_summary: None,
         started_at: 100,
         finished_at: None,
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
     }
 }
 
@@ -143,12 +150,12 @@ async fn migrates_real_v1_sqlite_fixture_to_v2_and_purges_human_bot() {
         .unwrap();
     }
 
-    let store = SwarmooStore::open(&db_path).expect("migrate v1 -> v2");
+    let store = SwarmooStore::open(&db_path).expect("migrate v1 -> v2 -> v3");
     let conn = Connection::open(&db_path).unwrap();
     let user_version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
 
     // Legacy 'human' bot row is purged; valid worker remains.
     let bots = store.list_bots(Some("p1")).unwrap();

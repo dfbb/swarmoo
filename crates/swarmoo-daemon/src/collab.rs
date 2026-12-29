@@ -413,10 +413,20 @@ pub(crate) async fn resolve_inbox(
     approved: bool,
     note: Option<String>,
 ) -> Result<InboxItem, (String, String)> {
-    let was_pending = matches!(
-        core.store.get_inbox_item(item_id).ok().flatten(),
-        Some(ref it) if it.status == InboxStatus::Pending
-    );
+    let existing = core.store.get_inbox_item(item_id).ok().flatten();
+    if let Some(ref it) = existing
+        && let Some(resolved) =
+            crate::orchestrator::try_resolve_orchestration_inbox(core, it, approved, note.as_deref())
+                .await?
+    {
+        core.emit_event(IpcEvent::InboxUpdated {
+            item_id: resolved.id.clone(),
+            scope: format!("{:?}", resolved.scope).to_lowercase(),
+        });
+        core.notify_scheduler();
+        return Ok(resolved);
+    }
+    let was_pending = matches!(existing, Some(ref it) if it.status == InboxStatus::Pending);
     let status = if approved {
         InboxStatus::Approved
     } else {
@@ -1101,6 +1111,10 @@ pub(crate) fn capability_preview(
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: Vec::new(),
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: Vec::new(),
     });
     let bundle = core
         .capabilities

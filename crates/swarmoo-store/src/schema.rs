@@ -2,7 +2,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::Result;
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 pub const WRITER_PRAGMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -117,10 +117,15 @@ CREATE TABLE IF NOT EXISTS blackboard_tasks (
     pow_evidence_json TEXT,
     review_rounds INTEGER NOT NULL DEFAULT 0,
     ratchet_attempts INTEGER NOT NULL DEFAULT 0,
-    review_reports_json TEXT NOT NULL DEFAULT '[]'
+    review_reports_json TEXT NOT NULL DEFAULT '[]',
+    orchestration_run_id TEXT,
+    milestone_id TEXT,
+    local_task_id TEXT,
+    criteria_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON blackboard_tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON blackboard_tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_orch_run ON blackboard_tasks(orchestration_run_id);
 
 CREATE TABLE IF NOT EXISTS event_queue (
     id TEXT PRIMARY KEY,
@@ -192,10 +197,14 @@ CREATE TABLE IF NOT EXISTS worker_runs (
     fallback_warning TEXT,
     error_summary TEXT,
     started_at INTEGER NOT NULL,
-    finished_at INTEGER
+    finished_at INTEGER,
+    orchestration_run_id TEXT,
+    milestone_id TEXT,
+    generation INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_worker_runs_task ON worker_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_worker_runs_project_status ON worker_runs(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_orch_run ON worker_runs(orchestration_run_id);
 
 CREATE TABLE IF NOT EXISTS scope_leases (
     lease_id TEXT PRIMARY KEY,
@@ -240,7 +249,167 @@ CREATE TABLE IF NOT EXISTS skill_telemetry (
     last_caller_id TEXT
 );
 
-PRAGMA user_version = 2;
+CREATE TABLE IF NOT EXISTS orchestration_runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    entry_alias TEXT,
+    objective TEXT NOT NULL,
+    constraints_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    paused_from_status TEXT,
+    paused_cursor_json TEXT,
+    pause_reason_json TEXT,
+    stop_reason TEXT,
+    audit_config_version INTEGER NOT NULL DEFAULT 1,
+    config_json TEXT NOT NULL,
+    branch TEXT,
+    base_commit_sha TEXT,
+    best_verified_commit_sha TEXT,
+    landing_status_json TEXT,
+    current_round INTEGER NOT NULL DEFAULT 0,
+    current_generation INTEGER NOT NULL DEFAULT 1,
+    consecutive_plateau_rounds INTEGER NOT NULL DEFAULT 0,
+    last_diff_digest TEXT,
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_orch_runs_project_status
+    ON orchestration_runs(project_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS orchestration_milestones (
+    run_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    seq_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    deps_json TEXT NOT NULL DEFAULT '[]',
+    execution_mode TEXT NOT NULL DEFAULT 'single_worker',
+    scope TEXT NOT NULL DEFAULT 'repo-root',
+    write_allowlist_json TEXT NOT NULL DEFAULT '[]',
+    protected_paths_json TEXT NOT NULL DEFAULT '[]',
+    allow_test_modification INTEGER NOT NULL DEFAULT 0,
+    required_audit_layers_json TEXT NOT NULL,
+    criteria_json TEXT NOT NULL DEFAULT '[]',
+    ratchet_ids_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    audit_attempts INTEGER NOT NULL DEFAULT 0,
+    audit_base_commit_sha TEXT,
+    checkpoint_commit_sha TEXT,
+    worktree_path TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_orch_milestones_run ON orchestration_milestones(run_id, seq_order);
+
+CREATE TABLE IF NOT EXISTS orchestration_generations (
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    milestone_id TEXT,
+    trigger_reason TEXT NOT NULL,
+    turns_executed INTEGER NOT NULL DEFAULT 0,
+    no_progress_streak INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    PRIMARY KEY (run_id, generation)
+);
+
+CREATE TABLE IF NOT EXISTS generation_handoffs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    generation_from INTEGER NOT NULL,
+    generation_to INTEGER NOT NULL,
+    handoff_kind TEXT NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    deterministic_truth_json TEXT NOT NULL,
+    truth_sha256 TEXT NOT NULL,
+    distilled_json TEXT,
+    distiller_status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_handoffs_unique_rotation
+    ON generation_handoffs(run_id, generation_to)
+    WHERE handoff_kind != 'failover';
+CREATE INDEX IF NOT EXISTS idx_handoffs_run_gen
+    ON generation_handoffs(run_id, generation_to DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_verdicts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    milestone_scope TEXT NOT NULL,
+    audit_attempt INTEGER NOT NULL,
+    layer TEXT NOT NULL,
+    audited_diff_digest TEXT NOT NULL,
+    audited_base_commit_sha TEXT,
+    audit_config_version INTEGER NOT NULL,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    auditor_run_id TEXT,
+    auditor_engine TEXT,
+    approved INTEGER NOT NULL,
+    winner_candidate TEXT,
+    summary TEXT NOT NULL,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    UNIQUE(run_id, milestone_scope, audit_attempt, layer)
+);
+
+CREATE TABLE IF NOT EXISTS proposed_ratchets (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    milestone_id TEXT,
+    proposed_by_run_id TEXT NOT NULL,
+    ratchet_json TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    status TEXT NOT NULL,
+    inbox_item_id TEXT,
+    resolved_by TEXT,
+    resolved_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proposed_ratchets_run ON proposed_ratchets(run_id, status);
+
+CREATE TABLE IF NOT EXISTS swarm_bus_messages (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'general',
+    sender_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    reply_to_seq INTEGER,
+    requires_ack INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_bus_channel ON swarm_bus_messages(run_id, channel, seq);
+
+CREATE TABLE IF NOT EXISTS swarm_bus_acks (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    actor_id TEXT NOT NULL,
+    acked_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq, actor_id)
+);
+
+CREATE TABLE IF NOT EXISTS swarm_stall_records (
+    fingerprint TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    stall_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    nudge_count INTEGER NOT NULL DEFAULT 0,
+    last_nudged_at INTEGER,
+    escalated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_stalls_run ON swarm_stall_records(run_id, escalated);
+
+PRAGMA user_version = 3;
 "#;
 
 const V2_NEW_TABLES_SQL: &str = r#"
@@ -268,10 +437,14 @@ CREATE TABLE IF NOT EXISTS worker_runs (
     fallback_warning TEXT,
     error_summary TEXT,
     started_at INTEGER NOT NULL,
-    finished_at INTEGER
+    finished_at INTEGER,
+    orchestration_run_id TEXT,
+    milestone_id TEXT,
+    generation INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_worker_runs_task ON worker_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_worker_runs_project_status ON worker_runs(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_orch_run ON worker_runs(orchestration_run_id);
 
 CREATE TABLE IF NOT EXISTS scope_leases (
     lease_id TEXT PRIMARY KEY,
@@ -339,21 +512,217 @@ const V2_TASK_COLUMNS: &[(&str, &str)] = &[
 pub(crate) fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(WRITER_PRAGMA_SQL)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing: Vec<String> = {
-        let mut stmt = tx.prepare("PRAGMA table_info(blackboard_tasks)")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (col, spec) in V2_TASK_COLUMNS {
-        if !existing.iter().any(|c| c == col) {
-            tx.execute_batch(&format!(
-                "ALTER TABLE blackboard_tasks ADD COLUMN {col} {spec};"
-            ))?;
-        }
-    }
+    add_missing_columns(&tx, "blackboard_tasks", V2_TASK_COLUMNS)?;
     tx.execute("DELETE FROM bots WHERE role = 'human'", [])?;
     tx.execute_batch(V2_NEW_TABLES_SQL)?;
     tx.execute_batch("PRAGMA user_version = 2;")?;
     tx.commit()?;
+    Ok(())
+}
+
+const V3_TASK_COLUMNS: &[(&str, &str)] = &[
+    ("orchestration_run_id", "TEXT"),
+    ("milestone_id", "TEXT"),
+    ("local_task_id", "TEXT"),
+    ("criteria_json", "TEXT NOT NULL DEFAULT '[]'"),
+];
+
+const V3_WORKER_RUN_COLUMNS: &[(&str, &str)] = &[
+    ("orchestration_run_id", "TEXT"),
+    ("milestone_id", "TEXT"),
+    ("generation", "INTEGER"),
+];
+
+const V3_NEW_TABLES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_tasks_orch_run ON blackboard_tasks(orchestration_run_id);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_orch_run ON worker_runs(orchestration_run_id);
+
+CREATE TABLE IF NOT EXISTS orchestration_runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    entry_alias TEXT,
+    objective TEXT NOT NULL,
+    constraints_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    paused_from_status TEXT,
+    paused_cursor_json TEXT,
+    pause_reason_json TEXT,
+    stop_reason TEXT,
+    audit_config_version INTEGER NOT NULL DEFAULT 1,
+    config_json TEXT NOT NULL,
+    branch TEXT,
+    base_commit_sha TEXT,
+    best_verified_commit_sha TEXT,
+    landing_status_json TEXT,
+    current_round INTEGER NOT NULL DEFAULT 0,
+    current_generation INTEGER NOT NULL DEFAULT 1,
+    consecutive_plateau_rounds INTEGER NOT NULL DEFAULT 0,
+    last_diff_digest TEXT,
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_orch_runs_project_status
+    ON orchestration_runs(project_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS orchestration_milestones (
+    run_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    seq_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    deps_json TEXT NOT NULL DEFAULT '[]',
+    execution_mode TEXT NOT NULL DEFAULT 'single_worker',
+    scope TEXT NOT NULL DEFAULT 'repo-root',
+    write_allowlist_json TEXT NOT NULL DEFAULT '[]',
+    protected_paths_json TEXT NOT NULL DEFAULT '[]',
+    allow_test_modification INTEGER NOT NULL DEFAULT 0,
+    required_audit_layers_json TEXT NOT NULL,
+    criteria_json TEXT NOT NULL DEFAULT '[]',
+    ratchet_ids_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    audit_attempts INTEGER NOT NULL DEFAULT 0,
+    audit_base_commit_sha TEXT,
+    checkpoint_commit_sha TEXT,
+    worktree_path TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_orch_milestones_run ON orchestration_milestones(run_id, seq_order);
+
+CREATE TABLE IF NOT EXISTS orchestration_generations (
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    milestone_id TEXT,
+    trigger_reason TEXT NOT NULL,
+    turns_executed INTEGER NOT NULL DEFAULT 0,
+    no_progress_streak INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    PRIMARY KEY (run_id, generation)
+);
+
+CREATE TABLE IF NOT EXISTS generation_handoffs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    generation_from INTEGER NOT NULL,
+    generation_to INTEGER NOT NULL,
+    handoff_kind TEXT NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    deterministic_truth_json TEXT NOT NULL,
+    truth_sha256 TEXT NOT NULL,
+    distilled_json TEXT,
+    distiller_status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_handoffs_unique_rotation
+    ON generation_handoffs(run_id, generation_to)
+    WHERE handoff_kind != 'failover';
+CREATE INDEX IF NOT EXISTS idx_handoffs_run_gen
+    ON generation_handoffs(run_id, generation_to DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_verdicts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    milestone_scope TEXT NOT NULL,
+    audit_attempt INTEGER NOT NULL,
+    layer TEXT NOT NULL,
+    audited_diff_digest TEXT NOT NULL,
+    audited_base_commit_sha TEXT,
+    audit_config_version INTEGER NOT NULL,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    auditor_run_id TEXT,
+    auditor_engine TEXT,
+    approved INTEGER NOT NULL,
+    winner_candidate TEXT,
+    summary TEXT NOT NULL,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    UNIQUE(run_id, milestone_scope, audit_attempt, layer)
+);
+
+CREATE TABLE IF NOT EXISTS proposed_ratchets (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    milestone_id TEXT,
+    proposed_by_run_id TEXT NOT NULL,
+    ratchet_json TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    status TEXT NOT NULL,
+    inbox_item_id TEXT,
+    resolved_by TEXT,
+    resolved_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proposed_ratchets_run ON proposed_ratchets(run_id, status);
+
+CREATE TABLE IF NOT EXISTS swarm_bus_messages (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'general',
+    sender_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    reply_to_seq INTEGER,
+    requires_ack INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_bus_channel ON swarm_bus_messages(run_id, channel, seq);
+
+CREATE TABLE IF NOT EXISTS swarm_bus_acks (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    actor_id TEXT NOT NULL,
+    acked_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq, actor_id)
+);
+
+CREATE TABLE IF NOT EXISTS swarm_stall_records (
+    fingerprint TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    stall_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    nudge_count INTEGER NOT NULL DEFAULT 0,
+    last_nudged_at INTEGER,
+    escalated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_stalls_run ON swarm_stall_records(run_id, escalated);
+"#;
+
+pub(crate) fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(WRITER_PRAGMA_SQL)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    add_missing_columns(&tx, "blackboard_tasks", V3_TASK_COLUMNS)?;
+    add_missing_columns(&tx, "worker_runs", V3_WORKER_RUN_COLUMNS)?;
+    tx.execute_batch(V3_NEW_TABLES_SQL)?;
+    tx.execute_batch("PRAGMA user_version = 3;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn add_missing_columns(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<()> {
+    let existing: Vec<String> = {
+        let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (col, spec) in columns {
+        if !existing.iter().any(|c| c == col) {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {spec};"))?;
+        }
+    }
     Ok(())
 }

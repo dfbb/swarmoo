@@ -3,6 +3,7 @@ pub mod domain;
 pub mod i18n;
 pub mod ipc;
 pub mod ops;
+pub mod orchestration;
 pub mod paths;
 pub mod redact;
 
@@ -32,6 +33,27 @@ pub use ipc::{
     IpcSessionHandle, IpcStream, MAX_IPC_FRAME_BYTES, SleepytokenTickResult, read_frame,
     write_frame,
 };
-pub use ops::{DEFAULT_LIST_LIMIT, RequestContext, validate_review_findings};
+pub use ops::{
+    AuditValidationError, DEFAULT_LIST_LIMIT, RequestContext, validate_audit_verdict,
+    validate_review_findings,
+};
+pub use orchestration::{
+    AuditLayer, AuditSnapshotRef, AuditSummaryRef, AuditVerdict, BudgetTopUp, CheckpointCommit,
+    CompletionCriterion, DEFAULT_CONTEXT_BUDGET_TOKENS, DEFAULT_DISTILLER_MAX_TOKENS,
+    DEFAULT_DISTILLER_TIMEOUT_SECS, DEFAULT_EXPLORE_CANDIDATES, DEFAULT_GENERATION_TOKEN_RATIO,
+    DEFAULT_GENERATION_WALL_CLOCK_SECS, DEFAULT_MAX_AUDIT_ATTEMPTS, DEFAULT_MAX_GENERATIONS,
+    DEFAULT_MAX_ROUNDS, DEFAULT_MAX_STALL_NUDGES, DEFAULT_MAX_TURNS_PER_GENERATION,
+    DEFAULT_MENTION_TIMEOUT_SECS, DEFAULT_NO_PROGRESS_STREAK_LIMIT,
+    DEFAULT_ORCHESTRATION_HOT_MEMORY_BUDGET, DEFAULT_PLATEAU_LIMIT,
+    DEFAULT_STALL_NUDGE_COOLDOWN_SECS, DEFAULT_SWARM_MAX_PARALLEL_WORKERS,
+    DEFAULT_WORKER_IDLE_TIMEOUT_SECS, DeterministicTruthLayer, DistilledContextLayer,
+    DistillerStatus, GenerationHandoff, HandoffKind, LandingStatus, MergePolicy,
+    MilestoneExecutionMode, MilestoneRecord, MilestoneStatus, OrchestrationConfig,
+    OrchestrationGenerationRecord, OrchestrationRunDetail, OrchestrationRunStatus,
+    OrchestrationRunSummary, OrchestrationStartSpec, OrchestrationStrategy,
+    OrchestrationStrategyInput, PauseReason, PlanProposal, ProposedRatchet, ProposedRatchetDraft,
+    ProposedRatchetStatus, RatchetLedgerEntry, StopReason, SwarmBusAck, SwarmBusKind,
+    SwarmBusMessage, SwarmStallRecord, SwarmTaskSpec,
+};
 pub use paths::SwarmooPaths;
-pub use redact::redact_secrets;
+pub use redact::{contains_unredacted_secret, redact_host_paths, redact_secrets};

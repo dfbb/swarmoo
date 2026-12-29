@@ -2,7 +2,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Paragraph;
-use swarmoo_core::{BotState, Locale, WorkerRunStatus, i18n};
+use swarmoo_core::{
+    AuditLayer, BotState, LandingStatus, Locale, OrchestrationRunStatus, WorkerRunStatus, i18n,
+};
 use swarmoo_vt::{RenderCell, Rgb, UnderlineStyle};
 use unicode_width::UnicodeWidthStr;
 
@@ -56,6 +58,27 @@ fn run_status_label(locale: Locale, status: WorkerRunStatus) -> &'static str {
 
 fn short_id(id: &str) -> &str {
     if id.len() <= 8 { id } else { &id[..8] }
+}
+
+fn orch_status_color(status: OrchestrationRunStatus) -> Color {
+    match status {
+        OrchestrationRunStatus::Completed => Color::Green,
+        OrchestrationRunStatus::Running | OrchestrationRunStatus::Planning => Color::Cyan,
+        OrchestrationRunStatus::Rotating | OrchestrationRunStatus::Auditing => Color::Magenta,
+        OrchestrationRunStatus::Paused
+        | OrchestrationRunStatus::AwaitingPlanApproval
+        | OrchestrationRunStatus::StoppedByLimit => Color::Yellow,
+        OrchestrationRunStatus::Escalated | OrchestrationRunStatus::Cancelled => Color::Red,
+    }
+}
+
+fn layer_tag(layer: AuditLayer) -> &'static str {
+    match layer {
+        AuditLayer::DeterministicRatchet => "L1",
+        AuditLayer::SpecConformance => "L2",
+        AuditLayer::AdversarialAudit => "L3",
+        AuditLayer::Challenge => "Chg",
+    }
 }
 
 fn lang_badge(locale: Locale) -> &'static str {
@@ -248,8 +271,9 @@ fn render_top_bar(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
 
     let base_idx = app.bots.len();
     for (offset, run) in app.runs.iter().enumerate() {
-        let active =
-            app.active_run_id.as_deref() == Some(run.id.as_str()) && app.active_bot_id.is_none();
+        let active = app.active_run_id.as_deref() == Some(run.id.as_str())
+            && app.active_bot_id.is_none()
+            && app.active_orchestration_id.is_none();
         let state_lbl = run_status_label(app.locale, run.status);
         let prefix_part = format!(" {}:W:{} [", base_idx + offset + 1, short_id(&run.id));
         if let Some(rect) = draw_tab(
@@ -266,10 +290,178 @@ fn render_top_bar(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
                 .push((rect, TabTarget::WorkerRun(run.id.clone())));
         }
     }
+
+    let orch_base = base_idx + app.runs.len();
+    for (offset, orch) in app.orchestrations.iter().enumerate() {
+        let active = app.active_orchestration_id.as_deref() == Some(orch.id.as_str())
+            && app.active_bot_id.is_none()
+            && app.active_run_id.is_none();
+        let state_lbl = i18n::orchestration_run_status_label(app.locale, orch.status);
+        let prefix_part = format!(" {}:O:{} [", orch_base + offset + 1, short_id(&orch.id));
+        if let Some(rect) = draw_tab(
+            buf,
+            area.y,
+            &mut x,
+            max_tab_x,
+            active,
+            orch_status_color(orch.status),
+            &prefix_part,
+            state_lbl,
+        ) {
+            app.tab_hits
+                .push((rect, TabTarget::Orchestration(orch.id.clone())));
+        }
+    }
+}
+
+fn render_orchestration_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect, run_id: &str) {
+    let Some(orch) = app.orchestrations.iter().find(|o| o.id == run_id) else {
+        let msg = match app.locale {
+            Locale::En => "Orchestration run not found.",
+            Locale::Zh => "未找到该编排运行。",
+        };
+        frame.render_widget(Paragraph::new(msg), area);
+        return;
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let strat = i18n::orchestration_strategy_label(app.locale, orch.strategy);
+    let alias = if orch.entry_alias.as_deref() == Some("goal") {
+        format!(" [{}]", i18n::t(app.locale, "orch.goal_badge"))
+    } else {
+        String::new()
+    };
+    let status_lbl = i18n::orchestration_run_status_label(app.locale, orch.status);
+    let paused_from = orch
+        .paused_from_status
+        .map(|s| format!(" ({}: {})", i18n::t(app.locale, "orch.paused_from"), i18n::orchestration_run_status_label(app.locale, s)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "[{strat}]{alias} {status_lbl}{paused_from} | Gen #{} | Round #{} | {}/{} {}",
+        orch.current_generation,
+        orch.current_round,
+        orch.milestones_completed,
+        orch.milestones_total,
+        i18n::t(app.locale, "orch.tab.milestones"),
+    ));
+    lines.push(format!("{}: {}", i18n::t(app.locale, "orch.objective"), orch.objective));
+    if let Some(branch) = &orch.branch {
+        let landing = match &orch.landing_status {
+            Some(LandingStatus::FallbackKeepBranch { reason, .. }) => format!(" | fallback: {reason}"),
+            Some(LandingStatus::FastForwarded { .. }) => " | fast-forwarded".into(),
+            _ => String::new(),
+        };
+        lines.push(format!("{}: {branch}{landing}", i18n::t(app.locale, "orch.branch")));
+    }
+
+    // Milestones & L1/L2/L3 audit badges
+    lines.push(format!("--- {} ---", i18n::t(app.locale, "orch.tab.milestones")));
+    let audits = app.orch_audits.get(run_id);
+    if let Some(ms_list) = app.orch_milestones.get(run_id)
+        && !ms_list.is_empty()
+    {
+        for ms in ms_list.iter().take(4) {
+            let mut badges = Vec::new();
+            for &layer in &ms.required_audit_layers {
+                let st = audits
+                    .and_then(|rows| {
+                        rows.iter()
+                            .find(|r| r.milestone_scope == ms.id && r.layer == layer)
+                    })
+                    .map(|r| if r.approved { "OK" } else { "BLK" })
+                    .unwrap_or("--");
+                badges.push(format!("{}:{st}", layer_tag(layer)));
+            }
+            let ms_st = i18n::milestone_status_label(app.locale, ms.status);
+            lines.push(format!(
+                "  #{} {} [{ms_st}] {}",
+                ms.seq_order,
+                ms.title,
+                badges.join(" ")
+            ));
+        }
+    } else if let Some(rows) = audits {
+        let badges: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{}:{}:{}", r.milestone_scope, layer_tag(r.layer), if r.approved { "OK" } else { "BLK" }))
+            .collect();
+        if !badges.is_empty() {
+            lines.push(format!("  {}", badges.join(" ")));
+        }
+    } else {
+        lines.push(match app.locale {
+            Locale::En => "  (no milestones loaded yet)".into(),
+            Locale::Zh => "  （暂无里程碑数据）".into(),
+        });
+    }
+
+    // Live read-only Swarm Bus tail
+    lines.push(format!("--- {} ---", i18n::t(app.locale, "orch.tab.bus")));
+    if let Some(bus) = app.orch_bus.get(run_id)
+        && !bus.is_empty()
+    {
+        let start = bus.len().saturating_sub(5);
+        for msg in &bus[start..] {
+            let kind = i18n::swarm_bus_kind_label(app.locale, msg.kind);
+            lines.push(format!(
+                "  #{} [{kind}] {}: {}",
+                msg.seq, msg.sender_id, msg.content
+            ));
+        }
+    } else {
+        lines.push(format!("  {}", i18n::t(app.locale, "orch.bus.empty")));
+    }
+
+    // Active linked Worker Run output tail
+    if let Some(worker_id) = app
+        .runs
+        .iter()
+        .find(|r| r.orchestration_run_id.as_deref() == Some(run_id))
+        .map(|r| r.id.clone())
+        && let Some(pane) = app.worker_panes.get_mut(&worker_id)
+    {
+        let rf = pane.client.render_frame();
+        let tail: Vec<String> = rf
+            .rows_data
+            .iter()
+            .map(|row| {
+                let mut s = String::new();
+                for c in &row.cells {
+                    if c.cell_span == 0 {
+                        continue;
+                    }
+                    if c.grapheme.is_empty() {
+                        s.push(' ');
+                    } else {
+                        for ch in &c.grapheme {
+                            s.push(*ch);
+                        }
+                    }
+                }
+                s.trim_end().to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !tail.is_empty() {
+            lines.push(format!("--- Worker W:{} ---", short_id(&worker_id)));
+            let start = tail.len().saturating_sub(3);
+            for line in &tail[start..] {
+                lines.push(format!("  {line}"));
+            }
+        }
+    }
+
+    let text = lines.join("\n");
+    frame.render_widget(Paragraph::new(text), area);
 }
 
 fn render_active_pane(app: &mut TuiApp, frame: &mut Frame<'_>, area: Rect) {
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    if let Some(orch_id) = app.active_orchestration_id.clone() {
+        render_orchestration_pane(app, frame, area, &orch_id);
         return;
     }
 
@@ -378,9 +570,11 @@ fn render_footer(app: &TuiApp, frame: &mut Frame<'_>, area: Rect) {
             Locale::Zh => format!(" 滚动+{offset}/{total} "),
         });
 
-    let ro_tag = app.active_run_id.as_ref().map(|_| match app.locale {
-        Locale::En => " [RO] ",
-        Locale::Zh => " [只读] ",
+    let ro_tag = (app.active_run_id.is_some() || app.active_orchestration_id.is_some()).then(|| {
+        match app.locale {
+            Locale::En => " [RO] ",
+            Locale::Zh => " [只读] ",
+        }
     });
 
     let mut right_limit = area.x.saturating_add(area.width);

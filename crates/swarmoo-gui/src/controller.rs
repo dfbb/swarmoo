@@ -2,13 +2,16 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use swarmoo_core::{
-    AssetLayer, BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState,
-    CapabilityAsset, CapabilityBinding, CapabilityKind, CapabilityPreviewResult,
+    AssetLayer, AuditLayer, BlackboardEntry, BlackboardTask, Bot, BotRole, BotSpawnSpec, BotState,
+    BudgetTopUp, CapabilityAsset, CapabilityBinding, CapabilityKind, CapabilityPreviewResult,
     CapabilitySummary, CapabilityVersionRecord, ChatMessage, ConfigPatch, EngineKind,
-    FindingAdjudication, InboxCategory, InboxItem, InboxScope, InboxStatus, IpcEvent, IpcRequest,
-    IpcResponse, JrpgTheme, Locale, ModelSlot, PRIORITY_HUMAN, PowEvidence, Project, ProjectSpec,
-    ReviewFinding, RiskLane, SafetyMode, SearchHit, SkillActivationMode, TaskExecutionMode,
-    TaskSpec, TaskStatus, VersionPin, WorkspaceSnapshot, i18n,
+    FindingAdjudication, GenerationHandoff, InboxCategory, InboxItem, InboxScope, InboxStatus,
+    IpcEvent, IpcRequest, IpcResponse, JrpgTheme, Locale, MergePolicy, MilestoneStatus, ModelSlot,
+    OrchestrationRunDetail, OrchestrationRunStatus, OrchestrationRunSummary,
+    OrchestrationStartSpec, OrchestrationStrategyInput, PRIORITY_HUMAN, PowEvidence, Project,
+    ProjectSpec, ReviewFinding, RiskLane, SafetyMode, SearchHit, SkillActivationMode,
+    SwarmBusKind, SwarmBusMessage, TaskExecutionMode, TaskSpec, TaskStatus, VersionPin,
+    WorkerRunRecord, WorkspaceSnapshot, i18n,
 };
 
 use crate::assets::BubbleKind;
@@ -317,6 +320,38 @@ pub struct FormDrafts {
     pub hook_pct: String,
     pub hook_window: String,
     pub hook_cooldown: String,
+    // Orchestration Runs composer, controls & Swarm Bus drafts
+    pub orch_show_new_run: bool,
+    pub orch_objective: String,
+    pub orch_strategy: OrchestrationStrategyInput,
+    pub orch_criteria_text: String,
+    pub orch_constraints: String,
+    pub orch_protected_paths: String,
+    pub orch_write_allowlist: String,
+    pub orch_allow_test_mod: bool,
+    pub orch_auto_decompose: bool,
+    pub orch_require_plan_approval: bool,
+    pub orch_explore_candidates: String,
+    pub orch_max_rounds: String,
+    pub orch_max_generations: String,
+    pub orch_max_parallel: String,
+    pub orch_max_audit_attempts: String,
+    pub orch_merge_policy: MergePolicy,
+    pub orch_max_total_tokens: String,
+    pub orch_max_total_wall_clock_secs: String,
+    pub orch_steering_note: String,
+    pub orch_add_constraint: String,
+    pub orch_topup_rounds: String,
+    pub orch_topup_generations: String,
+    pub orch_topup_audit_attempts: String,
+    pub orch_topup_tokens: String,
+    pub orch_bus_channel_filter: String,
+    pub orch_bus_post_channel: String,
+    pub orch_bus_post_kind: SwarmBusKind,
+    pub orch_bus_post_mentions: String,
+    pub orch_bus_post_content: String,
+    pub orch_bus_reply_to: String,
+    pub orch_adjudication_note: String,
 }
 
 impl Default for FormDrafts {
@@ -384,6 +419,37 @@ impl Default for FormDrafts {
             hook_pct: "10".into(),
             hook_window: "5h".into(),
             hook_cooldown: "300".into(),
+            orch_show_new_run: false,
+            orch_objective: String::new(),
+            orch_strategy: OrchestrationStrategyInput::Teamwork,
+            orch_criteria_text: "clean_git".into(),
+            orch_constraints: String::new(),
+            orch_protected_paths: String::new(),
+            orch_write_allowlist: String::new(),
+            orch_allow_test_mod: false,
+            orch_auto_decompose: true,
+            orch_require_plan_approval: false,
+            orch_explore_candidates: "1".into(),
+            orch_max_rounds: "4".into(),
+            orch_max_generations: "20".into(),
+            orch_max_parallel: "4".into(),
+            orch_max_audit_attempts: "3".into(),
+            orch_merge_policy: MergePolicy::KeepBranch,
+            orch_max_total_tokens: String::new(),
+            orch_max_total_wall_clock_secs: String::new(),
+            orch_steering_note: String::new(),
+            orch_add_constraint: String::new(),
+            orch_topup_rounds: String::new(),
+            orch_topup_generations: String::new(),
+            orch_topup_audit_attempts: String::new(),
+            orch_topup_tokens: String::new(),
+            orch_bus_channel_filter: String::new(),
+            orch_bus_post_channel: "general".into(),
+            orch_bus_post_kind: SwarmBusKind::Progress,
+            orch_bus_post_mentions: String::new(),
+            orch_bus_post_content: String::new(),
+            orch_bus_reply_to: String::new(),
+            orch_adjudication_note: String::new(),
         }
     }
 }
@@ -413,6 +479,13 @@ pub struct GuiController {
     pub selected_task_id: Option<String>,
     pub attached_run_id: Option<String>,
     pub kanban_lane_filter: Option<RiskLane>,
+    pub selected_orchestration_id: Option<String>,
+    pub selected_orchestration: Option<OrchestrationRunDetail>,
+    pub runs_detail_tab: u8,
+    pub orchestration_handoffs: HashMap<String, Vec<GenerationHandoff>>,
+    pub selected_handoff_id: Option<String>,
+    pub orchestration_bus: HashMap<String, Vec<SwarmBusMessage>>,
+    pub orchestration_worker_runs: HashMap<String, Vec<WorkerRunRecord>>,
     pub show_scene: bool,
     pub chat_messages: Vec<ChatMessage>,
     pub capabilities: Vec<CapabilitySummary>,
@@ -490,6 +563,13 @@ impl GuiController {
             selected_task_id: None,
             attached_run_id: None,
             kanban_lane_filter: None,
+            selected_orchestration_id: None,
+            selected_orchestration: None,
+            runs_detail_tab: 0,
+            orchestration_handoffs: HashMap::new(),
+            selected_handoff_id: None,
+            orchestration_bus: HashMap::new(),
+            orchestration_worker_runs: HashMap::new(),
             show_scene: true,
             chat_messages: Vec::new(),
             capabilities: Vec::new(),
@@ -599,6 +679,86 @@ impl GuiController {
             }
             IpcEvent::SchedulerNotice { code, message, .. } => {
                 self.push_toast(ToastLevel::Info, format!("{code}: {message}"));
+            }
+            IpcEvent::OrchestrationUpdated(summary) => {
+                self.upsert_orchestration_summary(summary.clone());
+                if let Some(detail) = self.selected_orchestration.as_mut()
+                    && detail.summary.id == summary.id
+                {
+                    detail.summary = summary.clone();
+                }
+            }
+            IpcEvent::OrchestrationMilestoneUpdated { run_id, milestone } => {
+                if let Some(detail) = self.selected_orchestration.as_mut()
+                    && detail.summary.id == *run_id
+                {
+                    if let Some(existing) = detail
+                        .milestones
+                        .iter_mut()
+                        .find(|m| m.id == milestone.id)
+                    {
+                        *existing = milestone.clone();
+                    } else {
+                        detail.milestones.push(milestone.clone());
+                        detail
+                            .milestones
+                            .sort_by(|a, b| (a.seq_order, &a.id).cmp(&(b.seq_order, &b.id)));
+                    }
+                    let done = detail
+                        .milestones
+                        .iter()
+                        .filter(|m| m.status == MilestoneStatus::Completed)
+                        .count() as u32;
+                    let total = detail.milestones.len() as u32;
+                    detail.summary.milestones_completed = done;
+                    detail.summary.milestones_total = total;
+                    if let Some(sum) = self
+                        .snapshot
+                        .orchestrations
+                        .iter_mut()
+                        .find(|s| s.id == *run_id)
+                    {
+                        sum.milestones_completed = done;
+                        sum.milestones_total = total;
+                    }
+                }
+            }
+            IpcEvent::OrchestrationGenerationRotated {
+                run_id,
+                generation,
+                handoff_id,
+                ..
+            } => {
+                if let Some(sum) = self
+                    .snapshot
+                    .orchestrations
+                    .iter_mut()
+                    .find(|s| s.id == *run_id)
+                {
+                    sum.current_generation = *generation;
+                }
+                if let Some(detail) = self.selected_orchestration.as_mut()
+                    && detail.summary.id == *run_id
+                {
+                    detail.summary.current_generation = *generation;
+                }
+                if self.selected_orchestration_id.as_deref() == Some(run_id.as_str()) {
+                    self.get_orchestration_handoff(
+                        run_id.clone(),
+                        Some(*generation),
+                        Some(handoff_id.clone()),
+                    );
+                }
+            }
+            IpcEvent::OrchestrationAuditRecorded { run_id, .. } => {
+                if self.selected_orchestration_id.as_deref() == Some(run_id.as_str()) {
+                    self.enqueue(IpcRequest::OrchestrationGet {
+                        run_id: run_id.clone(),
+                    });
+                }
+            }
+            IpcEvent::SwarmBusMessageAdded(msg) => {
+                self.push_bus_message(msg.clone());
             }
             IpcEvent::WorkspaceChanged => {
                 self.refresh_snapshot();
@@ -765,7 +925,15 @@ impl GuiController {
                 self.refresh_snapshot();
             }
             IpcResponse::WorkerRuns(runs) => {
-                self.snapshot.active_runs = runs;
+                if let IpcRequest::WorkerRunList {
+                    orchestration_run_id: Some(ref oid),
+                    ..
+                } = request
+                {
+                    self.orchestration_worker_runs.insert(oid.clone(), runs);
+                } else {
+                    self.snapshot.active_runs = runs;
+                }
             }
             IpcResponse::WorkerRun(run) => {
                 self.push_toast(
@@ -968,6 +1136,91 @@ impl GuiController {
                     },
                 );
                 self.refresh_snapshot();
+            }
+            IpcResponse::OrchestrationRun(detail) => {
+                let run_id = detail.summary.id.clone();
+                self.upsert_orchestration_summary(detail.summary.clone());
+                if let Some(handoff) = detail.latest_handoff.clone() {
+                    self.cache_handoff(handoff);
+                }
+                if !detail.worker_runs.is_empty() {
+                    self.orchestration_worker_runs
+                        .insert(run_id.clone(), detail.worker_runs.clone());
+                }
+                if self.selected_orchestration_id.is_none()
+                    || self.selected_orchestration_id.as_deref() == Some(run_id.as_str())
+                {
+                    self.selected_orchestration_id = Some(run_id);
+                    self.selected_orchestration = Some(detail);
+                }
+            }
+            IpcResponse::OrchestrationRuns(runs) => {
+                let is_unfiltered = matches!(
+                    &request,
+                    IpcRequest::OrchestrationList {
+                        project_id: None,
+                        strategy: None,
+                        status: None,
+                        limit: None,
+                    }
+                );
+                if is_unfiltered {
+                    self.snapshot.orchestrations = runs;
+                } else {
+                    for run in runs {
+                        self.upsert_orchestration_summary(run);
+                    }
+                }
+            }
+            IpcResponse::GenerationHandoff(Some(handoff)) => {
+                self.selected_handoff_id = Some(handoff.id.clone());
+                self.cache_handoff(handoff);
+            }
+            IpcResponse::GenerationHandoff(None) => {}
+            IpcResponse::AuditVerdict(verdict) => {
+                if let Some(detail) = self.selected_orchestration.as_mut()
+                    && detail.summary.id == verdict.run_id
+                {
+                    if let Some(existing) = detail
+                        .audit_verdicts
+                        .iter_mut()
+                        .find(|v| v.id == verdict.id)
+                    {
+                        *existing = verdict;
+                    } else {
+                        detail.audit_verdicts.push(verdict);
+                    }
+                }
+            }
+            IpcResponse::ProposedRatchet(prat) => {
+                if let Some(detail) = self.selected_orchestration.as_mut()
+                    && detail.summary.id == prat.run_id
+                {
+                    if let Some(existing) = detail
+                        .proposed_ratchets
+                        .iter_mut()
+                        .find(|p| p.id == prat.id)
+                    {
+                        *existing = prat;
+                    } else {
+                        detail.proposed_ratchets.push(prat);
+                    }
+                }
+            }
+            IpcResponse::SwarmBusMessage(msg) => {
+                self.push_bus_message(msg);
+            }
+            IpcResponse::SwarmBusMessages(msgs) => {
+                if let IpcRequest::SwarmBusRead { ref run_id, .. } = request {
+                    for msg in msgs {
+                        self.push_bus_message(msg);
+                    }
+                    self.orchestration_bus.entry(run_id.clone()).or_default();
+                } else {
+                    for msg in msgs {
+                        self.push_bus_message(msg);
+                    }
+                }
             }
             IpcResponse::Ack { message } => {
                 if matches!(
@@ -1283,6 +1536,13 @@ impl GuiController {
         self.drafts.bb_subtab = 1;
     }
 
+    pub fn open_runs(&mut self) {
+        self.active_tab = NavTab::Kanban;
+        self.drafts.bb_subtab = 2;
+        let pid = self.active_project().map(|p| p.id.clone());
+        self.list_orchestrations(pid, None, None, None);
+    }
+
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
     }
@@ -1438,6 +1698,7 @@ impl GuiController {
             .snapshot
             .tasks
             .iter()
+            .filter(|t| t.orchestration_run_id.is_none())
             .filter(|t| pid.is_none_or(|p| t.project_id == p))
             .filter(|t| lane_filter.is_none_or(|l| t.lane == l))
         {
@@ -1720,6 +1981,230 @@ impl GuiController {
     pub fn run_task_ratchets(&mut self, task_id: impl Into<String>) {
         self.enqueue(IpcRequest::TaskRunRatchets {
             task_id: task_id.into(),
+        });
+    }
+
+    fn upsert_orchestration_summary(&mut self, summary: OrchestrationRunSummary) {
+        if let Some(existing) = self
+            .snapshot
+            .orchestrations
+            .iter_mut()
+            .find(|s| s.id == summary.id)
+        {
+            *existing = summary;
+        } else {
+            self.snapshot.orchestrations.push(summary);
+        }
+    }
+
+    fn cache_handoff(&mut self, handoff: GenerationHandoff) {
+        let entries = self
+            .orchestration_handoffs
+            .entry(handoff.run_id.clone())
+            .or_default();
+        if let Some(existing) = entries.iter_mut().find(|h| h.id == handoff.id) {
+            *existing = handoff;
+        } else {
+            entries.push(handoff);
+            entries.sort_by_key(|h| (h.generation_to, h.created_at));
+        }
+    }
+
+    fn push_bus_message(&mut self, msg: SwarmBusMessage) {
+        let entries = self
+            .orchestration_bus
+            .entry(msg.run_id.clone())
+            .or_default();
+        if let Some(existing) = entries.iter_mut().find(|m| m.seq == msg.seq) {
+            *existing = msg;
+        } else {
+            entries.push(msg);
+            entries.sort_by_key(|m| m.seq);
+        }
+    }
+
+    pub fn list_orchestrations(
+        &mut self,
+        project_id: Option<String>,
+        strategy: Option<OrchestrationStrategyInput>,
+        status: Option<OrchestrationRunStatus>,
+        limit: Option<usize>,
+    ) {
+        self.enqueue(IpcRequest::OrchestrationList {
+            project_id,
+            strategy,
+            status,
+            limit,
+        });
+    }
+
+    pub fn select_orchestration(&mut self, run_id: impl Into<String>) {
+        let run_id = run_id.into();
+        self.selected_orchestration_id = Some(run_id.clone());
+        self.enqueue(IpcRequest::OrchestrationGet {
+            run_id: run_id.clone(),
+        });
+        self.read_swarm_bus(run_id.clone(), None, None, Some(200), None);
+        self.list_orchestration_worker_runs(run_id);
+    }
+
+    pub fn start_orchestration(&mut self, spec: OrchestrationStartSpec) {
+        self.enqueue(IpcRequest::OrchestrationStart(spec));
+    }
+
+    pub fn pause_orchestration(&mut self, run_id: impl Into<String>, reason: Option<String>) {
+        self.enqueue(IpcRequest::OrchestrationPause {
+            run_id: run_id.into(),
+            reason,
+        });
+    }
+
+    pub fn resume_orchestration(
+        &mut self,
+        run_id: impl Into<String>,
+        steering_note: Option<String>,
+        add_constraints: Vec<String>,
+        budget_top_up: Option<BudgetTopUp>,
+        retry_milestone_id: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::OrchestrationResume {
+            run_id: run_id.into(),
+            steering_note,
+            add_constraints,
+            budget_top_up,
+            retry_milestone_id,
+        });
+    }
+
+    pub fn cancel_orchestration(&mut self, run_id: impl Into<String>) {
+        self.enqueue(IpcRequest::OrchestrationCancel {
+            run_id: run_id.into(),
+        });
+    }
+
+    pub fn rotate_orchestration(&mut self, run_id: impl Into<String>, reason: Option<String>) {
+        self.enqueue(IpcRequest::OrchestrationRotate {
+            run_id: run_id.into(),
+            reason,
+        });
+    }
+
+    pub fn approve_orchestration_plan(
+        &mut self,
+        run_id: impl Into<String>,
+        approved: bool,
+        note: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::OrchestrationApprovePlan {
+            run_id: run_id.into(),
+            approved,
+            note,
+        });
+    }
+
+    pub fn approve_proposed_ratchet(
+        &mut self,
+        run_id: impl Into<String>,
+        proposed_ratchet_id: impl Into<String>,
+        approved: bool,
+        note: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::OrchestrationApproveRatchet {
+            run_id: run_id.into(),
+            proposed_ratchet_id: proposed_ratchet_id.into(),
+            approved,
+            note,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn adjudicate_orchestration_finding(
+        &mut self,
+        run_id: impl Into<String>,
+        milestone_scope: impl Into<String>,
+        audit_attempt: u32,
+        layer: AuditLayer,
+        finding_index: usize,
+        adjudication: FindingAdjudication,
+        note: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::OrchestrationAdjudicateFinding {
+            run_id: run_id.into(),
+            milestone_scope: milestone_scope.into(),
+            audit_attempt,
+            layer,
+            finding_index,
+            adjudication,
+            note,
+        });
+    }
+
+    pub fn get_orchestration_handoff(
+        &mut self,
+        run_id: impl Into<String>,
+        generation: Option<u32>,
+        handoff_id: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::OrchestrationHandoffGet {
+            run_id: run_id.into(),
+            generation,
+            handoff_id,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_swarm_bus(
+        &mut self,
+        run_id: impl Into<String>,
+        channel: Option<String>,
+        kind: SwarmBusKind,
+        content: impl Into<String>,
+        mentions: Vec<String>,
+        reply_to_seq: Option<u64>,
+        requires_ack: Option<bool>,
+    ) {
+        self.enqueue(IpcRequest::SwarmBusPost {
+            run_id: run_id.into(),
+            channel,
+            kind,
+            content: content.into(),
+            mentions,
+            reply_to_seq,
+            requires_ack,
+        });
+    }
+
+    pub fn read_swarm_bus(
+        &mut self,
+        run_id: impl Into<String>,
+        channel: Option<String>,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+        mention_target: Option<String>,
+    ) {
+        self.enqueue(IpcRequest::SwarmBusRead {
+            run_id: run_id.into(),
+            channel,
+            since_seq,
+            limit,
+            mention_target,
+        });
+    }
+
+    pub fn ack_swarm_bus(&mut self, run_id: impl Into<String>, seq: u64) {
+        self.enqueue(IpcRequest::SwarmBusAck {
+            run_id: run_id.into(),
+            seq,
+        });
+    }
+
+    pub fn list_orchestration_worker_runs(&mut self, run_id: impl Into<String>) {
+        self.enqueue(IpcRequest::WorkerRunList {
+            project_id: None,
+            task_id: None,
+            orchestration_run_id: Some(run_id.into()),
+            status: None,
+            limit: Some(200),
         });
     }
 

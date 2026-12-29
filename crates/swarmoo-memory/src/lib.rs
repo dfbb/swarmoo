@@ -1,22 +1,36 @@
+mod handoff;
 mod rotation;
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use swarmoo_core::{
-    DEFAULT_HOT_TOKEN_BUDGET, MemoryTier, ResolvedCapabilityBundle, SearchHit,
+    DEFAULT_HOT_TOKEN_BUDGET, DEFAULT_ORCHESTRATION_HOT_MEMORY_BUDGET, DistillerStatus,
+    GenerationHandoff, MemoryTier, ResolvedCapabilityBundle, SearchHit,
 };
 use swarmoo_store::{StoreError, SwarmooStore, project_namespace};
 use thiserror::Error;
 use walkdir::{DirEntry, WalkDir};
 
+pub use crate::handoff::{
+    DEFAULT_HARD_CONSTRAINT, HANDOFF_FORMAT_VERSION, HandoffBuildInput, HandoffBuilder,
+    HandoffValidationError, LiveDbHandoffState, compute_truth_sha256, render_audit_md,
+    render_handoff_md, render_plan_md, sha256_hex, validate_handoff_for_resume,
+    write_audit_mirror, write_failover_handoff_mirror, write_generation_handoff_mirror,
+    write_plan_mirror,
+};
 pub use crate::rotation::{
-    DEFAULT_ROTATION_THRESHOLD, HandoffInput, RotationDecision, RotationReason, SubSessionSummary,
-    build_handoff_md, evaluate_rotation, format_sub_session_summary,
+    DEFAULT_ROTATION_THRESHOLD, GenerationRotationDecision, GenerationRotationInput,
+    GenerationRotationPolicy, GenerationRotationTrigger, HandoffInput, RotationDecision,
+    RotationEvaluator, RotationReason, SubSessionSummary, build_handoff_md, evaluate_rotation,
+    format_sub_session_summary,
 };
 
 pub const HOT_TOKEN_BUDGET: usize = DEFAULT_HOT_TOKEN_BUDGET;
+pub const ORCHESTRATION_HOT_TOKEN_BUDGET: usize = DEFAULT_ORCHESTRATION_HOT_MEMORY_BUDGET;
 pub const ON_DEMAND_RESERVE_TOKENS: usize = 250;
 pub const BLACKBOARD_MIN_RESERVE_TOKENS: usize = 100;
+const ROLE_PROMPT_MIN_RESERVE_TOKENS: usize = 48;
 const MAX_ON_DEMAND_DESC_CHARS: usize = 120;
 const MAX_REPO_FILE_BYTES: u64 = 512 * 1024;
 
@@ -26,6 +40,30 @@ pub type Result<T> = std::result::Result<T, MemoryError>;
 pub enum MemoryError {
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("handoff validation error: {0}")]
+    Handoff(#[from] HandoffValidationError),
+    #[error("invalid path segment for `{label}`: `{value}`")]
+    InvalidPathSegment { label: &'static str, value: String },
+    #[error(
+        "mandatory goal and hard constraints require {required_tokens} tokens, exceeding available Priority-0 Hot Memory budget {available_tokens}"
+    )]
+    ConstraintsExceedHotBudget {
+        required_tokens: usize,
+        available_tokens: usize,
+    },
+}
+
+impl MemoryError {
+    pub const fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Handoff(err) => Some(err.code()),
+            Self::InvalidPathSegment { .. } => Some("path_traversal"),
+            Self::ConstraintsExceedHotBudget { .. } => Some("constraints_exceed_hot_budget"),
+            Self::Store(_) | Self::Io(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -41,6 +79,13 @@ pub struct BundleHotMemoryInput<'a> {
     pub assignment_lines: Vec<String>,
     pub project_constraints: Vec<String>,
     pub blackboard_pointers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffHotMemoryInput<'a> {
+    pub bundle_input: &'a BundleHotMemoryInput<'a>,
+    pub handoff: &'a GenerationHandoff,
+    pub active_milestone_id: Option<&'a str>,
 }
 
 /// Deterministic conservative token estimator (1 token per non-ASCII char,
@@ -99,6 +144,230 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn format_on_demand_lines(bundle: &ResolvedCapabilityBundle) -> Vec<String> {
+    bundle
+        .on_demand_skills
+        .iter()
+        .map(|s| {
+            let desc = clamp_chars(&one_line(&s.description), MAX_ON_DEMAND_DESC_CHARS);
+            format!(
+                "- {}@v{}: {} -> pull via skill_read(skill_id=\"{}\")",
+                s.id, s.version, desc, s.id
+            )
+        })
+        .collect()
+}
+
+fn protected_reserves(
+    on_demand_lines: &[String],
+    bb_items: &[String],
+    max_tokens: usize,
+) -> (usize, usize) {
+    let on_demand_header = "## Available On-Demand Skills (Progressive Disclosure)";
+    let on_demand_reserve = if on_demand_lines.is_empty() {
+        0
+    } else {
+        let preview = format!("\n\n{on_demand_header}\n{}", on_demand_lines.join("\n"));
+        estimate_tokens(&preview).min(ON_DEMAND_RESERVE_TOKENS)
+    };
+    let bb_reserve = if bb_items.is_empty() {
+        0
+    } else {
+        BLACKBOARD_MIN_RESERVE_TOKENS.min(max_tokens)
+    };
+    (on_demand_reserve, bb_reserve)
+}
+
+/// Compiles Priority-0 Generation Handoff projection strictly above Role Prompt & Skills
+/// while preserving protected `on_demand` Skill (`250` tokens), Blackboard (`100` tokens),
+/// and Role Prompt floors. Returns `ConstraintsExceedHotBudget` rather than truncating
+/// mandatory constraints or falling back to a handoff-less prompt.
+pub fn compile_hot_memory_with_handoff(
+    input: &HandoffHotMemoryInput<'_>,
+    max_tokens: usize,
+) -> Result<String> {
+    let bundle_input = input.bundle_input;
+    let handoff = input.handoff;
+    let t = &handoff.truth;
+
+    let mut mandatory = String::from("## Generation Handoff (Priority 0)");
+    let _ = write!(
+        mandatory,
+        "\n- handoff_id: {} (gen {}->{}; call orchestration_handoff_get(run_id=\"{}\", generation={}))",
+        handoff.id, handoff.generation_from, handoff.generation_to, handoff.run_id, handoff.generation_to
+    );
+    let total_ms = t
+        .completed_milestone_ids
+        .len()
+        .saturating_add(t.remaining_milestone_ids.len());
+    let total_tasks = t
+        .completed_task_ids
+        .len()
+        .saturating_add(t.remaining_task_ids.len());
+    let active_ms = input
+        .active_milestone_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let _ = write!(
+        mandatory,
+        "\n- milestone: {active_ms} (milestones {}/{total_ms}, tasks {}/{total_tasks})",
+        t.completed_milestone_ids.len(),
+        t.completed_task_ids.len()
+    );
+    if let Some(sha) = t.head_commit_sha.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(mandatory, "\n- head_commit_sha: {sha}");
+    }
+    let _ = write!(mandatory, "\n- goal: {}", t.immutable_goal.trim());
+    for constraint in &t.hard_constraints {
+        let _ = write!(mandatory, "\n- constraint: {}", constraint.trim());
+    }
+
+    let on_demand_lines = format_on_demand_lines(bundle_input.bundle);
+    let bb_items: Vec<String> = bundle_input
+        .blackboard_pointers
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (on_demand_reserve, bb_reserve) = protected_reserves(&on_demand_lines, &bb_items, max_tokens);
+    let role_reserve = if bundle_input.bundle.prompt_body.trim().is_empty() {
+        0
+    } else {
+        ROLE_PROMPT_MIN_RESERVE_TOKENS
+    };
+    let sep_tokens = estimate_tokens("\n\n");
+    let reserved_downstream = role_reserve
+        .saturating_add(on_demand_reserve)
+        .saturating_add(bb_reserve)
+        .saturating_add(sep_tokens);
+    let available_for_p0 = max_tokens.saturating_sub(reserved_downstream);
+    let required_tokens = estimate_tokens(&mandatory);
+    if required_tokens > available_for_p0 {
+        return Err(MemoryError::ConstraintsExceedHotBudget {
+            required_tokens,
+            available_tokens: available_for_p0,
+        });
+    }
+
+    let p0_cap = (max_tokens * 45 / 100)
+        .max(required_tokens)
+        .min(available_for_p0);
+    let mut p0_out = mandatory;
+
+    match &handoff.distiller_status {
+        DistillerStatus::Succeeded => {
+            if let Some(d) = &handoff.distilled {
+                let mut distilled_lines = Vec::new();
+                if let Some(next) = d.recommended_next_action.as_deref().filter(|s| !s.is_empty()) {
+                    distilled_lines.push(format!("- next_action: {next}"));
+                }
+                for item in &d.key_decisions {
+                    distilled_lines.push(format!("- decision: {item}"));
+                }
+                for item in &d.dead_ends {
+                    distilled_lines.push(format!("- dead_end: {item}"));
+                }
+                for item in &d.open_risks {
+                    distilled_lines.push(format!("- risk: {item}"));
+                }
+                append_lines_within(&mut p0_out, &distilled_lines, p0_cap);
+            }
+        }
+        DistillerStatus::Degraded { reason } => {
+            let line = format!("\n- distiller: degraded ({reason})");
+            if estimate_tokens(&p0_out) + estimate_tokens(&line) <= p0_cap {
+                p0_out.push_str(&line);
+            }
+        }
+        DistillerStatus::Skipped => {}
+    }
+
+    let mut overflowed = false;
+    overflowed |= append_id_preview(
+        &mut p0_out,
+        "completed_milestones",
+        t.completed_milestone_ids.iter().map(String::as_str),
+        p0_cap,
+    );
+    overflowed |= append_id_preview(
+        &mut p0_out,
+        "remaining_milestones",
+        t.remaining_milestone_ids.iter().map(String::as_str),
+        p0_cap,
+    );
+    if !t.ratchet_ledger.is_empty() {
+        let line = format!("\n- ratchet_ledger: {} entries", t.ratchet_ledger.len());
+        if estimate_tokens(&p0_out) + estimate_tokens(&line) <= p0_cap {
+            p0_out.push_str(&line);
+        } else {
+            overflowed = true;
+        }
+    }
+    if !t.audit_ledger.is_empty() {
+        let line = format!("\n- audit_ledger: {} entries", t.audit_ledger.len());
+        if estimate_tokens(&p0_out) + estimate_tokens(&line) <= p0_cap {
+            p0_out.push_str(&line);
+        } else {
+            overflowed = true;
+        }
+    }
+    if overflowed {
+        let pointer = format!(
+            "\n- more_details: call orchestration_handoff_get(run_id=\"{}\", generation={})",
+            handoff.run_id, handoff.generation_to
+        );
+        if estimate_tokens(&p0_out) + estimate_tokens(&pointer) <= p0_cap {
+            p0_out.push_str(&pointer);
+        }
+    }
+
+    let rest_budget = max_tokens.saturating_sub(estimate_tokens(&p0_out) + sep_tokens);
+    let rest = compile_hot_memory(bundle_input, rest_budget);
+    if rest.is_empty() {
+        Ok(p0_out)
+    } else {
+        Ok(format!("{p0_out}\n\n{rest}"))
+    }
+}
+
+fn append_lines_within(out: &mut String, lines: &[String], budget: usize) {
+    for line in lines {
+        let entry = format!("\n{line}");
+        if estimate_tokens(out) + estimate_tokens(&entry) > budget {
+            break;
+        }
+        out.push_str(&entry);
+    }
+}
+
+fn append_id_preview<'a>(
+    out: &mut String,
+    label: &str,
+    ids: impl Iterator<Item = &'a str>,
+    budget: usize,
+) -> bool {
+    let all: Vec<&str> = ids.collect();
+    if all.is_empty() {
+        return false;
+    }
+    const MAX_PREVIEW_IDS: usize = 8;
+    let shown = &all[..all.len().min(MAX_PREVIEW_IDS)];
+    let omitted = all.len().saturating_sub(shown.len());
+    let suffix = if omitted > 0 {
+        format!(", ... (+{omitted} more)")
+    } else {
+        String::new()
+    };
+    let line = format!("\n- {label}: {}{suffix}", shown.join(", "));
+    if estimate_tokens(out) + estimate_tokens(&line) <= budget {
+        out.push_str(&line);
+        omitted > 0
+    } else {
+        true
+    }
+}
+
 /// 5-priority token-budgeted Hot Memory compiler consuming a stripped `ResolvedCapabilityBundle`.
 /// Reserves a protected floor for the `on_demand` 1-line Skill index so large `Always` skills
 /// truncate cleanly without starving progressive-disclosure discovery.
@@ -144,41 +413,15 @@ pub fn compile_hot_memory(input: &BundleHotMemoryInput<'_>, max_tokens: usize) -
     }
 
     // Pre-compute reserved floor for Priority 4 (on_demand index) and Priority 5 (Blackboard).
-    let on_demand_lines: Vec<String> = input
-        .bundle
-        .on_demand_skills
-        .iter()
-        .map(|s| {
-            let desc = clamp_chars(&one_line(&s.description), MAX_ON_DEMAND_DESC_CHARS);
-            format!(
-                "- {}@v{}: {} -> pull via skill_read(skill_id=\"{}\")",
-                s.id, s.version, desc, s.id
-            )
-        })
-        .collect();
+    let on_demand_lines = format_on_demand_lines(input.bundle);
     let on_demand_header = "## Available On-Demand Skills (Progressive Disclosure)";
-    let on_demand_preview = if on_demand_lines.is_empty() {
-        String::new()
-    } else {
-        format!("\n\n{on_demand_header}\n{}", on_demand_lines.join("\n"))
-    };
-    let on_demand_reserve = if on_demand_lines.is_empty() {
-        0
-    } else {
-        estimate_tokens(&on_demand_preview).min(ON_DEMAND_RESERVE_TOKENS)
-    };
-
     let bb_items: Vec<String> = input
         .blackboard_pointers
         .iter()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let bb_reserve = if bb_items.is_empty() {
-        0
-    } else {
-        BLACKBOARD_MIN_RESERVE_TOKENS.min(max_tokens)
-    };
+    let (on_demand_reserve, bb_reserve) = protected_reserves(&on_demand_lines, &bb_items, max_tokens);
 
     // 3. Always Skill bodies (capped so on_demand index and Blackboard keep their reserved floor).
     let always_ceiling = max_tokens

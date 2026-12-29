@@ -464,6 +464,14 @@ fn cwd_root_mcp_stdio_exposes_strictly_seven_tools_and_proxies_all_calls() {
             "project_list",
             "skill_list",
             "skill_read",
+            "orchestration_list",
+            "orchestration_status",
+            "orchestration_propose_plan",
+            "orchestration_audit_submit",
+            "orchestration_handoff_get",
+            "swarm_bus_post",
+            "swarm_bus_read",
+            "swarm_bus_ack",
         ],
         "got tools: {names:?}"
     );

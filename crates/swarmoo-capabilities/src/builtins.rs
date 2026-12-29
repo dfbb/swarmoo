@@ -1,11 +1,15 @@
 use swarmoo_core::CapabilityKind;
 
-pub const BUILTIN_PROMPT_IDS: [&str; 7] = [
+pub const BUILTIN_PROMPT_IDS: [&str; 11] = [
     "admin",
     "planner",
     "worker",
     "reviewer",
     "final_reviewer",
+    "challenger",
+    "spec_auditor",
+    "adversarial_auditor",
+    "handoff_distiller",
     "sleepytoken_picker",
     "memory_compactor",
 ];
@@ -38,6 +42,12 @@ pub fn builtin_prompt_markdown(id: &str) -> Option<&'static str> {
         "worker" => Some(include_str!("../../../assets/prompts/worker.md")),
         "reviewer" => Some(include_str!("../../../assets/prompts/reviewer.md")),
         "final_reviewer" => Some(include_str!("../../../assets/prompts/final_reviewer.md")),
+        "challenger" => Some(include_str!("../../../assets/prompts/challenger.md")),
+        "spec_auditor" => Some(include_str!("../../../assets/prompts/spec_auditor.md")),
+        "adversarial_auditor" => Some(include_str!(
+            "../../../assets/prompts/adversarial_auditor.md"
+        )),
+        "handoff_distiller" => Some(include_str!("../../../assets/prompts/handoff_distiller.md")),
         "sleepytoken_picker" => Some(include_str!("../../../assets/prompts/sleepytoken_picker.md")),
         "memory_compactor" => Some(include_str!("../../../assets/prompts/memory_compactor.md")),
         _ => None,

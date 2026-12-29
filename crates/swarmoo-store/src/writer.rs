@@ -59,28 +59,55 @@ impl GroupCommitWriter {
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel::<Result<T>>();
-        let job: TxJob = Box::new(move |tx_res| match tx_res {
-            Ok(tx) => {
-                let outcome = op(tx);
-                Box::new(move |commit_res: std::result::Result<(), String>| {
-                    let final_res = match commit_res {
-                        Ok(()) => outcome,
-                        Err(msg) => Err(StoreError::Io(std::io::Error::other(msg))),
-                    };
-                    let _ = reply_tx.send(final_res);
-                })
-            }
-            Err(msg) => {
-                let _ = reply_tx.send(Err(StoreError::Io(std::io::Error::other(msg))));
-                Box::new(|_| {})
-            }
-        });
+        let job = make_tx_job(reply_tx, op);
         self.tx
             .send(job)
             .await
             .map_err(|_| StoreError::WriterClosed)?;
         reply_rx.await.map_err(|_| StoreError::WriterClosed)?
     }
+}
+
+fn make_tx_job<T, F>(reply_tx: oneshot::Sender<Result<T>>, op: F) -> TxJob
+where
+    T: Send + 'static,
+    F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+{
+    Box::new(move |tx_res| match tx_res {
+        Ok(tx) => {
+            let outcome = match tx.execute_batch("SAVEPOINT swarmoo_op;") {
+                Ok(()) => match op(tx) {
+                    Ok(val) => match tx.execute_batch("RELEASE SAVEPOINT swarmoo_op;") {
+                        Ok(()) => Ok(val),
+                        Err(e) => {
+                            let _ = tx.execute_batch(
+                                "ROLLBACK TO SAVEPOINT swarmoo_op; RELEASE SAVEPOINT swarmoo_op;",
+                            );
+                            Err(StoreError::Sqlite(e))
+                        }
+                    },
+                    Err(err) => {
+                        let _ = tx.execute_batch(
+                            "ROLLBACK TO SAVEPOINT swarmoo_op; RELEASE SAVEPOINT swarmoo_op;",
+                        );
+                        Err(err)
+                    }
+                },
+                Err(e) => Err(StoreError::Sqlite(e)),
+            };
+            Box::new(move |commit_res: std::result::Result<(), String>| {
+                let final_res = match commit_res {
+                    Ok(()) => outcome,
+                    Err(msg) => Err(StoreError::Io(std::io::Error::other(msg))),
+                };
+                let _ = reply_tx.send(final_res);
+            })
+        }
+        Err(msg) => {
+            let _ = reply_tx.send(Err(StoreError::Io(std::io::Error::other(msg))));
+            Box::new(|_| {})
+        }
+    })
 }
 
 fn execute_batch(writer: &Mutex<Connection>, batch: Vec<TxJob>) {
@@ -674,5 +701,57 @@ mod tests {
             Ok(1usize)
         }));
         assert!(res.is_err(), "read-only begin/write must return Err, not panic");
+    }
+
+    #[test]
+    fn failing_job_rolls_back_only_its_savepoint_and_preserves_batch_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("savepoint.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE items(k TEXT PRIMARY KEY, v INT);")
+            .unwrap();
+        let writer = Arc::new(Mutex::new(conn));
+
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+        let (tx4, rx4) = oneshot::channel();
+
+        let job1 = make_tx_job(tx1, |tx| {
+            tx.execute("INSERT INTO items VALUES ('ok1', 1)", [])?;
+            Ok(1usize)
+        });
+        let job2 = make_tx_job(tx2, |tx| {
+            tx.execute("INSERT INTO items VALUES ('partial_err', 2)", [])?;
+            Err::<usize, _>(StoreError::NotFound("simulated".into()))
+        });
+        let job3 = make_tx_job(tx3, |tx| {
+            tx.execute("INSERT INTO items VALUES ('partial_constraint', 3)", [])?;
+            // Force a SQLite constraint error inside the same compound job.
+            tx.execute("INSERT INTO items VALUES ('ok1', 999)", [])?;
+            Ok(3usize)
+        });
+        let job4 = make_tx_job(tx4, |tx| {
+            tx.execute("INSERT INTO items VALUES ('ok2', 4)", [])?;
+            Ok(4usize)
+        });
+
+        execute_batch(&writer, vec![job1, job2, job3, job4]);
+
+        assert_eq!(rx1.blocking_recv().unwrap().unwrap(), 1);
+        assert!(rx2.blocking_recv().unwrap().is_err());
+        assert!(rx3.blocking_recv().unwrap().is_err());
+        assert_eq!(rx4.blocking_recv().unwrap().unwrap(), 4);
+
+        let verify = Connection::open(&db).unwrap();
+        let mut stmt = verify
+            .prepare("SELECT k, v FROM items ORDER BY k ASC")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![("ok1".into(), 1), ("ok2".into(), 4)]);
     }
 }

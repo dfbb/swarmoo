@@ -22,10 +22,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use swarmoo_core::{
-    AssetLayer, BotRole, BotSpawnSpec, BotState, CapabilityBinding, CapabilityKind, ConfigPatch,
-    EngineKind, FindingAdjudication, IpcEvent, IpcRequest, IpcResponse, InboxNew, JrpgTheme,
-    ModelSlot, PowEvidence, ProjectSpec, RatchetSpec, ReviewFinding, RiskLane, SafetyMode,
-    SkillBindingEntry, TaskExecutionMode, TaskSpec, TaskStatus, VersionPin, WorkerRunStatus,
+    AssetLayer, AuditLayer, BotRole, BotSpawnSpec, BotState, BudgetTopUp, CapabilityBinding,
+    CapabilityKind, ConfigPatch, EngineKind, FindingAdjudication, IpcEvent, IpcRequest,
+    IpcResponse, InboxNew, JrpgTheme, ModelSlot, OrchestrationRunStatus, OrchestrationStartSpec,
+    OrchestrationStrategyInput, PlanProposal, PowEvidence, ProjectSpec, RatchetSpec, ReviewFinding,
+    RiskLane, SafetyMode, SkillBindingEntry, SwarmBusKind, TaskExecutionMode, TaskSpec, TaskStatus,
+    VersionPin, WorkerRunStatus,
 };
 use swarmoo_vt::{KeyAction, KeyCode, KeyInput, Mods, Terminal};
 use tokio::io::AsyncWriteExt;
@@ -272,7 +274,7 @@ fn with_cors(mut resp: Response<Full<Bytes>>, allow_cors: bool) -> Response<Full
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Content-Type, Authorization"),
+            HeaderValue::from_static("Content-Type, Authorization, X-Swarmoo-Worker-Token"),
         );
     }
     resp
@@ -320,6 +322,11 @@ async fn handle_request(
         );
     }
 
+    let worker_token = match extract_worker_token(&headers) {
+        Ok(tok) => tok,
+        Err(resp) => return resp,
+    };
+
     let query = parse_query(uri.query().unwrap_or(""));
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
@@ -332,7 +339,7 @@ async fn handle_request(
             "pid": std::process::id(),
         })),
         (Method::GET, ["api", "v1", "snapshot"]) => {
-            ipc_to_http(state.core.handle_request(IpcRequest::GetSnapshot).await)
+            ipc_to_http(state.core.handle_request_with_token(IpcRequest::GetSnapshot, worker_token.as_deref()).await)
         }
 
         // 2. Universal IPC + Events
@@ -341,7 +348,7 @@ async fn handle_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let resp = state.core.handle_request(req).await;
+            let resp = state.core.handle_request_with_token(req, worker_token.as_deref()).await;
             json_ok(&resp)
         }
         (Method::GET, ["api", "v1", "events"]) => {
@@ -363,7 +370,7 @@ async fn handle_request(
 
         // 3. Projects & Templates
         (Method::GET, ["api", "v1", "projects"]) => {
-            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+            match state.core.handle_request_with_token(IpcRequest::GetSnapshot, worker_token.as_deref()).await {
                 IpcResponse::Snapshot(snap) => json_ok(&snap.projects),
                 other => ipc_to_http(other),
             }
@@ -376,7 +383,7 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::ProjectUpsert(input.into_spec()))
+                    .handle_request_with_token(IpcRequest::ProjectUpsert(input.into_spec()), worker_token.as_deref())
                     .await,
             )
         }
@@ -393,16 +400,16 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::ProjectBatchUpsert(specs))
+                    .handle_request_with_token(IpcRequest::ProjectBatchUpsert(specs), worker_token.as_deref())
                     .await,
             )
         }
         (Method::DELETE, ["api", "v1", "projects", project_id]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::ProjectDelete {
+                .handle_request_with_token(IpcRequest::ProjectDelete {
                     project_id: percent_decode(project_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::POST, ["api", "v1", "projects", project_id, "template", "export"]) => {
@@ -413,10 +420,10 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TemplateExport {
+                    .handle_request_with_token(IpcRequest::TemplateExport {
                         project_id: percent_decode(project_id),
                         dest: input.dest,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -428,17 +435,17 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TemplateImport {
+                    .handle_request_with_token(IpcRequest::TemplateImport {
                         src: input.src,
                         repo_path: input.repo_path,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
 
         // 4. Bots & Terminal Control
         (Method::GET, ["api", "v1", "bots"]) => {
-            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+            match state.core.handle_request_with_token(IpcRequest::GetSnapshot, worker_token.as_deref()).await {
                 IpcResponse::Snapshot(snap) => {
                     let pid = query.get("project_id").map(String::as_str);
                     let bots: Vec<_> = snap
@@ -475,30 +482,30 @@ async fn handle_request(
                 worktree_slug: input.worktree_slug,
                 branch: input.branch,
             };
-            ipc_to_http(state.core.handle_request(IpcRequest::BotSpawn(spec)).await)
+            ipc_to_http(state.core.handle_request_with_token(IpcRequest::BotSpawn(spec), worker_token.as_deref()).await)
         }
         (Method::POST, ["api", "v1", "bots", bot_id, "restart"]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::BotRestart {
+                .handle_request_with_token(IpcRequest::BotRestart {
                     bot_id: percent_decode(bot_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::POST, ["api", "v1", "bots", bot_id, "teardown"]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::BotTeardown {
+                .handle_request_with_token(IpcRequest::BotTeardown {
                     bot_id: percent_decode(bot_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::DELETE, ["api", "v1", "bots", bot_id]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::BotDelete {
+                .handle_request_with_token(IpcRequest::BotDelete {
                     bot_id: percent_decode(bot_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::GET, ["api", "v1", "bots", bot_id, "terminal"]) => {
@@ -572,10 +579,10 @@ async fn handle_request(
                         }
                         let resp = state
                             .core
-                            .handle_request(IpcRequest::PtyInput {
+                            .handle_request_with_token(IpcRequest::PtyInput {
                                 bot_id: bot_id.clone(),
                                 bytes: chunk.to_vec(),
-                            })
+                            }, worker_token.as_deref())
                             .await;
                         if let IpcResponse::Error { code, message } = resp {
                             return err_response(code_to_status(&code), &code, &message);
@@ -608,10 +615,10 @@ async fn handle_request(
                         }
                         let resp = state
                             .core
-                            .handle_request(IpcRequest::PtyInput {
+                            .handle_request_with_token(IpcRequest::PtyInput {
                                 bot_id: bot_id.clone(),
                                 bytes: chunk.to_vec(),
-                            })
+                            }, worker_token.as_deref())
                             .await;
                         if let IpcResponse::Error { code, message } = resp {
                             return err_response(code_to_status(&code), &code, &message);
@@ -632,10 +639,10 @@ async fn handle_request(
                 }
                 match state
                     .core
-                    .handle_request(IpcRequest::PtyInput {
+                    .handle_request_with_token(IpcRequest::PtyInput {
                         bot_id: bot_id.clone(),
                         bytes: chunk.to_vec(),
-                    })
+                    }, worker_token.as_deref())
                     .await
                 {
                     IpcResponse::Ack { message } => {
@@ -655,11 +662,11 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::PtyResize {
+                    .handle_request_with_token(IpcRequest::PtyResize {
                         bot_id: percent_decode(bot_id),
                         cols: input.cols,
                         rows: input.rows,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -669,7 +676,7 @@ async fn handle_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            handle_bot_wait(state, &bot_id, input).await
+            handle_bot_wait(state, &bot_id, input, worker_token.as_deref()).await
         }
 
         // 5. Project Chat
@@ -693,11 +700,11 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::ChatList {
+                    .handle_request_with_token(IpcRequest::ChatList {
                         project_id,
                         channel_id,
                         limit,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -709,12 +716,12 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::ChatPost {
+                    .handle_request_with_token(IpcRequest::ChatPost {
                         project_id: input.project_id,
                         channel_id: input.channel_id,
                         sender_id: input.sender_id,
                         content: input.content,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -730,13 +737,13 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::InboxList {
+                    .handle_request_with_token(IpcRequest::InboxList {
                         scope,
                         project_id,
                         bot_id,
                         status: None,
                         limit: None,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -745,7 +752,7 @@ async fn handle_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            ipc_to_http(state.core.handle_request(IpcRequest::InboxSend(input)).await)
+            ipc_to_http(state.core.handle_request_with_token(IpcRequest::InboxSend(input), worker_token.as_deref()).await)
         }
         (Method::POST, ["api", "v1", "inbox", item_id, "resolve"]) => {
             let input: ResolveInboxInput = match parse_json(&body) {
@@ -764,20 +771,20 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::InboxResolve {
+                    .handle_request_with_token(IpcRequest::InboxResolve {
                         item_id: percent_decode(item_id),
                         approved: input.approved,
                         note: merged_note,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
         (Method::POST, ["api", "v1", "inbox", item_id, "reopen"]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::InboxReopen {
+                .handle_request_with_token(IpcRequest::InboxReopen {
                     item_id: percent_decode(item_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
 
@@ -803,13 +810,13 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TaskList {
+                    .handle_request_with_token(IpcRequest::TaskList {
                         project_id,
                         status,
                         lane,
                         task_id,
                         limit,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -846,22 +853,22 @@ async fn handle_request(
                 branch: input.branch,
                 status: input.status,
             };
-            ipc_to_http(state.core.handle_request(IpcRequest::TaskUpsert(spec)).await)
+            ipc_to_http(state.core.handle_request_with_token(IpcRequest::TaskUpsert(spec), worker_token.as_deref()).await)
         }
         (Method::POST, ["api", "v1", "tasks", task_id, "cancel"]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::TaskCancel {
+                .handle_request_with_token(IpcRequest::TaskCancel {
                     task_id: percent_decode(task_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::DELETE, ["api", "v1", "tasks", task_id]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::TaskDelete {
+                .handle_request_with_token(IpcRequest::TaskDelete {
                     task_id: percent_decode(task_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::POST, ["api", "v1", "tasks", task_id, "pow"]) => {
@@ -872,10 +879,10 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TaskSubmitPow {
+                    .handle_request_with_token(IpcRequest::TaskSubmitPow {
                         task_id: percent_decode(task_id),
                         pow,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -887,13 +894,13 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TaskReviewSubmit {
+                    .handle_request_with_token(IpcRequest::TaskReviewSubmit {
                         task_id: percent_decode(task_id),
                         reviewer_id: input.reviewer_id,
                         winner_candidate: input.winner_candidate,
                         summary: input.summary,
                         findings: input.findings,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -918,22 +925,22 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::TaskAdjudicateFinding {
+                    .handle_request_with_token(IpcRequest::TaskAdjudicateFinding {
                         task_id: percent_decode(task_id),
                         round,
                         finding_index,
                         adjudication: input.adjudication,
                         note: input.note,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
         (Method::POST, ["api", "v1", "tasks", task_id, "ratchets", "run"]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::TaskRunRatchets {
+                .handle_request_with_token(IpcRequest::TaskRunRatchets {
                     task_id: percent_decode(task_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
 
@@ -941,6 +948,7 @@ async fn handle_request(
         (Method::GET, ["api", "v1", "workers"]) => {
             let project_id = query.get("project_id").cloned();
             let task_id = query.get("task_id").cloned();
+            let orchestration_run_id = query.get("orchestration_run_id").cloned();
             let status = match query.get("status") {
                 Some(s) => match parse_enum_query::<WorkerRunStatus>(s, "status") {
                     Ok(v) => Some(v),
@@ -952,21 +960,25 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::WorkerRunList {
-                        project_id,
-                        task_id,
-                        status,
-                        limit,
-                    })
+                    .handle_request_with_token(
+                        IpcRequest::WorkerRunList {
+                            project_id,
+                            task_id,
+                            orchestration_run_id,
+                            status,
+                            limit,
+                        },
+                        worker_token.as_deref(),
+                    )
                     .await,
             )
         }
         (Method::GET, ["api", "v1", "workers", run_id]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::WorkerRunGet {
+                .handle_request_with_token(IpcRequest::WorkerRunGet {
                     run_id: percent_decode(run_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::GET, ["api", "v1", "workers", run_id, "terminal"]) => {
@@ -982,9 +994,9 @@ async fn handle_request(
         (Method::POST, ["api", "v1", "workers", run_id, "cancel"]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::WorkerRunCancel {
+                .handle_request_with_token(IpcRequest::WorkerRunCancel {
                     run_id: percent_decode(run_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::GET, ["api", "v1", "leases"]) => {
@@ -992,7 +1004,7 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::ScopeLeaseList { project_id })
+                    .handle_request_with_token(IpcRequest::ScopeLeaseList { project_id }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1011,11 +1023,11 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityList {
+                    .handle_request_with_token(IpcRequest::CapabilityList {
                         kind,
                         project_id,
                         query: q,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1024,7 +1036,7 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityBindingList { project_id })
+                    .handle_request_with_token(IpcRequest::CapabilityBindingList { project_id }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1036,16 +1048,16 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityBindingUpsert(binding))
+                    .handle_request_with_token(IpcRequest::CapabilityBindingUpsert(binding), worker_token.as_deref())
                     .await,
             )
         }
         (Method::DELETE, ["api", "v1", "capabilities", "bindings", binding_id]) => ipc_to_http(
             state
                 .core
-                .handle_request(IpcRequest::CapabilityBindingDelete {
+                .handle_request_with_token(IpcRequest::CapabilityBindingDelete {
                     binding_id: percent_decode(binding_id),
-                })
+                }, worker_token.as_deref())
                 .await,
         ),
         (Method::POST, ["api", "v1", "capabilities", "preview"]) => {
@@ -1056,12 +1068,12 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityPreview {
+                    .handle_request_with_token(IpcRequest::CapabilityPreview {
                         project_id: input.project_id,
                         role: input.role,
                         bot_id: input.bot_id,
                         task_spec: input.task_spec.map(Box::new),
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1073,11 +1085,11 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::SkillImportDir {
+                    .handle_request_with_token(IpcRequest::SkillImportDir {
                         src_dir: input.src_dir,
                         layer: input.layer,
                         project_id: input.project_id,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1089,12 +1101,12 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::SkillSetScriptTrust {
+                    .handle_request_with_token(IpcRequest::SkillSetScriptTrust {
                         skill_id: percent_decode(skill_id),
                         layer: input.layer,
                         project_id: input.project_id,
                         trusted: input.trusted,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1110,13 +1122,13 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::SkillRead {
+                    .handle_request_with_token(IpcRequest::SkillRead {
                         skill_id: percent_decode(skill_id),
                         subpath: input.subpath,
                         project_id: input.project_id,
                         caller_id: input.caller_id,
                         bundle_hash: input.bundle_hash,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1142,12 +1154,12 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityGet {
+                    .handle_request_with_token(IpcRequest::CapabilityGet {
                         kind,
                         id: percent_decode(id),
                         project_id,
                         version,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1163,14 +1175,14 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilitySave {
+                    .handle_request_with_token(IpcRequest::CapabilitySave {
                         kind,
                         id: percent_decode(id),
                         layer: input.layer,
                         project_id: input.project_id,
                         content: input.content,
                         note: input.note,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1188,12 +1200,12 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityDeleteOverride {
+                    .handle_request_with_token(IpcRequest::CapabilityDeleteOverride {
                         kind,
                         id: percent_decode(id),
                         layer,
                         project_id,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1211,12 +1223,12 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityVersions {
+                    .handle_request_with_token(IpcRequest::CapabilityVersions {
                         kind,
                         id: percent_decode(id),
                         layer,
                         project_id,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1232,13 +1244,13 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::CapabilityRollback {
+                    .handle_request_with_token(IpcRequest::CapabilityRollback {
                         kind,
                         id: percent_decode(id),
                         layer: input.layer,
                         project_id: input.project_id,
                         target_version: input.target_version,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1255,7 +1267,7 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::BbList { namespace })
+                    .handle_request_with_token(IpcRequest::BbList { namespace }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1272,7 +1284,7 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::BbGet { namespace, key })
+                    .handle_request_with_token(IpcRequest::BbGet { namespace, key }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1284,13 +1296,13 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::BbCasSet {
+                    .handle_request_with_token(IpcRequest::BbCasSet {
                         namespace: input.namespace,
                         key: input.key,
                         expected_version: input.expected_version,
                         value_json: input.value_json,
                         updated_by: input.updated_by,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1313,19 +1325,19 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::BbSearch {
+                    .handle_request_with_token(IpcRequest::BbSearch {
                         project_id,
                         query: q,
                         tier,
                         limit,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
 
         // 9. Config, Quota, Sleepytoken, Remote & Built-in LLM (legacy /api/v1/prompts* removed -> 404)
         (Method::GET, ["api", "v1", "config"]) => {
-            ipc_to_http(state.core.handle_request(IpcRequest::ConfigGet).await)
+            ipc_to_http(state.core.handle_request_with_token(IpcRequest::ConfigGet, worker_token.as_deref()).await)
         }
         (Method::POST, ["api", "v1", "config"]) => {
             let patch: ConfigPatch = match parse_json(&body) {
@@ -1335,7 +1347,7 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::ConfigUpdate(patch))
+                    .handle_request_with_token(IpcRequest::ConfigUpdate(patch), worker_token.as_deref())
                     .await,
             )
         }
@@ -1350,13 +1362,13 @@ async fn handle_request(
             }
         }
         (Method::GET, ["api", "v1", "quota"]) => {
-            match state.core.handle_request(IpcRequest::GetSnapshot).await {
+            match state.core.handle_request_with_token(IpcRequest::GetSnapshot, worker_token.as_deref()).await {
                 IpcResponse::Snapshot(snap) => json_ok(&snap.quota),
                 other => ipc_to_http(other),
             }
         }
         (Method::POST, ["api", "v1", "quota", "probe"]) => {
-            ipc_to_http(state.core.handle_request(IpcRequest::QuotaProbeNow).await)
+            ipc_to_http(state.core.handle_request_with_token(IpcRequest::QuotaProbeNow, worker_token.as_deref()).await)
         }
         (Method::POST, ["api", "v1", "sleepytoken", "tick"]) => {
             let input: ProjectIdInput = match parse_json(&body) {
@@ -1366,9 +1378,9 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::SleepytokenTick {
+                    .handle_request_with_token(IpcRequest::SleepytokenTick {
                         project_id: input.project_id,
-                    })
+                    }, worker_token.as_deref())
                     .await,
             )
         }
@@ -1380,10 +1392,403 @@ async fn handle_request(
             ipc_to_http(
                 state
                     .core
-                    .handle_request(IpcRequest::RemoteToggle {
+                    .handle_request_with_token(IpcRequest::RemoteToggle {
                         enabled: input.enabled,
                         password: input.password,
-                    })
+                    }, worker_token.as_deref())
+                    .await,
+            )
+        }
+
+        // 10. Orchestration Runs & Goal Alias
+        (Method::GET, ["api", "v1", "orchestrations"]) => {
+            let project_id = query.get("project_id").cloned();
+            let strategy = match query.get("strategy") {
+                Some(s) => match parse_enum_query::<OrchestrationStrategyInput>(s, "strategy") {
+                    Ok(v) => Some(v),
+                    Err(r) => return r,
+                },
+                None => None,
+            };
+            let status = match query.get("status") {
+                Some(s) => match parse_enum_query::<OrchestrationRunStatus>(s, "status") {
+                    Ok(v) => Some(v),
+                    Err(r) => return r,
+                },
+                None => None,
+            };
+            let limit = match parse_optional_query_num::<usize>(&query, "limit") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationList {
+                            project_id,
+                            strategy,
+                            status,
+                            limit,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations"]) => {
+            let spec: OrchestrationStartSpec = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationStart(spec),
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "goals"]) => {
+            let mut val: Value = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let Some(obj) = val.as_object_mut() else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    "goal request body must be a JSON object",
+                );
+            };
+            obj.insert("strategy".into(), Value::String("goal".into()));
+            let spec: OrchestrationStartSpec = match serde_json::from_value(val) {
+                Ok(v) => v,
+                Err(e) => {
+                    return err_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_json",
+                        &format!("JSON parse error: {e}"),
+                    );
+                }
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationStart(spec),
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "orchestrations", run_id]) => ipc_to_http(
+            state
+                .core
+                .handle_request_with_token(
+                    IpcRequest::OrchestrationGet {
+                        run_id: percent_decode(run_id),
+                    },
+                    worker_token.as_deref(),
+                )
+                .await,
+        ),
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "pause"]) => {
+            let input: OptionalReasonInput = match parse_optional_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationPause {
+                            run_id: percent_decode(run_id),
+                            reason: input.reason,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "resume"]) => {
+            let input: OrchestrationResumeInput = match parse_optional_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationResume {
+                            run_id: percent_decode(run_id),
+                            steering_note: input.steering_note,
+                            add_constraints: input.add_constraints,
+                            budget_top_up: input.budget_top_up,
+                            retry_milestone_id: input.retry_milestone_id,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "cancel"]) => ipc_to_http(
+            state
+                .core
+                .handle_request_with_token(
+                    IpcRequest::OrchestrationCancel {
+                        run_id: percent_decode(run_id),
+                    },
+                    worker_token.as_deref(),
+                )
+                .await,
+        ),
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "rotate"]) => {
+            let input: OptionalReasonInput = match parse_optional_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationRotate {
+                            run_id: percent_decode(run_id),
+                            reason: input.reason,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "orchestrations", run_id, "handoffs"]) => {
+            let generation = match parse_optional_query_num::<u32>(&query, "generation") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let handoff_id = query.get("handoff_id").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationHandoffGet {
+                            run_id: percent_decode(run_id),
+                            generation,
+                            handoff_id,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "plan"]) => {
+            let proposal: PlanProposal = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationProposePlan {
+                            run_id: percent_decode(run_id),
+                            proposal,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "plan", "approve"]) => {
+            let input: OrchestrationApproveInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationApprovePlan {
+                            run_id: percent_decode(run_id),
+                            approved: input.approved,
+                            note: input.note,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (
+            Method::POST,
+            ["api", "v1", "orchestrations", run_id, "ratchets", proposed_id, "approve"],
+        ) => {
+            let input: OrchestrationApproveInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationApproveRatchet {
+                            run_id: percent_decode(run_id),
+                            proposed_ratchet_id: percent_decode(proposed_id),
+                            approved: input.approved,
+                            note: input.note,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (
+            Method::POST,
+            ["api", "v1", "orchestrations", run_id, "milestones", milestone_scope, "audit"],
+        ) => {
+            let input: OrchestrationAuditInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationAuditSubmit {
+                            run_id: percent_decode(run_id),
+                            milestone_scope: percent_decode(milestone_scope),
+                            layer: input.layer,
+                            approved: input.approved,
+                            summary: input.summary,
+                            findings: input.findings,
+                            winner_candidate: input.winner_candidate,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (
+            Method::POST,
+            [
+                "api",
+                "v1",
+                "orchestrations",
+                run_id,
+                "milestones",
+                milestone_scope,
+                "findings",
+                attempt_str,
+                layer_str,
+                idx_str,
+                "adjudicate",
+            ],
+        ) => {
+            let Ok(audit_attempt) = attempt_str.parse::<u32>() else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    "invalid audit attempt",
+                );
+            };
+            let layer = match parse_enum_query::<AuditLayer>(layer_str, "layer") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let Ok(finding_index) = idx_str.parse::<usize>() else {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    "invalid finding index",
+                );
+            };
+            let input: AdjudicateFindingInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::OrchestrationAdjudicateFinding {
+                            run_id: percent_decode(run_id),
+                            milestone_scope: percent_decode(milestone_scope),
+                            audit_attempt,
+                            layer,
+                            finding_index,
+                            adjudication: input.adjudication,
+                            note: input.note,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::GET, ["api", "v1", "orchestrations", run_id, "bus"]) => {
+            let channel = query.get("channel").cloned();
+            let since_seq = match parse_optional_query_num::<u64>(&query, "since_seq") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let limit = match parse_optional_query_num::<usize>(&query, "limit") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let mention_target = query.get("mention").cloned();
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::SwarmBusRead {
+                            run_id: percent_decode(run_id),
+                            channel,
+                            since_seq,
+                            limit,
+                            mention_target,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "bus"]) => {
+            let input: SwarmBusPostInput = match parse_json(&body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::SwarmBusPost {
+                            run_id: percent_decode(run_id),
+                            channel: input.channel,
+                            kind: input.kind,
+                            content: input.content,
+                            mentions: input.mentions,
+                            reply_to_seq: input.reply_to_seq,
+                            requires_ack: input.requires_ack,
+                        },
+                        worker_token.as_deref(),
+                    )
+                    .await,
+            )
+        }
+        (Method::POST, ["api", "v1", "orchestrations", run_id, "bus", seq_str, "ack"]) => {
+            let Ok(seq) = seq_str.parse::<u64>() else {
+                return err_response(StatusCode::BAD_REQUEST, "invalid_input", "invalid seq");
+            };
+            ipc_to_http(
+                state
+                    .core
+                    .handle_request_with_token(
+                        IpcRequest::SwarmBusAck {
+                            run_id: percent_decode(run_id),
+                            seq,
+                        },
+                        worker_token.as_deref(),
+                    )
                     .await,
             )
         }
@@ -1400,6 +1805,7 @@ async fn handle_bot_wait(
     state: &DebugApiState,
     bot_id: &str,
     input: WaitInput,
+    worker_token: Option<&str>,
 ) -> Response<Full<Bytes>> {
     let start = Instant::now();
     let timeout = Duration::from_millis(input.timeout_ms.clamp(100, 300_000));
@@ -1437,11 +1843,11 @@ async fn handle_bot_wait(
             if let Some(pid) = pid
                 && let IpcResponse::ChatMessages(msgs) = state
                     .core
-                    .handle_request(IpcRequest::ChatList {
+                    .handle_request_with_token(IpcRequest::ChatList {
                         project_id: pid,
                         channel_id: channel_id.clone(),
                         limit: 200,
-                    })
+                    }, worker_token)
                     .await
                 && let Some(pos) = msgs.iter().position(|m| m.id == after_id)
             {
@@ -1689,10 +2095,27 @@ fn handle_worker_terminal(
     }
 }
 
+fn extract_worker_token(headers: &HeaderMap) -> Result<Option<String>, Response<Full<Bytes>>> {
+    let Some(val) = headers.get("x-swarmoo-worker-token") else {
+        return Ok(None);
+    };
+    let s = val.to_str().map_err(|_| {
+        err_response(
+            StatusCode::FORBIDDEN,
+            "untrusted_audit_origin",
+            "invalid X-Swarmoo-Worker-Token header encoding",
+        )
+    })?;
+    Ok(Some(s.trim().to_string()))
+}
+
 fn code_to_status(code: &str) -> StatusCode {
     match code {
         "not_found" => StatusCode::NOT_FOUND,
-        "untrusted_ratchet_origin" => StatusCode::FORBIDDEN,
+        "untrusted_ratchet_origin"
+        | "untrusted_audit_origin"
+        | "forbidden_worker_action"
+        | "forbidden_security_downgrade" => StatusCode::FORBIDDEN,
         "invalid_request"
         | "bad_request"
         | "invalid_input"
@@ -1705,14 +2128,56 @@ fn code_to_status(code: &str) -> StatusCode {
         | "spec_required_for_full_lane"
         | "race_requires_git_repo_with_head"
         | "invalid_blocker_finding"
+        | "invalid_rejection_without_blocker"
+        | "invalid_composition_depth"
+        | "goal_requires_completion_criterion"
+        | "invalid_explore_candidates"
+        | "explore_requires_git_repo_with_head"
+        | "orchestration_requires_git_repo_with_head"
+        | "constraints_exceed_hot_budget"
+        | "secret_detected_in_input"
         | "invalid_skill_dir"
         | "path_traversal"
         | "invalid_json" => StatusCode::BAD_REQUEST,
         "unauthorized" => StatusCode::UNAUTHORIZED,
-        "conflict" | "cas_conflict" | "allowlist_violation" | "merge_conflict"
-        | "session_stopped" => StatusCode::CONFLICT,
+        "conflict"
+        | "cas_conflict"
+        | "allowlist_violation"
+        | "merge_conflict"
+        | "session_stopped"
+        | "invalid_state_transition"
+        | "immutable_completed_milestone"
+        | "handoff_validation_failed"
+        | "lease_conflict"
+        | "pending_ratchet_approval"
+        | "managed_by_orchestration" => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(
+    body: &[u8],
+) -> Result<T, Response<Full<Bytes>>> {
+    if body.is_empty() || body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    parse_json(body)
+}
+
+fn parse_optional_query_num<T: std::str::FromStr>(
+    query: &std::collections::HashMap<String, String>,
+    field: &str,
+) -> Result<Option<T>, Response<Full<Bytes>>> {
+    let Some(raw) = query.get(field) else {
+        return Ok(None);
+    };
+    raw.parse::<T>().map(Some).map_err(|_| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            &format!("invalid {field} value: {raw}"),
+        )
+    })
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response<Full<Bytes>>> {
@@ -2095,4 +2560,51 @@ struct RemoteToggleInput {
 #[derive(Deserialize)]
 struct LlmTestInput {
     prompt: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OptionalReasonInput {
+    reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OrchestrationResumeInput {
+    steering_note: Option<String>,
+    add_constraints: Vec<String>,
+    budget_top_up: Option<BudgetTopUp>,
+    retry_milestone_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OrchestrationApproveInput {
+    approved: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OrchestrationAuditInput {
+    layer: AuditLayer,
+    approved: bool,
+    summary: String,
+    #[serde(default)]
+    findings: Vec<ReviewFinding>,
+    #[serde(default)]
+    winner_candidate: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SwarmBusPostInput {
+    #[serde(default)]
+    channel: Option<String>,
+    kind: SwarmBusKind,
+    content: String,
+    #[serde(default)]
+    mentions: Vec<String>,
+    #[serde(default)]
+    reply_to_seq: Option<u64>,
+    #[serde(default)]
+    requires_ack: Option<bool>,
 }

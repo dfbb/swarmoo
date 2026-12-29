@@ -1065,7 +1065,8 @@ impl eframe::App for SwarmooGuiApp {
                     .tasks
                     .iter()
                     .filter(|t| {
-                        active_proj.as_ref().is_none_or(|p| t.project_id == p.id)
+                        t.orchestration_run_id.is_none()
+                            && active_proj.as_ref().is_none_or(|p| t.project_id == p.id)
                             && t.status != TaskStatus::Done
                     })
                     .count();

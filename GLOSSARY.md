@@ -40,6 +40,48 @@ _Avoid_: Shared state store, KV cache
 The single deterministic orchestrator that enforces **Risk Lanes**, task dependency DAGs, **Scope Leases**, heterogeneous review limits, **Ratchet** gates, headless **Worker** execution, and event-driven delivery across all **Bots** and **Workers**.
 _Avoid_: Dispatcher, job runner, LLM coordinator
 
+## Multi-Agent Orchestration
+
+**Orchestration Run**:
+A persistent, multi-step autonomous execution instance governed by a scheduling strategy (**Boost**, **Swarm**, or **Teamwork**) that coordinates multiple **Worker Runs** across rounds, parallel branches, or days.
+_Avoid_: Workflow job, pipeline run, single task
+
+**Boost**:
+A multi-round adversarial convergence strategy for hard, localized problems that cycles through generation, independent challenge, targeted improvement, and deterministic verification until convergence or budget exhaustion.
+_Avoid_: Retry loop, standard review lane
+
+**Swarm**:
+A parallel multi-agent execution strategy that decomposes work into a task dependency DAG with exclusive file ownership, a bounded **Worker** pool, a dedicated **Swarm Bus**, and automated stall detection.
+_Avoid_: Worker batch, parallel chat
+
+**Teamwork**:
+A long-horizon autonomous development strategy combining persistent **Project** state, a **Milestone** dependency graph with controlled replanning, **Context Generation** rotation, **Generation Handoffs**, and **Independent Audits**. **Goal** is a single-objective alias of **Teamwork** driven directly by objective **Completion Criteria**.
+_Avoid_: Static pipeline, indefinite single session
+
+**Milestone**:
+A scoped, independently auditable stage within a **Teamwork** run whose completion is irreversible and serves as a checkpoint boundary for **Generation Handoffs**.
+_Avoid_: Subtask, phase tag
+
+**Context Generation**:
+An isolated execution epoch within a long-horizon **Orchestration Run**, bounded by token, turn, wall-clock, or **Milestone** limits, started with a fresh session and **Hot Memory** compiled from the prior **Generation Handoff**.
+_Avoid_: Session retry, chat compaction
+
+**Generation Handoff**:
+A structured, verified continuity artifact transferring immutable goals, constraints, completed work, verified evidence, and distilled engineering lessons across **Context Generations** or **Milestones**.
+_Avoid_: Handoff (unqualified), **Hot Handoff**, chat summary
+
+**Independent Audit**:
+A multi-layer verification gate combining daemon-enforced deterministic checks with clean-context, read-only, non-author **Workers** to validate specification conformance and adversarially falsify deliverables before acceptance.
+_Avoid_: Self-review, single reviewer pass
+
+**Swarm Bus**:
+A typed, **Swarm**-scoped asynchronous message board with monotonic sequence numbers, channels, directed mentions, explicit acknowledgments, and stall tracking, separated from human **Chat**.
+_Avoid_: **Chat**, event log, broadcast queue
+
+**Completion Criterion**:
+An objective, machine-checkable condition evaluated deterministically by the daemon against the active **Worktree** or **Blackboard** to decide whether a **Milestone** or **Goal** is genuinely complete.
+_Avoid_: Self-reported done, prompt checklist
+
 ## Scheduling & Quality Gates
 
 **Risk Lane**:

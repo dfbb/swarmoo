@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -14,7 +14,7 @@ use swarmoo_core::{
     ModelTieringConfig, PRIORITY_HUMAN, PowEvidence, Project, QuotaSnapshot, RatchetResult,
     ResolvedCapabilityBundle, ReviewFinding, ReviewReport, ReviewSeverity, RiskLane,
     ScopeLeaseRecord, TaskExecutionMode, TaskSpec, TaskStatus, WorkerRunRecord, WorkerRunRole,
-    WorkerRunStatus, ops::validate_review_findings,
+    WorkerRunStatus, ops::validate_review_findings, redact_secrets,
 };
 use swarmoo_memory::compile_hot_memory_from_store;
 use swarmoo_quota::resolve_slot_for_engine;
@@ -27,8 +27,9 @@ use uuid::Uuid;
 
 use crate::core::{DaemonCore, augmented_user_path, err_store};
 use crate::lease::{ScopeLeaseTable, normalize_scope};
+use crate::orchestrator::auth::WorkerTokenBinding;
 use crate::ratchet::{FileSnapshot, SkillScriptTrustEntry, SkillScriptTrustMap};
-use crate::worker_runner::WorkerLogProjector;
+use crate::worker_runner::{WorkerLogProjector, consume_worker_stream};
 
 const MAX_PROJECTOR_RING: usize = 32;
 const WORKER_TERMINAL_COLS: u16 = 120;
@@ -270,6 +271,14 @@ fn engine_slug(engine: EngineKind) -> &'static str {
     }
 }
 
+pub(crate) fn resolve_model_and_effort_pub(
+    tiering: &ModelTieringConfig,
+    slot: ModelSlot,
+    engine: EngineKind,
+) -> (Option<String>, Option<String>) {
+    resolve_model_and_effort(tiering, slot, engine)
+}
+
 fn resolve_model_and_effort(
     tiering: &ModelTieringConfig,
     slot: ModelSlot,
@@ -339,9 +348,10 @@ struct RaceCandidateEval {
 }
 
 pub struct Scheduler {
-    leases: Mutex<ScopeLeaseTable>,
+    pub(crate) leases: Mutex<ScopeLeaseTable>,
     projectors: Mutex<WorkerProjectorRing>,
-    active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_cancels: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    next_attempt_epoch: AtomicU64,
     pre_snapshots: Mutex<HashMap<String, FileSnapshot>>,
     pending_repair_prompts: Mutex<HashMap<String, String>>,
     pending_race_eval: Mutex<HashMap<String, BTreeMap<String, RaceCandidateEval>>>,
@@ -362,6 +372,7 @@ impl Scheduler {
             leases: Mutex::new(ScopeLeaseTable::new()),
             projectors: Mutex::new(WorkerProjectorRing::default()),
             active_cancels: Mutex::new(HashMap::new()),
+            next_attempt_epoch: AtomicU64::new(1),
             pre_snapshots: Mutex::new(HashMap::new()),
             pending_repair_prompts: Mutex::new(HashMap::new()),
             pending_race_eval: Mutex::new(HashMap::new()),
@@ -369,6 +380,20 @@ impl Scheduler {
             user_cancelled_tasks: Mutex::new(HashSet::new()),
             dispatch_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn next_attempt_epoch(&self) -> u64 {
+        self.next_attempt_epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn register_cancel(&self, run_id: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        self.active_cancels.lock().insert(run_id.to_string(), tx);
+        rx
+    }
+
+    pub(crate) fn take_cancel(&self, run_id: &str) -> Option<tokio::sync::watch::Sender<bool>> {
+        self.active_cancels.lock().remove(run_id)
     }
 
     pub fn hydrate_leases(&self, records: Vec<ScopeLeaseRecord>) {
@@ -396,8 +421,8 @@ impl Scheduler {
     }
 
     pub fn request_cancel(&self, run_id: &str) -> bool {
-        if let Some(flag) = self.active_cancels.lock().get(run_id) {
-            flag.store(true, Ordering::Release);
+        if let Some(tx) = self.active_cancels.lock().get(run_id) {
+            let _ = tx.send(true);
             true
         } else {
             false
@@ -405,8 +430,8 @@ impl Scheduler {
     }
 
     pub fn cancel_all(&self) {
-        for flag in self.active_cancels.lock().values() {
-            flag.store(true, Ordering::Release);
+        for tx in self.active_cancels.lock().values() {
+            let _ = tx.send(true);
         }
     }
 }
@@ -537,6 +562,19 @@ fn detect_dag_cycle(
     Ok(())
 }
 
+fn ensure_legacy_task(task: &BlackboardTask) -> Result<(), (String, String)> {
+    if let Some(ref run_id) = task.orchestration_run_id {
+        return Err((
+            "managed_by_orchestration".into(),
+            format!(
+                "task '{}' is managed by orchestration run '{run_id}'",
+                task.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn upsert_task(
     core: &Arc<DaemonCore>,
     spec: TaskSpec,
@@ -551,24 +589,6 @@ pub(crate) async fn upsert_task(
                 format!("project not found: {}", spec.project_id),
             )
         })?;
-
-    if !spec.ratchets.is_empty()
-        && let Some(actor) = spec.actor_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && actor != "human"
-    {
-        let is_admin = core
-            .store
-            .get_bot(actor)
-            .ok()
-            .flatten()
-            .is_some_and(|b| b.role == BotRole::Admin);
-        if !is_admin {
-            return Err((
-                "untrusted_ratchet_origin".into(),
-                "only Human or Admin may attach custom task ratchets".into(),
-            ));
-        }
-    }
 
     let id = spec
         .id
@@ -622,6 +642,32 @@ pub(crate) async fn upsert_task(
     });
 
     let prev = existing_tasks.iter().find(|t| t.id == id);
+    if let Some(prev_task) = prev {
+        ensure_legacy_task(prev_task)?;
+    }
+
+    // Worker tokens are blocked upstream in `orchestrator::auth::authorize_request`.
+    // Legacy Human callers may omit `actor_id` (`None`), while an explicitly supplied blank or
+    // non-human/non-admin `actor_id` cannot attach, edit, or clear task ratchets.
+    let ratchets_touched = !spec.ratchets.is_empty()
+        || prev.is_some_and(|t| t.ratchets != spec.ratchets);
+    if ratchets_touched && let Some(raw_actor) = spec.actor_id.as_deref() {
+        let actor = raw_actor.trim();
+        let is_authorized = actor == "human"
+            || (!actor.is_empty()
+                && core
+                    .store
+                    .get_bot(actor)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.role == BotRole::Admin));
+        if !is_authorized {
+            return Err((
+                "untrusted_ratchet_origin".into(),
+                "only Human or Admin may attach or modify custom task ratchets".into(),
+            ));
+        }
+    }
     let mut status = spec
         .status
         .or_else(|| prev.map(|t| t.status))
@@ -660,6 +706,10 @@ pub(crate) async fn upsert_task(
         review_rounds: prev.map(|t| t.review_rounds).unwrap_or(0),
         ratchet_attempts: prev.map(|t| t.ratchet_attempts).unwrap_or(0),
         review_reports: prev.map(|t| t.review_reports.clone()).unwrap_or_default(),
+        orchestration_run_id: prev.and_then(|t| t.orchestration_run_id.clone()),
+        milestone_id: prev.and_then(|t| t.milestone_id.clone()),
+        local_task_id: prev.and_then(|t| t.local_task_id.clone()),
+        criteria: prev.map(|t| t.criteria.clone()).unwrap_or_default(),
     };
 
     core.scheduler.user_cancelled_tasks.lock().remove(&task.id);
@@ -678,6 +728,7 @@ pub(crate) async fn cancel_task(
         .get_task(task_id)
         .map_err(err_store)?
         .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    ensure_legacy_task(&task)?;
     if task.status == TaskStatus::Done {
         return Err(("conflict".into(), format!("task already done: {task_id}")));
     }
@@ -707,6 +758,7 @@ pub(crate) async fn delete_task(
         .get_task(task_id)
         .map_err(err_store)?
         .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    ensure_legacy_task(&task)?;
     core.scheduler
         .user_cancelled_tasks
         .lock()
@@ -766,6 +818,7 @@ pub(crate) async fn submit_task_pow(
         .get_task(task_id)
         .map_err(err_store)?
         .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    ensure_legacy_task(&task)?;
 
     let mut merged = task
         .pow_evidence_json
@@ -812,6 +865,7 @@ pub(crate) async fn submit_task_review(
         .get_task(task_id)
         .map_err(err_store)?
         .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    ensure_legacy_task(&task)?;
 
     for f in &mut findings {
         if f.severity == ReviewSeverity::Blocker && f.adjudication.is_none() {
@@ -943,6 +997,7 @@ pub(crate) async fn adjudicate_finding(
         .get_task(task_id)
         .map_err(err_store)?
         .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    ensure_legacy_task(&task)?;
 
     let report = task
         .review_reports
@@ -1054,7 +1109,7 @@ async fn finalize_race_winner(
     Ok(())
 }
 
-fn auto_commit_worktree_changes(wt_path: &Path, task_id: &str) -> Result<(), (String, String)> {
+pub(crate) fn auto_commit_worktree_changes(wt_path: &Path, task_id: &str) -> Result<(), (String, String)> {
     let add_out = safe_git_command(Some(wt_path))
         .args(["add", "-A"])
         .output()
@@ -1104,6 +1159,7 @@ fn land_completed_task_worktree(
     project: &Project,
     task: &BlackboardTask,
 ) -> Result<(), (String, String)> {
+    ensure_legacy_task(task)?;
     if !is_git_worktree_project(&project.primary_repo_path) {
         return Ok(());
     }
@@ -1281,7 +1337,7 @@ pub(crate) fn load_ratchet_trust_map(core: &DaemonCore) -> SkillScriptTrustMap {
     map
 }
 
-fn resolve_or_load_bundle(
+pub(crate) fn resolve_or_load_bundle(
     core: &DaemonCore,
     project: &Project,
     task: &BlackboardTask,
@@ -1386,6 +1442,7 @@ pub(crate) async fn run_ratchets_for_task(
         .get_task(task_id)
         .map_err(err_store)?
         .ok_or_else(|| ("not_found".into(), format!("task not found: {task_id}")))?;
+    ensure_legacy_task(&task)?;
     let project = core
         .store
         .get_project(&task.project_id)
@@ -1573,7 +1630,7 @@ fn format_rework_prompt(task: &BlackboardTask) -> String {
     lines.join("\n")
 }
 
-async fn post_user_inbox(
+pub(crate) async fn post_user_inbox(
     core: &Arc<DaemonCore>,
     project_id: &str,
     category: InboxCategory,
@@ -1609,6 +1666,7 @@ pub(crate) async fn on_inbox_resolved(core: &Arc<DaemonCore>, item: &InboxItem, 
     if payload.get("kind").and_then(Value::as_str) == Some("single_engine_race_confirm")
         && let Some(task_id) = payload.get("task_id").and_then(Value::as_str)
         && let Ok(Some(mut task)) = core.store.get_task(task_id)
+        && task.orchestration_run_id.is_none()
         && task.status == TaskStatus::Blocked
     {
         task.execution_mode = TaskExecutionMode::Single;
@@ -1633,6 +1691,10 @@ pub(crate) async fn dispatch_ready(core: &Arc<DaemonCore>, now: i64) {
     let Ok(tasks) = core.store.list_tasks(None) else {
         return;
     };
+    let tasks: Vec<BlackboardTask> = tasks
+        .into_iter()
+        .filter(|t| t.orchestration_run_id.is_none())
+        .collect();
 
     // 1. Run pending Ratcheting tasks (e.g., from Track-1 resident PTY Bots).
     for task in tasks.iter().filter(|t| t.status == TaskStatus::Ratcheting) {
@@ -1645,6 +1707,10 @@ pub(crate) async fn dispatch_ready(core: &Arc<DaemonCore>, now: i64) {
     let Ok(tasks) = core.store.list_tasks(None) else {
         return;
     };
+    let tasks: Vec<BlackboardTask> = tasks
+        .into_iter()
+        .filter(|t| t.orchestration_run_id.is_none())
+        .collect();
 
     // 2. Spawn 1x Ratchet repairs queued on InProgress tasks.
     let repairs: Vec<(String, String)> = {
@@ -1653,6 +1719,7 @@ pub(crate) async fn dispatch_ready(core: &Arc<DaemonCore>, now: i64) {
     };
     for (task_id, repair_prompt) in repairs {
         if let Ok(Some(task)) = core.store.get_task(&task_id)
+            && task.orchestration_run_id.is_none()
             && task.status == TaskStatus::InProgress
             && let Err((_, msg)) = spawn_resumed_implementer(core, &task, repair_prompt, now).await
         {
@@ -1904,8 +1971,8 @@ async fn dispatch_pending_task(
         )
         .await
         {
-            if let Some(cancel_flag) = core.scheduler.active_cancels.lock().remove(&run_a_id) {
-                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(cancel_tx) = core.scheduler.active_cancels.lock().remove(&run_a_id) {
+                let _ = cancel_tx.send(true);
             }
             let _ = core.worktrees.teardown(&project.primary_repo_path, &wt_a, true);
             let _ = core.worktrees.teardown(&project.primary_repo_path, &wt_b, true);
@@ -2393,6 +2460,21 @@ fn spawn_worker_run<'a>(
         None
     };
 
+    let worker_token = core.worker_tokens.issue(WorkerTokenBinding {
+        worker_run_id: p.run_id.clone(),
+        role: p.role,
+        read_only,
+        run_id: task.orchestration_run_id.clone(),
+        milestone_scope: task.milestone_id.clone(),
+        audit_attempt: None,
+        layer: None,
+        clean_profile_dir: if p.resume_session_id.is_none() {
+            Some(profile_dir.clone())
+        } else {
+            None
+        },
+    });
+
     let plan = build_worker_launch_plan(&WorkerLaunchSpec {
         paths: core.paths.clone(),
         run_id: p.run_id.clone(),
@@ -2414,8 +2496,16 @@ fn spawn_worker_run<'a>(
         hot_context_body,
         prompt: p.prompt.clone(),
         resume_session_id: p.resume_session_id.clone(),
+        orchestration_run_id: task.orchestration_run_id.clone(),
+        milestone_id: task.milestone_id.clone(),
+        generation: None,
+        handoff_id: None,
+        worker_token: Some(worker_token.clone()),
     })
-    .map_err(|e| ("adapter_error".into(), e.to_string()))?;
+    .map_err(|e| {
+        core.worker_tokens.revoke(&worker_token);
+        ("adapter_error".into(), e.to_string())
+    })?;
 
     let mut run = WorkerRunRecord {
         id: p.run_id.clone(),
@@ -2440,6 +2530,9 @@ fn spawn_worker_run<'a>(
         error_summary: None,
         started_at: p.now,
         finished_at: None,
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
     };
 
     core.store
@@ -2448,22 +2541,20 @@ fn spawn_worker_run<'a>(
         .map_err(err_store)?;
     core.emit_event(IpcEvent::WorkerRunUpdated(run.clone()));
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    core.scheduler
-        .active_cancels
-        .lock()
-        .insert(p.run_id.clone(), Arc::clone(&cancel_flag));
+    let cancel_rx = core.scheduler.register_cancel(&p.run_id);
 
     let mut handle = match core.worker_backend.spawn(&p.run_id, p.engine, plan).await {
         Ok(h) => h,
         Err(err) => {
+            core.worker_tokens.revoke(&worker_token);
             core.scheduler.active_cancels.lock().remove(&p.run_id);
+            let msg = redact_secrets(&err.to_string());
             run.status = WorkerRunStatus::Failed;
-            run.error_summary = Some(err.to_string());
+            run.error_summary = Some(msg.clone());
             run.finished_at = Some(core.now_utc_ts());
             let _ = core.store.upsert_worker_run(run.clone()).await;
             core.emit_event(IpcEvent::WorkerRunUpdated(run));
-            return Err(("worker_spawn_error".into(), err.to_string()));
+            return Err(("worker_spawn_error".into(), msg));
         }
     };
 
@@ -2473,80 +2564,48 @@ fn spawn_worker_run<'a>(
     let extra_dirs = p.extra_read_dirs;
     tokio::spawn(async move {
         let start = Instant::now();
-        let mut saw_progress = false;
-        let mut saw_rate_limit = false;
-        let mut error_summary: Option<String> = None;
-        let mut last_stderr: Vec<String> = Vec::new();
-
-        while let Some(ev) = handle.next_event().await {
-            if cancel_flag.load(Ordering::Acquire) {
-                let _ = handle.cancel().await;
-                break;
-            }
-            let out_ev = {
-                let mut g = core_task.scheduler.projectors.lock();
-                let proj = g.ensure(&run.id, &run.task_id);
-                proj.project_event(&ev)
-            };
-            core_task.emit_event(out_ev);
-
-            match ev {
+        let outcome = consume_worker_stream(&mut *handle, cancel_rx, None, |ev| {
+            let core_ev = Arc::clone(&core_task);
+            let run_id_ev = run.id.clone();
+            let task_id_ev = run.task_id.clone();
+            let maybe_session_update = match &ev {
                 WorkerStreamEvent::SessionStarted { cli_session_id } => {
-                    run.cli_session_id = Some(cli_session_id);
+                    run.cli_session_id = Some(cli_session_id.clone());
+                    Some(run.clone())
                 }
-                WorkerStreamEvent::TextDelta { .. } | WorkerStreamEvent::ToolCall { .. } => {
-                    saw_progress = true;
-                }
-                WorkerStreamEvent::TokenUsage {
-                    input_tokens,
-                    output_tokens,
-                } => {
-                    run.input_tokens = run.input_tokens.saturating_add(input_tokens);
-                    run.output_tokens = run.output_tokens.saturating_add(output_tokens);
-                }
-                WorkerStreamEvent::RateLimited { detail, .. } => {
-                    saw_rate_limit = true;
-                    error_summary = Some(detail);
-                }
-                WorkerStreamEvent::TurnCompleted { is_error, summary } => {
-                    if is_error && !summary.is_empty() {
-                        error_summary = Some(summary);
-                    }
-                }
-                WorkerStreamEvent::ToolResult { .. } => {}
-                WorkerStreamEvent::RawLine { line } => {
-                    if let Some(msg) = line
-                        .strip_prefix("[stderr]")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if last_stderr.len() >= 3 {
-                            last_stderr.remove(0);
-                        }
-                        last_stderr.push(msg.to_string());
-                    }
+                _ => None,
+            };
+            async move {
+                let out_ev = {
+                    let mut g = core_ev.scheduler.projectors.lock();
+                    let proj = g.ensure(&run_id_ev, &task_id_ev);
+                    proj.project_event(&ev)
+                };
+                core_ev.emit_event(out_ev);
+                if let Some(updated_run) = maybe_session_update {
+                    let _ = core_ev.store.upsert_worker_run(updated_run.clone()).await;
+                    core_ev.emit_event(IpcEvent::WorkerRunUpdated(updated_run));
                 }
             }
-        }
+        })
+        .await;
 
-        let exit = handle.exit_status().await.unwrap_or(crate::worker_runner::WorkerExitStatus {
-            exit_code: Some(-1),
-            cancelled: cancel_flag.load(Ordering::Acquire),
-        });
+        core_task.worker_tokens.revoke(&worker_token);
         core_task.scheduler.active_cancels.lock().remove(&run.id);
 
-        run.exit_code = exit.exit_code;
-        run.finished_at = Some(core_task.now_utc_ts());
-        if error_summary.is_none() && exit.exit_code != Some(0) && !last_stderr.is_empty() {
-            let joined = last_stderr.join(" | ");
-            error_summary = Some(joined.chars().take(400).collect());
+        if let Some(sid) = outcome.cli_session_id {
+            run.cli_session_id = Some(sid);
         }
-        run.error_summary = error_summary.clone();
-        run.status = if exit.cancelled || cancel_flag.load(Ordering::Acquire) {
+        run.input_tokens = outcome.input_tokens;
+        run.output_tokens = outcome.output_tokens;
+        run.exit_code = outcome.exit_status.exit_code;
+        run.finished_at = Some(core_task.now_utc_ts());
+        run.error_summary = outcome.error_summary.as_deref().map(redact_secrets);
+        run.status = if outcome.exit_status.cancelled || outcome.cancelled {
             WorkerRunStatus::Cancelled
-        } else if saw_rate_limit {
+        } else if outcome.saw_rate_limit {
             WorkerRunStatus::RateLimited
-        } else if exit.exit_code == Some(0) {
+        } else if outcome.exit_status.exit_code == Some(0) {
             WorkerRunStatus::Succeeded
         } else {
             WorkerRunStatus::Failed
@@ -2558,7 +2617,7 @@ fn spawn_worker_run<'a>(
             &core_task,
             run,
             was_resumed,
-            saw_progress,
+            outcome.saw_progress,
             start.elapsed(),
             orig_prompt,
             extra_dirs,
@@ -2599,6 +2658,9 @@ async fn on_worker_finished(
         core.notify_scheduler();
         return;
     };
+    if task.orchestration_run_id.is_some() {
+        return;
+    }
 
     // Cold-resume safety net for Implementer runs.
     if matches!(run.role, WorkerRunRole::Implementer)
@@ -2654,6 +2716,11 @@ async fn on_worker_finished(
     }
 
     match run.role {
+        WorkerRunRole::Planner
+        | WorkerRunRole::Challenger
+        | WorkerRunRole::SpecAuditor
+        | WorkerRunRole::AdversarialAuditor
+        | WorkerRunRole::HandoffDistiller => {}
         WorkerRunRole::SpecialistReviewer | WorkerRunRole::FinalReviewer => {
             if matches!(task.status, TaskStatus::Reviewing | TaskStatus::RaceJudging) {
                 if !matches!(

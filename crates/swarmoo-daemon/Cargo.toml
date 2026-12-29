@@ -24,6 +24,7 @@ chrono.workspace = true
 uuid.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
+regex-lite.workspace = true
 tracing.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true

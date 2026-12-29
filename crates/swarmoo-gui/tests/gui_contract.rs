@@ -398,6 +398,10 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
             review_rounds: 0,
             ratchet_attempts: 0,
             review_reports: vec![],
+            orchestration_run_id: None,
+            milestone_id: None,
+            local_task_id: None,
+            criteria: vec![],
         },
         BlackboardTask {
             id: "t-2".into(),
@@ -427,6 +431,10 @@ fn controller_dispatches_locked_ipc_requests_and_enforces_inbox_kanban_and_close
             review_rounds: 1,
             ratchet_attempts: 0,
             review_reports: vec![],
+            orchestration_run_id: None,
+            milestone_id: None,
+            local_task_id: None,
+            criteria: vec![],
         },
     ];
     ctrl.apply_snapshot(snap);
@@ -796,7 +804,7 @@ fn ipc_bridge_multiplexes_rpcs_and_live_events_before_and_after_pty_attach() {
                 };
                 let stop_tx = stop_tx.clone();
                 tasks.push(tokio::spawn(async move {
-                    while let Ok(Some(IpcFrame::Request { id, req })) =
+                    while let Ok(Some(IpcFrame::Request { id, req, .. })) =
                         read_frame::<_, IpcFrame>(&mut stream).await
                     {
                         match req {
@@ -1169,6 +1177,9 @@ fn capabilities_preview_worker_terminal_and_finding_adjudication_flow() {
         error_summary: None,
         started_at: 1,
         finished_at: Some(2),
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
     }));
     assert!(ctrl.worker_terminals.contains_key("run-1"));
     assert_eq!(ctrl.snapshot.active_runs.len(), 1);
@@ -1231,6 +1242,10 @@ fn capabilities_preview_worker_terminal_and_finding_adjudication_flow() {
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     }];
     ctrl.kanban_lane_filter = Some(RiskLane::Full);
     assert!(ctrl.kanban_columns().pending.is_empty());
@@ -1314,6 +1329,10 @@ fn ux_helpers_infer_project_name_natural_sort_inbox_cards_and_scopes() {
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     };
     ctrl.snapshot.projects = vec![proj.clone()];
     ctrl.snapshot.tasks = vec![task.clone()];
@@ -1736,9 +1755,809 @@ fn pass1_open_capability_coerces_builtin_and_composer_validates_before_spec() {
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     }];
     assert!(validate_task_composer_inputs("proj-act", &["/etc/passwd".into()], &[], &existing, false).is_err());
     assert!(validate_task_composer_inputs("proj-act", &["../outside".into()], &[], &existing, false).is_err());
     assert!(validate_task_composer_inputs("proj-act", &["src/**".into()], &["t-missing".into()], &existing, false).is_err());
     assert!(validate_task_composer_inputs("proj-act", &["src/**".into()], &["t-known".into()], &existing, false).is_ok());
+}
+
+#[test]
+fn kanban_three_way_tabs_orchestration_events_responses_and_controls() {
+    use swarmoo_core::{
+        AuditLayer, AuditSnapshotRef, AuditVerdict, BudgetTopUp, CompletionCriterion,
+        DeterministicTruthLayer, DistilledContextLayer, DistillerStatus, GenerationHandoff,
+        HandoffKind, LandingStatus, MergePolicy, MilestoneExecutionMode, MilestoneRecord,
+        MilestoneStatus, OrchestrationConfig, OrchestrationRunDetail, OrchestrationRunStatus,
+        OrchestrationRunSummary, OrchestrationStartSpec, OrchestrationStrategy,
+        OrchestrationStrategyInput, ProposedRatchet, ProposedRatchetStatus, RatchetSpec,
+        ReviewSeverity, SwarmBusKind, SwarmBusMessage,
+    };
+    use swarmoo_gui::palette::{PaletteCommand, execute_palette_command};
+
+    let mut ctrl = GuiController::new();
+    ctrl.snapshot.projects.push(Project {
+        id: "proj-orch".into(),
+        name: "OrchProj".into(),
+        primary_repo_path: PathBuf::from("/tmp/orch"),
+        readonly_repos: vec![],
+        safety_mode: SafetyMode::Tiered,
+        jrpg_theme: JrpgTheme::Office,
+        template_source: None,
+        config_json: serde_json::json!({}),
+    });
+    ctrl.selected_project_id = Some("proj-orch".into());
+
+    // Preserve Tasks = 0, Blackboard = 1, and add Runs = 2.
+    ctrl.open_task_board();
+    assert_eq!(ctrl.active_tab, NavTab::Kanban);
+    assert_eq!(ctrl.drafts.bb_subtab, 0);
+
+    ctrl.open_blackboard();
+    assert_eq!(ctrl.active_tab, NavTab::Kanban);
+    assert_eq!(ctrl.drafts.bb_subtab, 1);
+
+    execute_palette_command(&mut ctrl, PaletteCommand::OpenBlackboard);
+    assert_eq!(ctrl.active_tab, NavTab::Kanban);
+    assert_eq!(ctrl.drafts.bb_subtab, 1);
+
+    ctrl.open_runs();
+    assert_eq!(ctrl.active_tab, NavTab::Kanban);
+    assert_eq!(ctrl.drafts.bb_subtab, 2);
+    let _ = ctrl.drain_requests();
+
+    // Kanban task board excludes internal orchestration tasks (orchestration_run_id IS NOT NULL).
+    let make_task = |id: &str, orch_id: Option<&str>| BlackboardTask {
+        id: id.into(),
+        project_id: "proj-orch".into(),
+        swarm_id: None,
+        title: format!("Task {id}"),
+        description: String::new(),
+        deps: vec![],
+        lane: RiskLane::Standard,
+        execution_mode: TaskExecutionMode::Single,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        scenarios: vec![],
+        prompt_override: None,
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
+        assignee_bot_id: None,
+        branch: None,
+        status: TaskStatus::Pending,
+        pow_status: None,
+        pow_evidence_json: None,
+        review_rounds: 0,
+        ratchet_attempts: 0,
+        review_reports: vec![],
+        orchestration_run_id: orch_id.map(str::to_string),
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
+    };
+    ctrl.snapshot.tasks = vec![
+        make_task("t-plain", None),
+        make_task("t-swarm", Some("orch-1")),
+    ];
+    let cols = ctrl.kanban_columns();
+    assert_eq!(cols.pending.len(), 1);
+    assert_eq!(cols.pending[0].id, "t-plain");
+
+    let summary = OrchestrationRunSummary {
+        id: "orch-1".into(),
+        project_id: "proj-orch".into(),
+        strategy: OrchestrationStrategy::Teamwork,
+        entry_alias: Some("goal".into()),
+        objective: "Ship orchestration UI".into(),
+        status: OrchestrationRunStatus::Running,
+        paused_from_status: None,
+        pause_reason: None,
+        stop_reason: None,
+        branch: Some("swarmoo/orch/orch-1".into()),
+        landing_status: Some(LandingStatus::KeepBranch {
+            branch: Some("swarmoo/orch/orch-1".into()),
+        }),
+        current_round: 1,
+        current_generation: 1,
+        milestones_completed: 0,
+        milestones_total: 2,
+        total_input_tokens: 100,
+        total_output_tokens: 50,
+        created_at: 10,
+        updated_at: 20,
+        finished_at: None,
+    };
+
+    // OrchestrationUpdated inserts into snapshot.orchestrations.
+    ctrl.apply_event(IpcEvent::OrchestrationUpdated(summary.clone()));
+    assert_eq!(ctrl.snapshot.orchestrations.len(), 1);
+    assert_eq!(ctrl.snapshot.orchestrations[0].id, "orch-1");
+
+    // Selecting an orchestration fetches detail, Swarm Bus, and scoped WorkerRuns.
+    ctrl.select_orchestration("orch-1");
+    let reqs = ctrl.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::OrchestrationGet { run_id } if run_id == "orch-1"
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::SwarmBusRead { run_id, .. } if run_id == "orch-1"
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::WorkerRunList {
+            orchestration_run_id: Some(oid),
+            ..
+        } if oid == "orch-1"
+    )));
+
+    // OrchestrationRun response populates selected detail, handoff cache, and worker runs.
+    let handoff = GenerationHandoff {
+        id: "hf-1".into(),
+        run_id: "orch-1".into(),
+        generation_from: 1,
+        generation_to: 2,
+        handoff_kind: HandoffKind::GenerationRotation,
+        format_version: 1,
+        truth: DeterministicTruthLayer {
+            format_version: 1,
+            run_id: "orch-1".into(),
+            generation_from: 1,
+            generation_to: 2,
+            handoff_kind: HandoffKind::GenerationRotation,
+            immutable_goal: "Ship orchestration UI".into(),
+            hard_constraints: vec!["No raw JSON dumps".into()],
+            completed_milestone_ids: Default::default(),
+            completed_task_ids: Default::default(),
+            remaining_milestone_ids: ["ms-1".into(), "ms-2".into()].into_iter().collect(),
+            remaining_task_ids: Default::default(),
+            branch: Some("swarmoo/orch/orch-1".into()),
+            base_commit_sha: Some("abc123".into()),
+            head_commit_sha: Some("def456".into()),
+            checkpoint_commits: vec![],
+            git_diff_stat: "2 files changed".into(),
+            diff_digest: "deadbeef".into(),
+            ratchet_ledger: vec![],
+            audit_ledger: vec![],
+        },
+        truth_sha256: "a".repeat(64),
+        distilled: Some(DistilledContextLayer {
+            key_decisions: vec!["Preserve Blackboard=1".into()],
+            dead_ends: vec![],
+            open_risks: vec![],
+            recommended_next_action: Some("Wire Runs detail drawer".into()),
+        }),
+        distiller_status: DistillerStatus::Succeeded,
+        created_at: 30,
+    };
+    let orch_worker = WorkerRunRecord {
+        id: "wr-orch-1".into(),
+        project_id: "proj-orch".into(),
+        task_id: "t-swarm".into(),
+        parent_run_id: None,
+        attempt: 1,
+        role: WorkerRunRole::Implementer,
+        engine: EngineKind::Codex,
+        model: None,
+        effort: None,
+        cli_session_id: None,
+        worktree_path: "/tmp/wt".into(),
+        branch: Some("swarmoo/orch/orch-1".into()),
+        bundle_hash: "b".repeat(64),
+        read_only: false,
+        status: WorkerRunStatus::Running,
+        exit_code: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        fallback_warning: None,
+        error_summary: None,
+        started_at: 10,
+        finished_at: None,
+        orchestration_run_id: Some("orch-1".into()),
+        milestone_id: Some("ms-1".into()),
+        generation: Some(1),
+    };
+    let ms1 = MilestoneRecord {
+        run_id: "orch-1".into(),
+        id: "ms-1".into(),
+        seq_order: 1,
+        title: "Build Runs View".into(),
+        description: String::new(),
+        deps: vec![],
+        execution_mode: MilestoneExecutionMode::SingleWorker,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        protected_paths: vec![],
+        allow_test_modification: false,
+        required_audit_layers: vec![AuditLayer::DeterministicRatchet, AuditLayer::SpecConformance],
+        criteria: vec![CompletionCriterion::CleanGitStatus],
+        ratchet_ids: vec![],
+        status: MilestoneStatus::Running,
+        audit_attempts: 0,
+        audit_base_commit_sha: None,
+        checkpoint_commit_sha: None,
+        worktree_path: None,
+        updated_at: 20,
+    };
+    let detail = OrchestrationRunDetail {
+        summary: summary.clone(),
+        constraints: vec!["No raw JSON dumps".into()],
+        paused_cursor_json: None,
+        audit_config_version: 1,
+        config: OrchestrationConfig {
+            merge_policy: MergePolicy::KeepBranch,
+            ..OrchestrationConfig::default()
+        },
+        base_commit_sha: Some("abc123".into()),
+        best_verified_commit_sha: None,
+        consecutive_plateau_rounds: 0,
+        last_diff_digest: None,
+        external_artifacts_dir: Some(PathBuf::from("/tmp/artifacts/orch-1")),
+        milestones: vec![ms1.clone()],
+        generations: vec![],
+        latest_handoff: Some(handoff.clone()),
+        audit_verdicts: vec![],
+        proposed_ratchets: vec![],
+        worker_runs: vec![orch_worker.clone()],
+    };
+    ctrl.apply_response(
+        IpcRequest::OrchestrationGet {
+            run_id: "orch-1".into(),
+        },
+        IpcResponse::OrchestrationRun(detail),
+    );
+    assert_eq!(ctrl.selected_orchestration.as_ref().unwrap().summary.id, "orch-1");
+    assert_eq!(ctrl.orchestration_handoffs["orch-1"].len(), 1);
+    assert_eq!(ctrl.orchestration_worker_runs["orch-1"].len(), 1);
+
+    // Scoped WorkerRunList must NOT clobber snapshot.active_runs.
+    ctrl.snapshot.active_runs = vec![];
+    ctrl.apply_response(
+        IpcRequest::WorkerRunList {
+            project_id: None,
+            task_id: None,
+            orchestration_run_id: Some("orch-1".into()),
+            status: None,
+            limit: None,
+        },
+        IpcResponse::WorkerRuns(vec![orch_worker]),
+    );
+    assert!(ctrl.snapshot.active_runs.is_empty());
+    assert_eq!(ctrl.orchestration_worker_runs["orch-1"].len(), 1);
+
+    // Remaining 4 orchestration IpcEvents update live state cleanly.
+    let mut ms1_done = ms1;
+    ms1_done.status = MilestoneStatus::Completed;
+    ms1_done.checkpoint_commit_sha = Some("cafe1234".into());
+    ctrl.apply_event(IpcEvent::OrchestrationMilestoneUpdated {
+        run_id: "orch-1".into(),
+        milestone: ms1_done,
+    });
+    assert_eq!(
+        ctrl.selected_orchestration.as_ref().unwrap().milestones[0].status,
+        MilestoneStatus::Completed
+    );
+    assert_eq!(ctrl.snapshot.orchestrations[0].milestones_completed, 1);
+
+    ctrl.apply_event(IpcEvent::OrchestrationGenerationRotated {
+        run_id: "orch-1".into(),
+        generation: 2,
+        reason: "token_ratio".into(),
+        handoff_id: "hf-2".into(),
+    });
+    assert_eq!(ctrl.snapshot.orchestrations[0].current_generation, 2);
+    let rot_reqs = ctrl.drain_requests();
+    assert!(rot_reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::OrchestrationHandoffGet {
+            run_id,
+            handoff_id: Some(hid),
+            ..
+        } if run_id == "orch-1" && hid == "hf-2"
+    )));
+
+    ctrl.apply_event(IpcEvent::OrchestrationAuditRecorded {
+        run_id: "orch-1".into(),
+        milestone_scope: "ms-1".into(),
+        layer: AuditLayer::SpecConformance,
+        attempt: 1,
+        approved: false,
+    });
+    let aud_reqs = ctrl.drain_requests();
+    assert!(aud_reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::OrchestrationGet { run_id } if run_id == "orch-1"
+    )));
+
+    let bus_msg = SwarmBusMessage {
+        run_id: "orch-1".into(),
+        seq: 1,
+        channel: "general".into(),
+        sender_id: "worker-1".into(),
+        kind: SwarmBusKind::Progress,
+        content: "Halfway done".into(),
+        mentions: vec!["human".into()],
+        reply_to_seq: None,
+        requires_ack: false,
+        acked_by: vec![],
+        created_at: 40,
+    };
+    ctrl.apply_event(IpcEvent::SwarmBusMessageAdded(bus_msg.clone()));
+    // Duplicate seq is deduplicated.
+    ctrl.apply_event(IpcEvent::SwarmBusMessageAdded(bus_msg.clone()));
+    assert_eq!(ctrl.orchestration_bus["orch-1"].len(), 1);
+
+    // Remaining orchestration IpcResponses update caches.
+    ctrl.apply_response(
+        IpcRequest::OrchestrationHandoffGet {
+            run_id: "orch-1".into(),
+            generation: Some(2),
+            handoff_id: Some("hf-2".into()),
+        },
+        IpcResponse::GenerationHandoff(Some(GenerationHandoff {
+            id: "hf-2".into(),
+            ..handoff
+        })),
+    );
+    assert_eq!(ctrl.orchestration_handoffs["orch-1"].len(), 2);
+
+    let verdict = AuditVerdict {
+        id: "av-1".into(),
+        run_id: "orch-1".into(),
+        milestone_scope: "ms-1".into(),
+        audit_attempt: 1,
+        layer: AuditLayer::SpecConformance,
+        snapshot: AuditSnapshotRef {
+            audited_diff_digest: "deadbeef".into(),
+            audited_base_commit_sha: None,
+            audit_config_version: 1,
+        },
+        superseded: false,
+        auditor_run_id: Some("aud-1".into()),
+        auditor_engine: Some(EngineKind::ClaudeCode),
+        approved: false,
+        winner_candidate: None,
+        summary: "Missing fallback notice".into(),
+        findings: vec![ReviewFinding {
+            severity: ReviewSeverity::Blocker,
+            file: Some("inbox_view.rs".into()),
+            line: Some(12),
+            rationale: "Show fallback notice".into(),
+            adjudication: None,
+            adjudication_note: None,
+        }],
+        evidence_json: serde_json::json!({}),
+        created_at: 50,
+    };
+    ctrl.apply_response(
+        IpcRequest::OrchestrationAdjudicateFinding {
+            run_id: "orch-1".into(),
+            milestone_scope: "ms-1".into(),
+            audit_attempt: 1,
+            layer: AuditLayer::SpecConformance,
+            finding_index: 0,
+            adjudication: FindingAdjudication::Accept,
+            note: None,
+        },
+        IpcResponse::AuditVerdict(verdict),
+    );
+    assert_eq!(
+        ctrl.selected_orchestration.as_ref().unwrap().audit_verdicts.len(),
+        1
+    );
+
+    let prat = ProposedRatchet {
+        id: "prat-1".into(),
+        run_id: "orch-1".into(),
+        milestone_id: Some("ms-1".into()),
+        proposed_by_run_id: "planner-1".into(),
+        ratchet: RatchetSpec {
+            id: "cargo-check".into(),
+            command: "cargo".into(),
+            args: vec!["check".into()],
+            timeout_secs: 60,
+            working_subdir: Some("crates/swarmoo-gui".into()),
+        },
+        rationale: "Verify compile".into(),
+        status: ProposedRatchetStatus::PendingApproval,
+        inbox_item_id: Some("inb-1".into()),
+        resolved_by: None,
+        resolved_at: None,
+        created_at: 45,
+    };
+    ctrl.apply_response(
+        IpcRequest::OrchestrationApproveRatchet {
+            run_id: "orch-1".into(),
+            proposed_ratchet_id: "prat-1".into(),
+            approved: true,
+            note: None,
+        },
+        IpcResponse::ProposedRatchet(prat),
+    );
+    assert_eq!(
+        ctrl.selected_orchestration
+            .as_ref()
+            .unwrap()
+            .proposed_ratchets
+            .len(),
+        1
+    );
+
+    let bus2 = SwarmBusMessage {
+        seq: 2,
+        content: "Acked".into(),
+        ..bus_msg
+    };
+    ctrl.apply_response(
+        IpcRequest::SwarmBusPost {
+            run_id: "orch-1".into(),
+            channel: Some("general".into()),
+            kind: SwarmBusKind::Done,
+            content: "Acked".into(),
+            mentions: vec![],
+            reply_to_seq: Some(1),
+            requires_ack: Some(false),
+        },
+        IpcResponse::SwarmBusMessage(bus2),
+    );
+    assert_eq!(ctrl.orchestration_bus["orch-1"].len(), 2);
+
+    // Control helpers enqueue exact 1:1 IpcRequest variants.
+    let spec = OrchestrationStartSpec {
+        project_id: "proj-orch".into(),
+        strategy: OrchestrationStrategyInput::Goal,
+        objective: "Ship it".into(),
+        constraints: vec![],
+        spec_key: None,
+        criteria: vec![CompletionCriterion::CleanGitStatus],
+        inline_ratchets: vec![],
+        milestones: vec![],
+        swarm_tasks: vec![],
+        config: OrchestrationConfig::default(),
+    };
+    ctrl.start_orchestration(spec);
+    ctrl.pause_orchestration("orch-1", Some("break".into()));
+    ctrl.resume_orchestration(
+        "orch-1",
+        Some("continue".into()),
+        vec!["no panics".into()],
+        Some(BudgetTopUp {
+            extra_rounds: Some(2),
+            ..BudgetTopUp::default()
+        }),
+        None,
+    );
+    ctrl.rotate_orchestration("orch-1", Some("manual".into()));
+    ctrl.cancel_orchestration("orch-1");
+    ctrl.approve_orchestration_plan("orch-1", true, None);
+    ctrl.approve_proposed_ratchet("orch-1", "prat-1", false, Some("no".into()));
+    ctrl.adjudicate_orchestration_finding(
+        "orch-1",
+        "ms-1",
+        1,
+        AuditLayer::SpecConformance,
+        0,
+        FindingAdjudication::Drop,
+        Some("false positive".into()),
+    );
+    ctrl.post_swarm_bus(
+        "orch-1",
+        Some("general".into()),
+        SwarmBusKind::Challenge,
+        "Check edge case",
+        vec!["worker-1".into()],
+        None,
+        Some(true),
+    );
+    ctrl.ack_swarm_bus("orch-1", 2);
+
+    let dispatched = ctrl.drain_requests();
+    assert_eq!(dispatched.len(), 10);
+    assert!(matches!(dispatched[0], IpcRequest::OrchestrationStart(_)));
+    assert!(matches!(dispatched[1], IpcRequest::OrchestrationPause { .. }));
+    assert!(matches!(dispatched[2], IpcRequest::OrchestrationResume { .. }));
+    assert!(matches!(dispatched[3], IpcRequest::OrchestrationRotate { .. }));
+    assert!(matches!(dispatched[4], IpcRequest::OrchestrationCancel { .. }));
+    assert!(matches!(dispatched[5], IpcRequest::OrchestrationApprovePlan { .. }));
+    assert!(matches!(dispatched[6], IpcRequest::OrchestrationApproveRatchet { .. }));
+    assert!(matches!(dispatched[7], IpcRequest::OrchestrationAdjudicateFinding { .. }));
+    assert!(matches!(dispatched[8], IpcRequest::SwarmBusPost { .. }));
+    assert!(matches!(dispatched[9], IpcRequest::SwarmBusAck { seq: 2, .. }));
+}
+
+#[test]
+fn runs_composer_builds_validated_start_spec_and_audit_badges() {
+    use swarmoo_core::{
+        AuditLayer, AuditSnapshotRef, AuditVerdict, CompletionCriterion, MergePolicy,
+        MilestoneExecutionMode, MilestoneRecord, MilestoneStatus, OrchestrationStrategyInput,
+    };
+    use swarmoo_gui::controller::FormDrafts;
+    use swarmoo_gui::runs_view::{
+        AuditBadgeState, build_orchestration_start_spec, milestone_audit_badges,
+    };
+
+    let mut drafts = FormDrafts::default();
+    drafts.orch_strategy = OrchestrationStrategyInput::Goal;
+    drafts.orch_objective = "   ".into();
+    assert!(build_orchestration_start_spec("proj-1", &drafts, false).is_err());
+
+    drafts.orch_objective = "Deliver feature X".into();
+    drafts.orch_criteria_text = "".into();
+    assert!(build_orchestration_start_spec("proj-1", &drafts, false).is_err());
+
+    drafts.orch_criteria_text = "clean_git".into();
+    drafts.orch_explore_candidates = "4".into();
+    assert!(build_orchestration_start_spec("proj-1", &drafts, false).is_err());
+
+    drafts.orch_explore_candidates = "2".into();
+    drafts.orch_criteria_text = "clean_git\nfile:README.md\nratchet:cargo-test\nmax_diff:200\nbb:arch_v1".into();
+    drafts.orch_constraints = "No panics, Keep API compatible".into();
+    drafts.orch_protected_paths = "Cargo.lock, .github/**".into();
+    drafts.orch_allow_test_mod = true;
+    drafts.orch_merge_policy = MergePolicy::FastForwardBase;
+    drafts.orch_max_rounds = "6".into();
+    drafts.orch_max_generations = "12".into();
+    drafts.orch_max_parallel = "3".into();
+    drafts.orch_max_audit_attempts = "4".into();
+    drafts.orch_max_total_tokens = "250000".into();
+    drafts.orch_max_total_wall_clock_secs = "1800".into();
+
+    let spec = build_orchestration_start_spec("proj-1", &drafts, false).expect("valid spec");
+    assert_eq!(spec.project_id, "proj-1");
+    assert_eq!(spec.strategy, OrchestrationStrategyInput::Goal);
+    assert_eq!(spec.objective, "Deliver feature X");
+    assert_eq!(spec.criteria.len(), 5);
+    assert!(matches!(spec.criteria[0], CompletionCriterion::CleanGitStatus));
+    assert!(matches!(spec.criteria[1], CompletionCriterion::FileExists { ref path } if path == "README.md"));
+    assert!(matches!(spec.criteria[2], CompletionCriterion::RatchetPass { ref ratchet_id } if ratchet_id == "cargo-test"));
+    assert!(matches!(spec.criteria[3], CompletionCriterion::MaxDiffLines { max_lines: 200 }));
+    assert!(matches!(spec.criteria[4], CompletionCriterion::BlackboardKeyPresent { ref key, .. } if key == "arch_v1"));
+    assert_eq!(spec.constraints, vec!["No panics", "Keep API compatible"]);
+    assert_eq!(spec.config.protected_paths, vec!["Cargo.lock", ".github/**"]);
+    assert!(spec.config.allow_test_modification);
+    assert_eq!(spec.config.merge_policy, MergePolicy::FastForwardBase);
+    assert_eq!(spec.config.explore_candidates, 2);
+    assert_eq!(spec.config.max_rounds, 6);
+    assert_eq!(spec.config.max_generations, 12);
+    assert_eq!(spec.config.max_parallel_workers, 3);
+    assert_eq!(spec.config.max_audit_attempts, 4);
+    assert_eq!(spec.config.max_total_tokens, Some(250_000));
+    assert_eq!(spec.config.max_total_wall_clock_secs, Some(1800));
+
+    // Superseded verdicts must NOT override latest verdict or falsely show Passed.
+    let ms = MilestoneRecord {
+        run_id: "orch-1".into(),
+        id: "ms-1".into(),
+        seq_order: 1,
+        title: "M1".into(),
+        description: String::new(),
+        deps: vec![],
+        execution_mode: MilestoneExecutionMode::SingleWorker,
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        protected_paths: vec![],
+        allow_test_modification: false,
+        required_audit_layers: vec![
+            AuditLayer::DeterministicRatchet,
+            AuditLayer::SpecConformance,
+            AuditLayer::AdversarialAudit,
+        ],
+        criteria: vec![],
+        ratchet_ids: vec![],
+        status: MilestoneStatus::Auditing,
+        audit_attempts: 2,
+        audit_base_commit_sha: None,
+        checkpoint_commit_sha: None,
+        worktree_path: None,
+        updated_at: 1,
+    };
+    let verdicts = vec![
+        AuditVerdict {
+            id: "v1".into(),
+            run_id: "orch-1".into(),
+            milestone_scope: "ms-1".into(),
+            audit_attempt: 1,
+            layer: AuditLayer::DeterministicRatchet,
+            snapshot: AuditSnapshotRef {
+                audited_diff_digest: "old".into(),
+                audited_base_commit_sha: None,
+                audit_config_version: 1,
+            },
+            superseded: true,
+            auditor_run_id: None,
+            auditor_engine: None,
+            approved: true,
+            winner_candidate: None,
+            summary: "old pass".into(),
+            findings: vec![],
+            evidence_json: serde_json::json!({}),
+            created_at: 1,
+        },
+        AuditVerdict {
+            id: "v2".into(),
+            run_id: "orch-1".into(),
+            milestone_scope: "ms-1".into(),
+            audit_attempt: 2,
+            layer: AuditLayer::DeterministicRatchet,
+            snapshot: AuditSnapshotRef {
+                audited_diff_digest: "new".into(),
+                audited_base_commit_sha: None,
+                audit_config_version: 1,
+            },
+            superseded: false,
+            auditor_run_id: None,
+            auditor_engine: None,
+            approved: true,
+            winner_candidate: None,
+            summary: "pass".into(),
+            findings: vec![],
+            evidence_json: serde_json::json!({}),
+            created_at: 2,
+        },
+        AuditVerdict {
+            id: "v3".into(),
+            run_id: "orch-1".into(),
+            milestone_scope: "ms-1".into(),
+            audit_attempt: 2,
+            layer: AuditLayer::SpecConformance,
+            snapshot: AuditSnapshotRef {
+                audited_diff_digest: "new".into(),
+                audited_base_commit_sha: None,
+                audit_config_version: 1,
+            },
+            superseded: false,
+            auditor_run_id: None,
+            auditor_engine: None,
+            approved: false,
+            winner_candidate: None,
+            summary: "blocked".into(),
+            findings: vec![],
+            evidence_json: serde_json::json!({}),
+            created_at: 3,
+        },
+    ];
+    let badges = milestone_audit_badges(&ms, &verdicts);
+    assert_eq!(badges, vec![
+        (AuditLayer::DeterministicRatchet, AuditBadgeState::Passed),
+        (AuditLayer::SpecConformance, AuditBadgeState::Blocked),
+        (AuditLayer::AdversarialAudit, AuditBadgeState::Pending),
+    ]);
+}
+
+#[test]
+fn inbox_cards_parse_and_route_orchestration_approvals_escalations_and_deliverables() {
+    use swarmoo_gui::inbox_view::{apply_inbox_key_action, parse_inbox_card_localized};
+
+    let make_item = |id: &str, cat: InboxCategory, payload: serde_json::Value| InboxItem {
+        id: id.into(),
+        scope: InboxScope::User,
+        project_id: Some("proj-1".into()),
+        target_bot_id: None,
+        category: cat,
+        priority: 10,
+        status: InboxStatus::Pending,
+        payload_json: payload.to_string(),
+        pow_evidence_json: None,
+        created_at: 100,
+    };
+
+    let plan_item = make_item(
+        "inb-plan",
+        InboxCategory::Approval,
+        serde_json::json!({
+            "kind": "orchestration_plan_approval",
+            "run_id": "orch-1",
+            "summary": "Split into 3 milestones"
+        }),
+    );
+    let ratchet_item = make_item(
+        "inb-rat",
+        InboxCategory::Approval,
+        serde_json::json!({
+            "kind": "proposed_ratchet_approval",
+            "run_id": "orch-1",
+            "milestone_id": "ms-1",
+            "proposed_ratchet_id": "prat-1",
+            "ratchet": {
+                "id": "cargo-check",
+                "command": "cargo",
+                "args": ["test", "--offline"],
+                "timeout_secs": 120,
+                "working_subdir": "crates/swarmoo-gui"
+            },
+            "rationale": "Verify GUI tests pass"
+        }),
+    );
+    let esc_item = make_item(
+        "inb-esc",
+        InboxCategory::Blocker,
+        serde_json::json!({
+            "kind": "milestone_audit_escalated",
+            "run_id": "orch-1",
+            "milestone_id": "ms-2",
+            "audit_attempts": 3
+        }),
+    );
+    let deliv_item = make_item(
+        "inb-deliv",
+        InboxCategory::Deliverable,
+        serde_json::json!({
+            "kind": "orchestration_deliverable",
+            "run_id": "orch-1",
+            "strategy": "teamwork",
+            "entry_alias": "goal",
+            "branch": "swarmoo/orch/orch-1",
+            "landing_status": {
+                "status": "fallback_keep_branch",
+                "branch": "swarmoo/orch/orch-1",
+                "reason": "base worktree dirty"
+            }
+        }),
+    );
+
+    let p_en = parse_inbox_card_localized(Locale::En, &plan_item, &[], &[], &[]);
+    assert!(p_en.headline.contains("Plan Approval"));
+    assert!(p_en.headline.contains("Split into 3 milestones"));
+    assert_eq!(p_en.orchestration_run_id.as_deref(), Some("orch-1"));
+
+    let p_zh = parse_inbox_card_localized(Locale::Zh, &plan_item, &[], &[], &[]);
+    assert!(p_zh.headline.contains("计划审批"));
+
+    let r_en = parse_inbox_card_localized(Locale::En, &ratchet_item, &[], &[], &[]);
+    assert!(r_en.headline.contains("Proposed Ratchet Approval"));
+    assert_eq!(r_en.command_preview.as_deref(), Some("cargo test --offline"));
+    assert_eq!(r_en.working_subdir.as_deref(), Some("crates/swarmoo-gui"));
+    assert_eq!(r_en.orchestration_run_id.as_deref(), Some("orch-1"));
+
+    let e_en = parse_inbox_card_localized(Locale::En, &esc_item, &[], &[], &[]);
+    assert!(e_en.headline.contains("Orchestration Escalation"));
+    assert!(e_en.headline.contains("ms-2"));
+    assert_eq!(e_en.orchestration_run_id.as_deref(), Some("orch-1"));
+
+    let d_en = parse_inbox_card_localized(Locale::En, &deliv_item, &[], &[], &[]);
+    assert!(d_en.headline.contains("Orchestration Deliverable"));
+    assert_eq!(d_en.branch_name.as_deref(), Some("swarmoo/orch/orch-1"));
+    assert_eq!(d_en.landing_fallback_reason.as_deref(), Some("base worktree dirty"));
+    assert_eq!(d_en.orchestration_run_id.as_deref(), Some("orch-1"));
+
+    // Keyboard 'o' jumps straight to Kanban -> Runs for orchestration cards, and 'a' dispatches atomic InboxResolve.
+    let mut ctrl = GuiController::new();
+    ctrl.snapshot.user_inbox = vec![plan_item.clone()];
+    let opened = apply_inbox_key_action(
+        &mut ctrl,
+        &[plan_item.clone()],
+        &[],
+        &[],
+        &[],
+        eframe::egui::Key::O,
+    );
+    assert!(opened);
+    assert_eq!(ctrl.active_tab, NavTab::Kanban);
+    assert_eq!(ctrl.drafts.bb_subtab, 2);
+    assert_eq!(ctrl.selected_orchestration_id.as_deref(), Some("orch-1"));
+    let _ = ctrl.drain_requests();
+
+    assert!(apply_inbox_key_action(
+        &mut ctrl,
+        &[plan_item],
+        &[],
+        &[],
+        &[],
+        eframe::egui::Key::A,
+    ));
+    let reqs = ctrl.drain_requests();
+    assert!(matches!(
+        reqs.as_slice(),
+        [IpcRequest::InboxResolve { item_id, approved: true, .. }] if item_id == "inb-plan"
+    ));
 }

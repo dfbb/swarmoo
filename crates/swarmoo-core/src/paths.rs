@@ -108,6 +108,16 @@ impl SwarmooPaths {
         self.home.join("worktrees").join(project_id).join(slug)
     }
 
+    /// External directory for human-readable orchestration plans, handoffs, and audit mirrors.
+    /// Kept strictly outside project Git Worktrees.
+    pub fn orchestration_dir(&self, project_id: &str, run_id: &str) -> PathBuf {
+        self.home
+            .join("projects")
+            .join(project_id)
+            .join("orchestrations")
+            .join(run_id)
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.home.join("backups")
     }

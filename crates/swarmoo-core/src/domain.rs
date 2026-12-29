@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::orchestration::{CompletionCriterion, OrchestrationRunSummary};
 
 pub const PRIORITY_HUMAN: i32 = 100;
 pub const PRIORITY_ADMIN: i32 = 50;
@@ -516,6 +517,26 @@ pub enum WorkerRunRole {
     FinalReviewer,
     RaceCandidateA,
     RaceCandidateB,
+    Planner,
+    Challenger,
+    SpecAuditor,
+    AdversarialAuditor,
+    HandoffDistiller,
+}
+
+impl WorkerRunRole {
+    pub const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::SpecialistReviewer
+                | Self::FinalReviewer
+                | Self::Planner
+                | Self::Challenger
+                | Self::SpecAuditor
+                | Self::AdversarialAuditor
+                | Self::HandoffDistiller
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -554,6 +575,12 @@ pub struct WorkerRunRecord {
     pub error_summary: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+    #[serde(default)]
+    pub orchestration_run_id: Option<String>,
+    #[serde(default)]
+    pub milestone_id: Option<String>,
+    #[serde(default)]
+    pub generation: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,6 +711,14 @@ pub struct BlackboardTask {
     pub ratchet_attempts: u32,
     #[serde(default)]
     pub review_reports: Vec<ReviewReport>,
+    #[serde(default)]
+    pub orchestration_run_id: Option<String>,
+    #[serde(default)]
+    pub milestone_id: Option<String>,
+    #[serde(default)]
+    pub local_task_id: Option<String>,
+    #[serde(default)]
+    pub criteria: Vec<CompletionCriterion>,
 }
 
 pub fn default_task_scope() -> String {
@@ -869,6 +904,8 @@ pub struct WorkspaceSnapshot {
     pub active_runs: Vec<WorkerRunRecord>,
     #[serde(default)]
     pub scope_leases: Vec<ScopeLeaseRecord>,
+    #[serde(default)]
+    pub orchestrations: Vec<OrchestrationRunSummary>,
     pub quota: QuotaSnapshot,
     pub ledger: LedgerSummary,
     pub remote: RemoteStatus,

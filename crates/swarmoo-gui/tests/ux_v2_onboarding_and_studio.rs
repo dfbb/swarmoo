@@ -58,6 +58,10 @@ fn make_task(id: &str, title: &str, status: TaskStatus) -> BlackboardTask {
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     }
 }
 

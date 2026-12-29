@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swarmoo_core::{
-    BotRole, BotSpawnSpec, DEFAULT_LIST_LIMIT, EngineKind, InboxCategory, InboxNew, InboxScope,
-    InboxStatus, IpcClient, IpcRequest, IpcResponse, ModelSlot, PowCommandResult, PowEvidence,
-    RatchetSpec, RequestContext, ReviewFinding, ReviewSeverity, RiskLane, SafetyMode,
-    SkillBindingEntry, SwarmooPaths, TaskExecutionMode, TaskSpec, TaskStatus,
+    AuditLayer, BotRole, BotSpawnSpec, DEFAULT_LIST_LIMIT, EngineKind, InboxCategory, InboxNew,
+    InboxScope, InboxStatus, IpcClient, IpcRequest, IpcResponse, ModelSlot,
+    OrchestrationRunStatus, OrchestrationStrategyInput, PlanProposal, PowCommandResult,
+    PowEvidence, RatchetSpec, RequestContext, ResolvedCapabilityBundle, ReviewFinding,
+    ReviewSeverity, RiskLane, SafetyMode,
+    SkillBindingEntry, SwarmBusKind, SwarmooPaths, TaskExecutionMode, TaskSpec, TaskStatus,
     validate_review_findings,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-pub const TOOL_NAMES: [&str; 17] = [
+pub const TOOL_NAMES: [&str; 25] = [
     "bb_get",
     "bb_cas_set",
     "bb_search",
@@ -33,6 +35,14 @@ pub const TOOL_NAMES: [&str; 17] = [
     "project_list",
     "skill_list",
     "skill_read",
+    "orchestration_list",
+    "orchestration_status",
+    "orchestration_propose_plan",
+    "orchestration_audit_submit",
+    "orchestration_handoff_get",
+    "swarm_bus_post",
+    "swarm_bus_read",
+    "swarm_bus_ack",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +52,8 @@ pub struct McpContext {
     pub project_id: Option<String>,
     pub bundle_hash: Option<String>,
     pub run_id: Option<String>,
+    pub bundles_dir: Option<PathBuf>,
+    pub worker_token: Option<String>,
 }
 
 impl McpContext {
@@ -52,6 +64,8 @@ impl McpContext {
             project_id,
             bundle_hash: None,
             run_id: None,
+            bundles_dir: None,
+            worker_token: None,
         }
     }
 
@@ -65,12 +79,26 @@ impl McpContext {
         self
     }
 
+    pub fn with_bundles_dir(mut self, bundles_dir: Option<PathBuf>) -> Self {
+        self.bundles_dir = bundles_dir;
+        self
+    }
+
+    pub fn with_worker_token(mut self, worker_token: Option<String>) -> Self {
+        self.worker_token = non_empty_opt(worker_token);
+        self
+    }
+
     pub fn from_paths_and_env(paths: &SwarmooPaths) -> Self {
         let run_id = non_empty_env("SWARMOO_RUN_ID");
         let bot_id = non_empty_env("SWARMOO_BOT_ID").or_else(|| run_id.clone());
         let project_id = non_empty_env("SWARMOO_PROJECT_ID");
         let bundle_hash = non_empty_env("SWARMOO_BUNDLE_HASH");
-        Self::new(paths.ipc_socket(), bot_id, project_id).with_worker_env(bundle_hash, run_id)
+        let worker_token = non_empty_env("SWARMOO_WORKER_TOKEN");
+        Self::new(paths.ipc_socket(), bot_id, project_id)
+            .with_worker_env(bundle_hash, run_id)
+            .with_bundles_dir(Some(paths.bundles_dir()))
+            .with_worker_token(worker_token)
     }
 
     pub fn from_env_values(
@@ -84,7 +112,8 @@ impl McpContext {
             paths.ipc_socket(),
             non_empty_opt(bot_id),
             non_empty_opt(project_id),
-        ))
+        )
+        .with_bundles_dir(Some(paths.bundles_dir())))
     }
 
     fn request_context(&self) -> RequestContext {
@@ -463,6 +492,176 @@ pub fn tool_definitions() -> Value {
                 "required": ["skill_id"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "orchestration_list",
+            "description": "List Orchestration Runs filtered by project_id ('all'/'*' for cross-project), strategy, status, or limit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["boost", "swarm", "teamwork", "goal"]
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "planning",
+                            "awaiting_plan_approval",
+                            "running",
+                            "rotating",
+                            "auditing",
+                            "paused",
+                            "stopped_by_limit",
+                            "escalated",
+                            "completed",
+                            "cancelled"
+                        ]
+                    },
+                    "limit": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "orchestration_status",
+            "description": "Fetch full orchestration run state including milestones, generations, latest handoff, audit verdicts, proposed ratchets, and worker runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "orchestration_propose_plan",
+            "description": "Submit an initial Milestone plan or dynamic ReplanProposal for non-completed, non-in-flight milestones (Planner only; Daemon enforces immutability, security floors, and ProposedRatchet gating).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "proposal": {
+                        "type": "object",
+                        "properties": {
+                            "milestones": { "type": "array", "items": { "type": "object" } },
+                            "proposed_ratchets": { "type": "array", "items": { "type": "object" } },
+                            "summary": { "type": "string" }
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["run_id", "proposal"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "orchestration_audit_submit",
+            "description": "Submit a structured spec_conformance, adversarial_audit, or challenge verdict authenticated via SWARMOO_WORKER_TOKEN.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "milestone_scope": { "type": "string" },
+                    "layer": {
+                        "type": "string",
+                        "enum": ["spec_conformance", "adversarial_audit", "challenge"]
+                    },
+                    "approved": { "type": "boolean" },
+                    "summary": { "type": "string" },
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "severity": { "type": "string", "enum": ["blocker", "nit"] },
+                                "file": { "type": "string" },
+                                "line": { "type": "integer", "minimum": 1 },
+                                "rationale": { "type": "string" }
+                            },
+                            "required": ["severity", "rationale"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "winner_candidate": { "type": "string" }
+                },
+                "required": ["run_id", "milestone_scope", "layer", "approved", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "orchestration_handoff_get",
+            "description": "Read a verified Dual-Layer Generation Handoff or Failover snapshot for an orchestration run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "generation": { "type": "integer", "minimum": 1 },
+                    "handoff_id": { "type": "string" }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "swarm_bus_post",
+            "description": "Post a typed coordination message to the run's Swarm Bus.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "channel": { "type": "string" },
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "assign",
+                            "progress",
+                            "done",
+                            "challenge",
+                            "handover",
+                            "stall_alert",
+                            "escalation"
+                        ]
+                    },
+                    "content": { "type": "string" },
+                    "mentions": { "type": "array", "items": { "type": "string" } },
+                    "reply_to_seq": { "type": "integer", "minimum": 1 },
+                    "requires_ack": { "type": "boolean" }
+                },
+                "required": ["run_id", "kind", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "swarm_bus_read",
+            "description": "Read Swarm Bus messages for a run filtered by channel, since_seq, mention_target, and limit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "channel": { "type": "string" },
+                    "since_seq": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "mention_target": { "type": "string" }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "swarm_bus_ack",
+            "description": "Explicitly acknowledge a Swarm Bus message sequence number to satisfy Stall Monitor tracking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "seq": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["run_id", "seq"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -546,12 +745,24 @@ async fn handle_tool_call(id: Value, params: Value, ctx: &McpContext) -> Value {
     };
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+    if TOOL_NAMES.contains(&name)
+        && let Err(msg) = enforce_tool_policy(name, ctx)
+    {
+        return rpc_ok(id, error_tool_result("forbidden_worker_action", msg));
+    }
+
     let planned = match plan_tool_call(name, args, ctx) {
         Ok(plan) => plan,
         Err(msg) => return rpc_error(id, -32602, msg),
     };
 
-    let result = match IpcClient::request(&ctx.socket_path, &planned.req).await {
+    let result = match IpcClient::request_with_token(
+        &ctx.socket_path,
+        &planned.req,
+        ctx.worker_token.as_deref(),
+    )
+    .await
+    {
         Ok(IpcResponse::CasConflict {
             current_version,
             current_value_json,
@@ -564,15 +775,7 @@ async fn handle_tool_call(id: Value, params: Value, ctx: &McpContext) -> Value {
             .to_string(),
             true,
         ),
-        Ok(IpcResponse::Error { code, message }) => tool_result(
-            json!({
-                "status": "error",
-                "code": code,
-                "message": message,
-            })
-            .to_string(),
-            true,
-        ),
+        Ok(IpcResponse::Error { code, message }) => error_tool_result(&code, message),
         Ok(IpcResponse::ShimVerdict {
             allow,
             extra_args,
@@ -909,12 +1112,147 @@ fn plan_tool_call(tool: &str, args: Value, ctx: &McpContext) -> Result<PlannedCa
                 bundle_hash: rc.resolve_bundle_hash(a.bundle_hash),
             }))
         }
+        "orchestration_list" => {
+            let a: OrchestrationListArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::OrchestrationList {
+                project_id: resolve_optional_project_filter(a.project_id, &rc),
+                strategy: a.strategy,
+                status: a.status,
+                limit: Some(a.limit.unwrap_or(DEFAULT_LIST_LIMIT)),
+            }))
+        }
+        "orchestration_status" => {
+            let a: OrchestrationStatusArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::OrchestrationGet { run_id: a.run_id }))
+        }
+        "orchestration_propose_plan" => {
+            let a: OrchestrationProposePlanArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::OrchestrationProposePlan {
+                run_id: a.run_id,
+                proposal: a.proposal,
+            }))
+        }
+        "orchestration_audit_submit" => {
+            let a: OrchestrationAuditSubmitArgs = parse_args(args)?;
+            let findings = a
+                .findings
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| ReviewFinding {
+                    severity: f.severity,
+                    file: f.file,
+                    line: f.line,
+                    rationale: f.rationale,
+                    adjudication: None,
+                    adjudication_note: None,
+                })
+                .collect();
+            Ok(plain(IpcRequest::OrchestrationAuditSubmit {
+                run_id: a.run_id,
+                milestone_scope: a.milestone_scope,
+                layer: a.layer,
+                approved: a.approved,
+                summary: a.summary,
+                findings,
+                winner_candidate: a.winner_candidate,
+            }))
+        }
+        "orchestration_handoff_get" => {
+            let a: OrchestrationHandoffGetArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::OrchestrationHandoffGet {
+                run_id: a.run_id,
+                generation: a.generation,
+                handoff_id: a.handoff_id,
+            }))
+        }
+        "swarm_bus_post" => {
+            let a: SwarmBusPostArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::SwarmBusPost {
+                run_id: a.run_id,
+                channel: a.channel,
+                kind: a.kind,
+                content: a.content,
+                mentions: a.mentions.unwrap_or_default(),
+                reply_to_seq: a.reply_to_seq,
+                requires_ack: a.requires_ack,
+            }))
+        }
+        "swarm_bus_read" => {
+            let a: SwarmBusReadArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::SwarmBusRead {
+                run_id: a.run_id,
+                channel: a.channel,
+                since_seq: a.since_seq,
+                limit: Some(a.limit.unwrap_or(DEFAULT_LIST_LIMIT)),
+                mention_target: a.mention_target,
+            }))
+        }
+        "swarm_bus_ack" => {
+            let a: SwarmBusAckArgs = parse_args(args)?;
+            Ok(plain(IpcRequest::SwarmBusAck {
+                run_id: a.run_id,
+                seq: a.seq,
+            }))
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|err| format!("invalid tool arguments: {err}"))
+}
+
+fn is_valid_bundle_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn enforce_tool_policy(tool: &str, ctx: &McpContext) -> Result<(), String> {
+    let is_worker = ctx.worker_token.is_some() || ctx.run_id.is_some();
+    let Some(bundle_hash) = ctx.bundle_hash.as_deref() else {
+        return if is_worker {
+            Err("missing SWARMOO_BUNDLE_HASH for worker tool policy enforcement".into())
+        } else {
+            Ok(())
+        };
+    };
+    if !is_valid_bundle_hash(bundle_hash) {
+        return Err(format!("invalid bundle hash: {bundle_hash}"));
+    }
+    let Some(bundles_dir) = ctx.bundles_dir.as_deref() else {
+        return Err("missing bundles_dir for bundle policy enforcement".into());
+    };
+    let path = bundles_dir.join(format!("{bundle_hash}.json"));
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|err| format!("failed to read capability bundle {bundle_hash}: {err}"))?;
+    let bundle: ResolvedCapabilityBundle = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid capability bundle {bundle_hash}: {err}"))?;
+    if bundle.bundle_hash != bundle_hash {
+        return Err(format!("capability bundle hash mismatch for {bundle_hash}"));
+    }
+    if !bundle
+        .policy
+        .allowed_swarmoo_tools
+        .iter()
+        .any(|allowed| allowed == tool)
+    {
+        return Err(format!("tool '{tool}' is not allowed by bundle policy"));
+    }
+    Ok(())
+}
+
+fn error_tool_result(code: &str, message: impl Into<String>) -> Value {
+    tool_result(
+        json!({
+            "status": "error",
+            "code": code,
+            "message": message.into(),
+        })
+        .to_string(),
+        true,
+    )
 }
 
 fn tool_result(text: String, is_error: bool) -> Value {
@@ -1133,4 +1471,75 @@ struct SkillReadArgs {
     subpath: Option<String>,
     project_id: Option<String>,
     bundle_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchestrationListArgs {
+    project_id: Option<String>,
+    strategy: Option<OrchestrationStrategyInput>,
+    status: Option<OrchestrationRunStatus>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchestrationStatusArgs {
+    run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchestrationProposePlanArgs {
+    run_id: String,
+    proposal: PlanProposal,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchestrationAuditSubmitArgs {
+    run_id: String,
+    milestone_scope: String,
+    layer: AuditLayer,
+    approved: bool,
+    summary: String,
+    findings: Option<Vec<McpReviewFinding>>,
+    winner_candidate: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchestrationHandoffGetArgs {
+    run_id: String,
+    generation: Option<u32>,
+    handoff_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwarmBusPostArgs {
+    run_id: String,
+    channel: Option<String>,
+    kind: SwarmBusKind,
+    content: String,
+    mentions: Option<Vec<String>>,
+    reply_to_seq: Option<u64>,
+    requires_ack: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwarmBusReadArgs {
+    run_id: String,
+    channel: Option<String>,
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+    mention_target: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwarmBusAckArgs {
+    run_id: String,
+    seq: u64,
 }

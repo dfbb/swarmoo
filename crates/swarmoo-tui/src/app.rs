@@ -6,7 +6,8 @@ use crossterm::event::{
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use swarmoo_core::{
-    Bot, BotState, IpcEvent, IpcRequest, Locale, WorkerRunRecord, WorkspaceSnapshot,
+    AuditLayer, Bot, BotState, IpcEvent, IpcRequest, IpcResponse, Locale, MilestoneRecord,
+    MilestoneStatus, OrchestrationRunSummary, SwarmBusMessage, WorkerRunRecord, WorkspaceSnapshot,
 };
 use swarmoo_vt::{ClientTerminal, KeyAction, KeyCode as VtKeyCode, KeyInput, Mods};
 
@@ -28,9 +29,18 @@ impl BotPane {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrchAuditRow {
+    pub milestone_scope: String,
+    pub layer: AuditLayer,
+    pub attempt: u32,
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TabTarget {
     Bot(String),
     WorkerRun(String),
+    Orchestration(String),
 }
 
 pub struct TuiApp {
@@ -38,10 +48,15 @@ pub struct TuiApp {
     pub(crate) locale: Locale,
     pub(crate) bots: Vec<Bot>,
     pub(crate) runs: Vec<WorkerRunRecord>,
+    pub(crate) orchestrations: Vec<OrchestrationRunSummary>,
     pub(crate) active_bot_id: Option<String>,
     pub(crate) active_run_id: Option<String>,
+    pub(crate) active_orchestration_id: Option<String>,
     pub(crate) panes: HashMap<String, BotPane>,
     pub(crate) worker_panes: HashMap<String, BotPane>,
+    pub(crate) orch_milestones: HashMap<String, Vec<MilestoneRecord>>,
+    pub(crate) orch_audits: HashMap<String, Vec<OrchAuditRow>>,
+    pub(crate) orch_bus: HashMap<String, Vec<SwarmBusMessage>>,
     pub(crate) tab_hits: Vec<(Rect, TabTarget)>,
     pub(crate) lang_badge_hit: Option<Rect>,
     pub(crate) pty_area: Rect,
@@ -55,10 +70,15 @@ impl TuiApp {
             locale,
             bots: Vec::new(),
             runs: Vec::new(),
+            orchestrations: Vec::new(),
             active_bot_id: None,
             active_run_id: None,
+            active_orchestration_id: None,
             panes: HashMap::new(),
             worker_panes: HashMap::new(),
+            orch_milestones: HashMap::new(),
+            orch_audits: HashMap::new(),
+            orch_bus: HashMap::new(),
             tab_hits: Vec::new(),
             lang_badge_hit: None,
             pty_area: Rect::default(),
@@ -72,6 +92,10 @@ impl TuiApp {
 
     pub fn active_run_id(&self) -> Option<&str> {
         self.active_run_id.as_deref()
+    }
+
+    pub fn active_orchestration_id(&self) -> Option<&str> {
+        self.active_orchestration_id.as_deref()
     }
 
     pub fn locale(&self) -> Locale {
@@ -223,12 +247,16 @@ impl TuiApp {
     }
 
     fn all_targets(&self) -> Vec<TabTarget> {
-        let mut out = Vec::with_capacity(self.bots.len() + self.runs.len());
+        let mut out =
+            Vec::with_capacity(self.bots.len() + self.runs.len() + self.orchestrations.len());
         for bot in &self.bots {
             out.push(TabTarget::Bot(bot.id.clone()));
         }
         for run in &self.runs {
             out.push(TabTarget::WorkerRun(run.id.clone()));
+        }
+        for orch in &self.orchestrations {
+            out.push(TabTarget::Orchestration(orch.id.clone()));
         }
         out
     }
@@ -246,6 +274,11 @@ impl TuiApp {
                 self.active_run_id
                     .as_deref()
                     .map(|id| TabTarget::WorkerRun(id.to_string()))
+            })
+            .or_else(|| {
+                self.active_orchestration_id
+                    .as_deref()
+                    .map(|id| TabTarget::Orchestration(id.to_string()))
             });
         let cur_idx = current
             .as_ref()
@@ -269,22 +302,49 @@ impl TuiApp {
             TabTarget::Bot(bot_id) => {
                 if self.active_bot_id.as_deref() == Some(bot_id.as_str())
                     && self.active_run_id.is_none()
+                    && self.active_orchestration_id.is_none()
                 {
                     return Vec::new();
                 }
                 self.active_bot_id = Some(bot_id.clone());
                 self.active_run_id = None;
+                self.active_orchestration_id = None;
                 vec![IpcRequest::PtyAttach { bot_id, cols, rows }]
             }
             TabTarget::WorkerRun(run_id) => {
                 if self.active_run_id.as_deref() == Some(run_id.as_str())
                     && self.active_bot_id.is_none()
+                    && self.active_orchestration_id.is_none()
                 {
                     return Vec::new();
                 }
                 self.active_bot_id = None;
                 self.active_run_id = Some(run_id.clone());
+                self.active_orchestration_id = None;
                 vec![IpcRequest::WorkerTerminalAttach { run_id, cols, rows }]
+            }
+            TabTarget::Orchestration(run_id) => {
+                if self.active_orchestration_id.as_deref() == Some(run_id.as_str())
+                    && self.active_bot_id.is_none()
+                    && self.active_run_id.is_none()
+                {
+                    return Vec::new();
+                }
+                self.active_bot_id = None;
+                self.active_run_id = None;
+                self.active_orchestration_id = Some(run_id.clone());
+                vec![
+                    IpcRequest::OrchestrationGet {
+                        run_id: run_id.clone(),
+                    },
+                    IpcRequest::SwarmBusRead {
+                        run_id,
+                        channel: None,
+                        since_seq: None,
+                        limit: Some(50),
+                        mention_target: None,
+                    },
+                ]
             }
         }
     }
@@ -296,10 +356,17 @@ impl TuiApp {
     pub fn apply_snapshot(&mut self, snapshot: &WorkspaceSnapshot) -> Vec<IpcRequest> {
         self.bots = snapshot.bots.clone();
         self.runs = snapshot.active_runs.clone();
+        self.orchestrations = snapshot.orchestrations.clone();
         self.panes
             .retain(|id, _| self.bots.iter().any(|b| &b.id == id));
         self.worker_panes
             .retain(|id, _| self.runs.iter().any(|r| &r.id == id));
+        self.orch_milestones
+            .retain(|id, _| self.orchestrations.iter().any(|o| &o.id == id));
+        self.orch_audits
+            .retain(|id, _| self.orchestrations.iter().any(|o| &o.id == id));
+        self.orch_bus
+            .retain(|id, _| self.orchestrations.iter().any(|o| &o.id == id));
 
         let keep_bot = self
             .active_bot_id
@@ -309,23 +376,87 @@ impl TuiApp {
             .active_run_id
             .as_deref()
             .is_some_and(|id| self.runs.iter().any(|r| r.id == id));
+        let keep_orch = self
+            .active_orchestration_id
+            .as_deref()
+            .is_some_and(|id| self.orchestrations.iter().any(|o| o.id == id));
 
-        if !keep_bot && !keep_run {
+        if !keep_bot && !keep_run && !keep_orch {
             let (cols, rows) = Self::pty_size_for(self.viewport.0, self.viewport.1);
             if let Some(bot_id) = self.bots.first().map(|b| b.id.clone()) {
                 self.active_bot_id = Some(bot_id.clone());
                 self.active_run_id = None;
+                self.active_orchestration_id = None;
                 return vec![IpcRequest::PtyAttach { bot_id, cols, rows }];
             }
             if let Some(run_id) = self.runs.first().map(|r| r.id.clone()) {
                 self.active_bot_id = None;
                 self.active_run_id = Some(run_id.clone());
+                self.active_orchestration_id = None;
                 return vec![IpcRequest::WorkerTerminalAttach { run_id, cols, rows }];
+            }
+            if let Some(orch_id) = self.orchestrations.first().map(|o| o.id.clone()) {
+                self.active_bot_id = None;
+                self.active_run_id = None;
+                self.active_orchestration_id = Some(orch_id.clone());
+                return vec![
+                    IpcRequest::OrchestrationGet {
+                        run_id: orch_id.clone(),
+                    },
+                    IpcRequest::SwarmBusRead {
+                        run_id: orch_id,
+                        channel: None,
+                        since_seq: None,
+                        limit: Some(50),
+                        mention_target: None,
+                    },
+                ];
             }
             self.active_bot_id = None;
             self.active_run_id = None;
+            self.active_orchestration_id = None;
         }
         Vec::new()
+    }
+
+    pub fn apply_response(&mut self, request: &IpcRequest, response: IpcResponse) {
+        match response {
+            IpcResponse::OrchestrationRun(detail) => {
+                let id = detail.summary.id.clone();
+                if let Some(existing) = self.orchestrations.iter_mut().find(|o| o.id == id) {
+                    *existing = detail.summary;
+                } else {
+                    self.orchestrations.push(detail.summary);
+                }
+                self.orch_milestones.insert(id.clone(), detail.milestones);
+                let mut rows = Vec::new();
+                for v in detail.audit_verdicts {
+                    if !v.superseded {
+                        rows.push(OrchAuditRow {
+                            milestone_scope: v.milestone_scope,
+                            layer: v.layer,
+                            attempt: v.audit_attempt,
+                            approved: v.approved,
+                        });
+                    }
+                }
+                self.orch_audits.insert(id, rows);
+            }
+            IpcResponse::SwarmBusMessages(msgs) => {
+                if let IpcRequest::SwarmBusRead { run_id, .. } = request {
+                    let list = self.orch_bus.entry(run_id.clone()).or_default();
+                    for msg in msgs {
+                        if let Some(existing) = list.iter_mut().find(|m| m.seq == msg.seq) {
+                            *existing = msg;
+                        } else {
+                            list.push(msg);
+                        }
+                    }
+                    list.sort_by_key(|m| m.seq);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn needs_snapshot_refresh(&self, event: &IpcEvent) -> bool {
@@ -393,6 +524,73 @@ impl TuiApp {
                     .entry(run_id)
                     .or_insert_with(|| BotPane::new(cols, rows));
                 pane.client.apply_output(&data);
+            }
+            IpcEvent::OrchestrationUpdated(summary) => {
+                if let Some(existing) = self.orchestrations.iter_mut().find(|o| o.id == summary.id)
+                {
+                    *existing = summary;
+                } else {
+                    self.orchestrations.push(summary);
+                }
+            }
+            IpcEvent::OrchestrationMilestoneUpdated { run_id, milestone } => {
+                let list = self.orch_milestones.entry(run_id.clone()).or_default();
+                if let Some(existing) = list.iter_mut().find(|m| m.id == milestone.id) {
+                    *existing = milestone;
+                } else {
+                    list.push(milestone);
+                    list.sort_by(|a, b| (a.seq_order, &a.id).cmp(&(b.seq_order, &b.id)));
+                }
+                let done = list
+                    .iter()
+                    .filter(|m| m.status == MilestoneStatus::Completed)
+                    .count() as u32;
+                let total = list.len() as u32;
+                if let Some(sum) = self.orchestrations.iter_mut().find(|o| o.id == run_id) {
+                    sum.milestones_completed = done;
+                    sum.milestones_total = sum.milestones_total.max(total);
+                }
+            }
+            IpcEvent::OrchestrationGenerationRotated {
+                run_id, generation, ..
+            } => {
+                if let Some(sum) = self.orchestrations.iter_mut().find(|o| o.id == run_id) {
+                    sum.current_generation = generation;
+                }
+            }
+            IpcEvent::OrchestrationAuditRecorded {
+                run_id,
+                milestone_scope,
+                layer,
+                attempt,
+                approved,
+            } => {
+                let list = self.orch_audits.entry(run_id).or_default();
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|a| a.milestone_scope == milestone_scope && a.layer == layer)
+                {
+                    if attempt >= existing.attempt {
+                        existing.attempt = attempt;
+                        existing.approved = approved;
+                    }
+                } else {
+                    list.push(OrchAuditRow {
+                        milestone_scope,
+                        layer,
+                        attempt,
+                        approved,
+                    });
+                }
+            }
+            IpcEvent::SwarmBusMessageAdded(msg) => {
+                let list = self.orch_bus.entry(msg.run_id.clone()).or_default();
+                if let Some(existing) = list.iter_mut().find(|m| m.seq == msg.seq) {
+                    *existing = msg;
+                } else {
+                    list.push(msg);
+                    list.sort_by_key(|m| m.seq);
+                }
             }
             IpcEvent::InboxUpdated { .. }
             | IpcEvent::ChatMessageAdded(_)

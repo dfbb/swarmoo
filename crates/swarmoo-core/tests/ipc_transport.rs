@@ -196,6 +196,7 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
         IpcRequest::WorkerRunList {
             project_id: Some("p1".into()),
             task_id: Some("t1".into()),
+            orchestration_run_id: None,
             status: Some(WorkerRunStatus::Running),
             limit: Some(10),
         },
@@ -368,6 +369,9 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
         error_summary: None,
         started_at: 1,
         finished_at: None,
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
     };
     let sample_task = BlackboardTask {
         id: "t1".into(),
@@ -397,6 +401,10 @@ fn every_ipc_request_response_and_event_variant_round_trips_json() {
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     };
     let sample_skill = SkillAsset {
         id: "tdd-seam".into(),
@@ -625,6 +633,7 @@ async fn unix_listener_sets_0600_mode_and_streams_length_prefixed_frames() {
             IpcFrame::Request {
                 id: 1,
                 req: IpcRequest::Ping,
+                worker_token: None,
             }
         );
         write_frame(
@@ -783,6 +792,7 @@ async fn test_spawned_ipc_target() {
     if let Some(IpcFrame::Request {
         id,
         req: IpcRequest::Ping,
+        ..
     }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
     {
         write_frame(

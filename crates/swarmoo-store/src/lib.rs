@@ -2,6 +2,7 @@ mod blackboard;
 mod capabilities;
 mod codec;
 mod error;
+mod orchestration_store;
 mod queue;
 mod records;
 mod scheduler_store;
@@ -16,10 +17,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue};
 use swarmoo_core::{
-    AssetLayer, BlackboardEntry, BlackboardTask, Bot, BotState, CapabilityBinding, ChatMessage,
-    InboxItem, InboxStatus, LedgerBucket, LedgerSummary, MemoryTier, Project, ReviewReport,
-    RiskLane, ScheduledEvent, ScopeLeaseRecord, SearchHit, SkillScriptTrust, SkillTelemetryRecord,
-    TaskStatus, WorkerRunRecord, WorkerRunStatus,
+    AssetLayer, AuditVerdict, BlackboardEntry, BlackboardTask, Bot, BotState, CapabilityBinding,
+    ChatMessage, GenerationHandoff, InboxItem, InboxStatus, LedgerBucket, LedgerSummary,
+    MemoryTier, MilestoneRecord, MilestoneStatus, OrchestrationGenerationRecord,
+    OrchestrationRunDetail, OrchestrationRunStatus, OrchestrationRunSummary, Project,
+    ProposedRatchet, ProposedRatchetStatus, ReviewReport, RiskLane, ScheduledEvent,
+    ScopeLeaseRecord, SearchHit, SkillScriptTrust, SkillTelemetryRecord, SwarmBusMessage,
+    SwarmStallRecord, TaskStatus, WorkerRunRecord, WorkerRunStatus,
 };
 
 pub use crate::blackboard::{
@@ -29,6 +33,7 @@ pub use crate::blackboard::{
 pub use crate::capabilities::SkillScriptTrustRecord;
 use crate::codec::{enum_to_str, opt_str_to_enum, str_to_enum};
 pub use crate::error::{Result, StoreError};
+pub use crate::orchestration_store::OrchestrationRunRecord;
 pub use crate::queue::{EnqueueResult, EventNew};
 pub use crate::records::{CostLedgerEntry, LedgerReport, MemoryEntry, UsageTotals, escape_fts5_query};
 pub use crate::scheduler_store::ReconcileReport;
@@ -72,11 +77,16 @@ impl SwarmooStore {
                 )?;
                 if has_tasks > 0 {
                     schema::migrate_v1_to_v2(&mut writer_conn)?;
+                    schema::migrate_v2_to_v3(&mut writer_conn)?;
                 } else {
                     writer_conn.execute_batch(schema::INIT_SQL)?;
                 }
             }
-            1 => schema::migrate_v1_to_v2(&mut writer_conn)?,
+            1 => {
+                schema::migrate_v1_to_v2(&mut writer_conn)?;
+                schema::migrate_v2_to_v3(&mut writer_conn)?;
+            }
+            2 => schema::migrate_v2_to_v3(&mut writer_conn)?,
             _ => writer_conn.execute_batch(schema::WRITER_PRAGMA_SQL)?,
         }
 
@@ -869,6 +879,15 @@ impl SwarmooStore {
         scheduler_store::list_tasks_filtered(&conn, project_id, status, lane, task_id, limit)
     }
 
+    pub fn list_tasks_by_orchestration(
+        &self,
+        orchestration_run_id: &str,
+        milestone_id: Option<&str>,
+    ) -> Result<Vec<BlackboardTask>> {
+        let conn = self.reader();
+        scheduler_store::list_tasks_by_orchestration(&conn, orchestration_run_id, milestone_id)
+    }
+
     pub async fn upsert_worker_run(&self, run: WorkerRunRecord) -> Result<()> {
         self.writer
             .write(move |tx| scheduler_store::upsert_worker_run(tx, &run))
@@ -887,8 +906,26 @@ impl SwarmooStore {
         status: Option<WorkerRunStatus>,
         limit: Option<usize>,
     ) -> Result<Vec<WorkerRunRecord>> {
+        self.list_worker_runs_filtered(project_id, task_id, None, status, limit)
+    }
+
+    pub fn list_worker_runs_filtered(
+        &self,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        orchestration_run_id: Option<&str>,
+        status: Option<WorkerRunStatus>,
+        limit: Option<usize>,
+    ) -> Result<Vec<WorkerRunRecord>> {
         let conn = self.reader();
-        scheduler_store::list_worker_runs(&conn, project_id, task_id, status, limit)
+        scheduler_store::list_worker_runs_filtered(
+            &conn,
+            project_id,
+            task_id,
+            orchestration_run_id,
+            status,
+            limit,
+        )
     }
 
     pub async fn acquire_scope_lease(&self, lease: ScopeLeaseRecord) -> Result<()> {
@@ -1033,6 +1070,374 @@ impl SwarmooStore {
     ) -> Result<Vec<SkillTelemetryRecord>> {
         let conn = self.reader();
         capabilities::list_skill_telemetry(&conn, skill_id, caller_id)
+    }
+
+    pub async fn upsert_orchestration_run(&self, run: OrchestrationRunRecord) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::upsert_run(tx, &run))
+            .await
+    }
+
+    pub async fn add_orchestration_run_tokens(
+        &self,
+        run_id: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        updated_at: i64,
+    ) -> Result<()> {
+        self.writer
+            .write(move |tx| {
+                orchestration_store::add_run_tokens(
+                    tx,
+                    &run_id,
+                    input_tokens,
+                    output_tokens,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub fn get_orchestration_run(&self, run_id: &str) -> Result<Option<OrchestrationRunRecord>> {
+        let conn = self.reader();
+        orchestration_store::get_run(&conn, run_id)
+    }
+
+    pub fn list_orchestration_runs(
+        &self,
+        project_id: Option<&str>,
+        status: Option<OrchestrationRunStatus>,
+        limit: Option<usize>,
+    ) -> Result<Vec<OrchestrationRunRecord>> {
+        let conn = self.reader();
+        orchestration_store::list_runs(&conn, project_id, status, limit)
+    }
+
+    pub fn list_orchestration_run_summaries(
+        &self,
+        project_id: Option<&str>,
+        status: Option<OrchestrationRunStatus>,
+        limit: Option<usize>,
+    ) -> Result<Vec<OrchestrationRunSummary>> {
+        let conn = self.reader();
+        orchestration_store::list_run_summaries(&conn, project_id, status, limit)
+    }
+
+    pub fn get_orchestration_run_detail(
+        &self,
+        run_id: &str,
+        external_artifacts_dir: Option<PathBuf>,
+    ) -> Result<Option<OrchestrationRunDetail>> {
+        let conn = self.reader();
+        orchestration_store::get_run_detail(&conn, run_id, external_artifacts_dir)
+    }
+
+    pub async fn upsert_orchestration_milestone(&self, milestone: MilestoneRecord) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::upsert_milestone(tx, &milestone))
+            .await
+    }
+
+    pub fn get_orchestration_milestone(
+        &self,
+        run_id: &str,
+        milestone_id: &str,
+    ) -> Result<Option<MilestoneRecord>> {
+        let conn = self.reader();
+        orchestration_store::get_milestone(&conn, run_id, milestone_id)
+    }
+
+    pub fn list_orchestration_milestones(&self, run_id: &str) -> Result<Vec<MilestoneRecord>> {
+        let conn = self.reader();
+        orchestration_store::list_milestones(&conn, run_id)
+    }
+
+    pub async fn upsert_orchestration_generation(
+        &self,
+        generation: OrchestrationGenerationRecord,
+    ) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::upsert_generation(tx, &generation))
+            .await
+    }
+
+    pub fn get_orchestration_generation(
+        &self,
+        run_id: &str,
+        generation: u32,
+    ) -> Result<Option<OrchestrationGenerationRecord>> {
+        let conn = self.reader();
+        orchestration_store::get_generation(&conn, run_id, generation)
+    }
+
+    pub fn list_orchestration_generations(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<OrchestrationGenerationRecord>> {
+        let conn = self.reader();
+        orchestration_store::list_generations(&conn, run_id)
+    }
+
+    pub async fn insert_generation_handoff(&self, handoff: GenerationHandoff) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::insert_handoff(tx, &handoff))
+            .await
+    }
+
+    pub fn get_generation_handoff(&self, handoff_id: &str) -> Result<Option<GenerationHandoff>> {
+        let conn = self.reader();
+        orchestration_store::get_handoff(&conn, handoff_id)
+    }
+
+    pub fn get_latest_rotation_handoff(&self, run_id: &str) -> Result<Option<GenerationHandoff>> {
+        let conn = self.reader();
+        orchestration_store::get_latest_rotation_handoff(&conn, run_id)
+    }
+
+    pub fn get_rotation_handoff_for_generation(
+        &self,
+        run_id: &str,
+        generation_to: u32,
+    ) -> Result<Option<GenerationHandoff>> {
+        let conn = self.reader();
+        orchestration_store::get_rotation_handoff_for_generation(&conn, run_id, generation_to)
+    }
+
+    pub fn list_generation_handoffs(
+        &self,
+        run_id: &str,
+        include_failover: bool,
+    ) -> Result<Vec<GenerationHandoff>> {
+        let conn = self.reader();
+        orchestration_store::list_handoffs(&conn, run_id, include_failover)
+    }
+
+    pub async fn upsert_audit_verdict(&self, verdict: AuditVerdict) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::upsert_audit_verdict(tx, &verdict))
+            .await
+    }
+
+    pub fn get_audit_verdict(&self, verdict_id: &str) -> Result<Option<AuditVerdict>> {
+        let conn = self.reader();
+        orchestration_store::get_audit_verdict(&conn, verdict_id)
+    }
+
+    pub fn list_audit_verdicts(
+        &self,
+        run_id: &str,
+        milestone_scope: Option<&str>,
+        include_superseded: bool,
+    ) -> Result<Vec<AuditVerdict>> {
+        let conn = self.reader();
+        orchestration_store::list_audit_verdicts(&conn, run_id, milestone_scope, include_superseded)
+    }
+
+    pub async fn supersede_audit_verdicts(
+        &self,
+        run_id: &str,
+        milestone_scope: &str,
+        audit_attempt: Option<u32>,
+    ) -> Result<usize> {
+        let run_id = run_id.to_owned();
+        let milestone_scope = milestone_scope.to_owned();
+        self.writer
+            .write(move |tx| {
+                orchestration_store::supersede_audit_verdicts(
+                    tx,
+                    &run_id,
+                    &milestone_scope,
+                    audit_attempt,
+                )
+            })
+            .await
+    }
+
+    pub async fn upsert_proposed_ratchet(&self, ratchet: ProposedRatchet) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::upsert_proposed_ratchet(tx, &ratchet))
+            .await
+    }
+
+    pub fn get_proposed_ratchet(&self, id: &str) -> Result<Option<ProposedRatchet>> {
+        let conn = self.reader();
+        orchestration_store::get_proposed_ratchet(&conn, id)
+    }
+
+    pub fn list_proposed_ratchets(
+        &self,
+        run_id: &str,
+        status: Option<ProposedRatchetStatus>,
+    ) -> Result<Vec<ProposedRatchet>> {
+        let conn = self.reader();
+        orchestration_store::list_proposed_ratchets(&conn, run_id, status)
+    }
+
+    pub async fn upsert_swarm_stall_record(&self, record: SwarmStallRecord) -> Result<()> {
+        self.writer
+            .write(move |tx| orchestration_store::upsert_stall_record(tx, &record))
+            .await
+    }
+
+    pub fn get_swarm_stall_record(&self, fingerprint: &str) -> Result<Option<SwarmStallRecord>> {
+        let conn = self.reader();
+        orchestration_store::get_stall_record(&conn, fingerprint)
+    }
+
+    pub fn list_swarm_stall_records(
+        &self,
+        run_id: &str,
+        escalated: Option<bool>,
+    ) -> Result<Vec<SwarmStallRecord>> {
+        let conn = self.reader();
+        orchestration_store::list_stall_records(&conn, run_id, escalated)
+    }
+
+    pub async fn delete_swarm_stall_record(&self, fingerprint: &str) -> Result<bool> {
+        let fingerprint = fingerprint.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| orchestration_store::delete_stall_record(tx, &fingerprint))
+            .await?;
+        Ok(changed > 0)
+    }
+
+    pub async fn record_audit_verdict_and_update_milestone(
+        &self,
+        verdict: AuditVerdict,
+        milestone_id: &str,
+        new_status: MilestoneStatus,
+        audit_attempts: Option<u32>,
+        checkpoint_commit_sha: Option<String>,
+        updated_at: i64,
+    ) -> Result<()> {
+        let milestone_id = milestone_id.to_owned();
+        self.writer
+            .write(move |tx| {
+                orchestration_store::record_audit_verdict_and_update_milestone(
+                    tx,
+                    &verdict,
+                    &milestone_id,
+                    new_status,
+                    audit_attempts,
+                    checkpoint_commit_sha.as_deref(),
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn approve_plan_and_resolve_inbox(
+        &self,
+        run_id: &str,
+        milestones: Vec<MilestoneRecord>,
+        next_run_status: OrchestrationRunStatus,
+        bump_audit_config_version: bool,
+        inbox_item_id: Option<String>,
+        inbox_status: InboxStatus,
+        resolution_note: Option<String>,
+        updated_at: i64,
+    ) -> Result<Option<InboxItem>> {
+        let run_id = run_id.to_owned();
+        self.writer
+            .write(move |tx| {
+                orchestration_store::approve_plan_and_resolve_inbox(
+                    tx,
+                    &run_id,
+                    &milestones,
+                    next_run_status,
+                    bump_audit_config_version,
+                    inbox_item_id.as_deref(),
+                    inbox_status,
+                    resolution_note.as_deref(),
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub async fn resolve_proposed_ratchet_and_inbox(
+        &self,
+        ratchet_id: &str,
+        status: ProposedRatchetStatus,
+        resolved_by: &str,
+        resolved_at: i64,
+        bump_run_audit_config_version: bool,
+        resolution_note: Option<String>,
+    ) -> Result<(ProposedRatchet, Option<InboxItem>)> {
+        let ratchet_id = ratchet_id.to_owned();
+        let resolved_by = resolved_by.to_owned();
+        self.writer
+            .write(move |tx| {
+                orchestration_store::resolve_proposed_ratchet_and_inbox(
+                    tx,
+                    &ratchet_id,
+                    status,
+                    &resolved_by,
+                    resolved_at,
+                    bump_run_audit_config_version,
+                    resolution_note.as_deref(),
+                )
+            })
+            .await
+    }
+
+    pub async fn commit_generation_handoff_and_transition(
+        &self,
+        handoff: GenerationHandoff,
+        end_generation_at: Option<i64>,
+        next_generation: Option<OrchestrationGenerationRecord>,
+        next_run_status: Option<OrchestrationRunStatus>,
+        updated_at: i64,
+    ) -> Result<()> {
+        self.writer
+            .write(move |tx| {
+                orchestration_store::commit_generation_handoff_and_transition(
+                    tx,
+                    &handoff,
+                    end_generation_at,
+                    next_generation.as_ref(),
+                    next_run_status,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub async fn append_swarm_bus_message(&self, msg: SwarmBusMessage) -> Result<SwarmBusMessage> {
+        self.writer
+            .write(move |tx| orchestration_store::append_swarm_bus_message(tx, &msg))
+            .await
+    }
+
+    pub async fn ack_swarm_bus_message(
+        &self,
+        run_id: &str,
+        seq: u64,
+        actor_id: &str,
+        acked_at: i64,
+    ) -> Result<bool> {
+        let run_id = run_id.to_owned();
+        let actor_id = actor_id.to_owned();
+        let changed = self
+            .writer
+            .write(move |tx| {
+                orchestration_store::ack_swarm_bus_message(tx, &run_id, seq, &actor_id, acked_at)
+            })
+            .await?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_swarm_bus_messages(
+        &self,
+        run_id: &str,
+        channel: Option<&str>,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<SwarmBusMessage>> {
+        let conn = self.reader();
+        orchestration_store::list_swarm_bus_messages(&conn, run_id, channel, after_seq, limit)
     }
 }
 

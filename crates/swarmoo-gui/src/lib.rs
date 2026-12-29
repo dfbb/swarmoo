@@ -9,6 +9,7 @@ pub mod ipc_bridge;
 pub mod jrpg;
 pub mod onboarding;
 pub mod palette;
+pub mod runs_view;
 pub mod tasks_view;
 pub mod terminal;
 pub mod theme;

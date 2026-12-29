@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use swarmoo_core::{
     IpcEvent, IpcFrame, IpcListener, IpcRequest, IpcResponse, SwarmooPaths, read_frame, write_frame,
 };
@@ -82,10 +81,10 @@ pub async fn run_server_loop(
                 }
             }
             _ = core.scheduler_notify().notified() => {
-                core.dispatch_scheduler(Utc::now().timestamp()).await;
+                core.dispatch_scheduler(core.now_utc_ts()).await;
             }
             _ = maintenance.tick() => {
-                core.maintenance_tick(Utc::now().timestamp()).await;
+                core.maintenance_tick(core.now_utc_ts()).await;
             }
             accepted = listener.accept() => {
                 let Ok(stream) = accepted else {
@@ -121,7 +120,7 @@ async fn handle_connection(core: Arc<DaemonCore>, mut stream: swarmoo_core::IpcS
         tokio::select! {
             incoming = read_frame::<_, IpcFrame>(&mut stream) => {
                 match incoming {
-                    Ok(Some(IpcFrame::Request { id, req })) => {
+                    Ok(Some(IpcFrame::Request { id, req, worker_token })) => {
                         match req {
                             IpcRequest::SubscribeEvents => {
                                 subscribed = true;
@@ -173,7 +172,9 @@ async fn handle_connection(core: Arc<DaemonCore>, mut stream: swarmoo_core::IpcS
                                 }
                             }
                             other => {
-                                let resp = core.handle_request(other).await;
+                                let resp = core
+                                    .handle_request_with_token(other, worker_token.as_deref())
+                                    .await;
                                 if write_frame(&mut stream, &IpcFrame::Response { id, resp }).await.is_err() {
                                     break;
                                 }

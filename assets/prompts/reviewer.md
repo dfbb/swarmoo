@@ -9,7 +9,6 @@ tools:
   - bb_search
   - inbox_send
   - inbox_list
-  - inbox_ack
   - chat_post
   - chat_list
   - bot_list

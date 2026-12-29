@@ -91,6 +91,89 @@ pub fn validate_review_findings(findings: &[ReviewFinding]) -> Result<(), String
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuditValidationError {
+    #[error("{0}")]
+    InvalidBlockerFinding(String),
+    #[error("non-approving verdict must include at least one BLOCKER finding")]
+    InvalidRejectionWithoutBlocker,
+    #[error("worker audit submissions must not set finding adjudication or adjudication_note")]
+    ForbiddenFindingAdjudication,
+}
+
+impl AuditValidationError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidBlockerFinding(_) => "invalid_blocker_finding",
+            Self::InvalidRejectionWithoutBlocker => "invalid_rejection_without_blocker",
+            Self::ForbiddenFindingAdjudication => "forbidden_worker_action",
+        }
+    }
+}
+
+/// Validates an audit verdict submission: worker-supplied findings must not carry
+/// `adjudication` or `adjudication_note`, every finding must satisfy `validate_review_findings`,
+/// and non-approving verdicts must carry at least one `Blocker`.
+pub fn validate_audit_verdict(
+    approved: bool,
+    findings: &[ReviewFinding],
+) -> Result<(), AuditValidationError> {
+    if findings
+        .iter()
+        .any(|f| f.adjudication.is_some() || f.adjudication_note.is_some())
+    {
+        return Err(AuditValidationError::ForbiddenFindingAdjudication);
+    }
+    validate_review_findings(findings).map_err(AuditValidationError::InvalidBlockerFinding)?;
+    if !approved && !findings.iter().any(|f| f.severity == ReviewSeverity::Blocker) {
+        return Err(AuditValidationError::InvalidRejectionWithoutBlocker);
+    }
+    Ok(())
+}
+
 fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::FindingAdjudication;
+
+    fn blocker() -> ReviewFinding {
+        ReviewFinding {
+            severity: ReviewSeverity::Blocker,
+            file: Some("src/lib.rs".into()),
+            line: Some(12),
+            rationale: "missing guard".into(),
+            adjudication: None,
+            adjudication_note: None,
+        }
+    }
+
+    #[test]
+    fn validate_audit_verdict_rejects_worker_supplied_adjudication_fields() {
+        let mut self_dropped = blocker();
+        self_dropped.adjudication = Some(FindingAdjudication::Drop);
+        assert_eq!(
+            validate_audit_verdict(false, &[self_dropped]).unwrap_err(),
+            AuditValidationError::ForbiddenFindingAdjudication
+        );
+
+        let mut self_accepted = blocker();
+        self_accepted.adjudication = Some(FindingAdjudication::Accept);
+        assert_eq!(
+            validate_audit_verdict(false, &[self_accepted])
+                .unwrap_err()
+                .code(),
+            "forbidden_worker_action"
+        );
+
+        let mut with_note = blocker();
+        with_note.adjudication_note = Some("looks fine to me".into());
+        assert_eq!(
+            validate_audit_verdict(true, &[with_note]).unwrap_err(),
+            AuditValidationError::ForbiddenFindingAdjudication
+        );
+    }
 }

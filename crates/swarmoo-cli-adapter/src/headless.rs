@@ -11,10 +11,40 @@ use crate::profile::{
     write_claude_settings, write_mcp_config,
 };
 
-const CLAUDE_RO_ALLOWED_TOOLS: &str = "Read,Glob,Grep,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__inbox_ack,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__project_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review,mcp__swarmoo__skill_list,mcp__swarmoo__skill_read";
-const CLAUDE_RO_DISALLOWED_TOOLS: &str = "Edit,Write,NotebookEdit,Bash,Task,Skill,mcp__swarmoo__bb_cas_set,mcp__swarmoo__bot_spawn,mcp__swarmoo__task_create,mcp__swarmoo__task_submit_pow";
+const CLAUDE_RO_BASE_TOOLS: &str = "Read,Glob,Grep,mcp__swarmoo__bb_get,mcp__swarmoo__bb_search,mcp__swarmoo__inbox_send,mcp__swarmoo__inbox_list,mcp__swarmoo__chat_post,mcp__swarmoo__chat_list,mcp__swarmoo__bot_list,mcp__swarmoo__project_list,mcp__swarmoo__task_list,mcp__swarmoo__task_review,mcp__swarmoo__skill_list,mcp__swarmoo__skill_read,mcp__swarmoo__orchestration_list,mcp__swarmoo__orchestration_status,mcp__swarmoo__orchestration_handoff_get,mcp__swarmoo__swarm_bus_read";
+const CLAUDE_RO_BASE_DISALLOWED_TOOLS: &str = "Edit,Write,NotebookEdit,Bash,Task,Skill,mcp__swarmoo__bb_cas_set,mcp__swarmoo__bot_spawn,mcp__swarmoo__task_create,mcp__swarmoo__task_submit_pow,mcp__swarmoo__inbox_ack,mcp__swarmoo__orchestration_start,mcp__swarmoo__orchestration_control,mcp__swarmoo__orchestration_pause,mcp__swarmoo__orchestration_resume,mcp__swarmoo__orchestration_cancel,mcp__swarmoo__orchestration_rotate,mcp__swarmoo__orchestration_approve_plan,mcp__swarmoo__orchestration_approve_ratchet,mcp__swarmoo__orchestration_adjudicate_finding";
 const CLAUDE_TIERED_ALLOWED_TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash,mcp__swarmoo__*";
 const CLAUDE_YOLO_ALLOWED_TOOLS: &str = CLAUDE_TIERED_ALLOWED_TOOLS;
+
+fn claude_ro_tools_for_role(role: WorkerRunRole) -> (String, String) {
+    let (extra_allow, extra_deny) = match role {
+        WorkerRunRole::Planner => (
+            "mcp__swarmoo__orchestration_propose_plan",
+            "mcp__swarmoo__orchestration_audit_submit,mcp__swarmoo__swarm_bus_post,mcp__swarmoo__swarm_bus_ack",
+        ),
+        WorkerRunRole::SpecAuditor
+        | WorkerRunRole::AdversarialAuditor
+        | WorkerRunRole::Challenger => (
+            "mcp__swarmoo__orchestration_audit_submit,mcp__swarmoo__swarm_bus_post",
+            "mcp__swarmoo__orchestration_propose_plan,mcp__swarmoo__swarm_bus_ack",
+        ),
+        WorkerRunRole::HandoffDistiller => (
+            "",
+            "mcp__swarmoo__orchestration_propose_plan,mcp__swarmoo__orchestration_audit_submit,mcp__swarmoo__swarm_bus_post,mcp__swarmoo__swarm_bus_ack",
+        ),
+        _ => (
+            "mcp__swarmoo__swarm_bus_post",
+            "mcp__swarmoo__orchestration_propose_plan,mcp__swarmoo__orchestration_audit_submit,mcp__swarmoo__swarm_bus_ack",
+        ),
+    };
+    let allowed = if extra_allow.is_empty() {
+        CLAUDE_RO_BASE_TOOLS.to_string()
+    } else {
+        format!("{CLAUDE_RO_BASE_TOOLS},{extra_allow}")
+    };
+    let disallowed = format!("{CLAUDE_RO_BASE_DISALLOWED_TOOLS},{extra_deny}");
+    (allowed, disallowed)
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchSpec {
@@ -38,6 +68,11 @@ pub struct WorkerLaunchSpec {
     pub hot_context_body: String,
     pub prompt: String,
     pub resume_session_id: Option<String>,
+    pub orchestration_run_id: Option<String>,
+    pub milestone_id: Option<String>,
+    pub generation: Option<u32>,
+    pub handoff_id: Option<String>,
+    pub worker_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +168,40 @@ pub fn build_worker_launch_plan(spec: &WorkerLaunchSpec) -> Result<WorkerLaunchP
         ("SWARMOO_REAL_PATH".to_string(), real_path_str),
         ("PATH".to_string(), child_path),
     ];
+    let orch_id = spec
+        .orchestration_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let milestone_id = spec
+        .milestone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let handoff_id = spec
+        .handoff_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let worker_token = spec
+        .worker_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(id) = orch_id {
+        env.push(("SWARMOO_ORCHESTRATION_ID".to_string(), id.to_string()));
+    }
+    if let Some(id) = milestone_id {
+        env.push(("SWARMOO_MILESTONE_ID".to_string(), id.to_string()));
+    }
+    if let Some(generation) = spec.generation {
+        env.push(("SWARMOO_GENERATION".to_string(), generation.to_string()));
+    }
+    if let Some(id) = handoff_id {
+        env.push(("SWARMOO_HANDOFF_ID".to_string(), id.to_string()));
+    }
+    if let Some(tok) = worker_token {
+        env.push(("SWARMOO_WORKER_TOKEN".to_string(), tok.to_string()));
+    }
 
     let model = is_concrete_model(spec.model.as_deref());
     let effort = is_concrete_effort(spec.effort.as_deref());
@@ -185,10 +254,11 @@ pub fn build_worker_launch_plan(spec: &WorkerLaunchSpec) -> Result<WorkerLaunchP
                 args.push(e.to_string());
             }
             if spec.read_only {
+                let (allowed, disallowed) = claude_ro_tools_for_role(spec.role);
                 args.push("--allowedTools".into());
-                args.push(CLAUDE_RO_ALLOWED_TOOLS.into());
+                args.push(allowed);
                 args.push("--disallowedTools".into());
-                args.push(CLAUDE_RO_DISALLOWED_TOOLS.into());
+                args.push(disallowed);
             } else if spec.safety_mode == SafetyMode::Yolo {
                 args.push("--dangerously-skip-permissions".into());
                 args.push("--allowedTools".into());
@@ -253,16 +323,38 @@ pub fn build_worker_launch_plan(spec: &WorkerLaunchSpec) -> Result<WorkerLaunchP
             args.push(format!("mcp_servers.swarmoo.command={}", toml_quote(&exe)));
             args.push("-c".into());
             args.push("mcp_servers.swarmoo.args=[\"mcp\"]".into());
+            let mut mcp_env_pairs = vec![
+                format!("SWARMOO_HOME={}", toml_quote(&home)),
+                format!("SWARMOO_BOT_ID={}", toml_quote(&spec.run_id)),
+                format!("SWARMOO_RUN_ID={}", toml_quote(&spec.run_id)),
+                format!("SWARMOO_PROJECT_ID={}", toml_quote(&spec.project_id)),
+                format!("SWARMOO_TASK_ID={}", toml_quote(&spec.task_id)),
+                format!("SWARMOO_BUNDLE_HASH={}", toml_quote(&spec.bundle_hash)),
+            ];
+            if let Some(id) = orch_id {
+                mcp_env_pairs.push(format!("SWARMOO_ORCHESTRATION_ID={}", toml_quote(id)));
+            }
+            if let Some(id) = milestone_id {
+                mcp_env_pairs.push(format!("SWARMOO_MILESTONE_ID={}", toml_quote(id)));
+            }
+            if let Some(generation) = spec.generation {
+                mcp_env_pairs.push(format!(
+                    "SWARMOO_GENERATION={}",
+                    toml_quote(&generation.to_string())
+                ));
+            }
+            if let Some(id) = handoff_id {
+                mcp_env_pairs.push(format!("SWARMOO_HANDOFF_ID={}", toml_quote(id)));
+            }
             args.push("-c".into());
             args.push(format!(
-                "mcp_servers.swarmoo.env={{SWARMOO_HOME={},SWARMOO_BOT_ID={},SWARMOO_RUN_ID={},SWARMOO_PROJECT_ID={},SWARMOO_TASK_ID={},SWARMOO_BUNDLE_HASH={}}}",
-                toml_quote(&home),
-                toml_quote(&spec.run_id),
-                toml_quote(&spec.run_id),
-                toml_quote(&spec.project_id),
-                toml_quote(&spec.task_id),
-                toml_quote(&spec.bundle_hash),
+                "mcp_servers.swarmoo.env={{{}}}",
+                mcp_env_pairs.join(",")
             ));
+            if worker_token.is_some() {
+                args.push("-c".into());
+                args.push("mcp_servers.swarmoo.env_vars=[\"SWARMOO_WORKER_TOKEN\"]".into());
+            }
             args.push("-c".into());
             args.push("mcp_servers.swarmoo.default_tools_approval_mode=\"approve\"".into());
             if let Some(m) = model {
@@ -333,8 +425,9 @@ pub fn build_worker_launch_plan(spec: &WorkerLaunchSpec) -> Result<WorkerLaunchP
                 && !hot.is_empty()
             {
                 let cli_hint = if spec.read_only {
+                    let run_ref = orch_id.unwrap_or("<run_id>");
                     format!(
-                        "Headless read-only AGY rules (no MCP): inspect both worktrees using native file tools (read_file/view_file, list_dir, grep_search, find_by_name); never call read_file on .git files. NEVER run sh/bash/tests or unapproved shell commands (Daemon Ratchets already verified tests; ANY unallowed shell command aborts your turn immediately). Invoke shell commands ONLY as standalone single commands (never `;`, `&&`, or `git -C`): swarmoo bb get --namespace project:{} --key <k>, swarmoo bb list, swarmoo skill list, swarmoo skill read <id>, swarmoo task review --task {} --summary \"<text>\" [--winner a|b] [--approve | --reject --blocker \"<file>:<line>:<rationale>\"] [--nit \"<rationale>\"]",
+                        "Headless read-only AGY rules (no MCP): inspect both worktrees using native file tools (read_file/view_file, list_dir, grep_search, find_by_name); never call read_file on .git files. NEVER run sh/bash/tests or unapproved shell commands (Daemon Ratchets already verified tests; ANY unallowed shell command aborts your turn immediately). Invoke shell commands ONLY as standalone single commands (never `;`, `&&`, or `git -C`): swarmoo bb get --namespace project:{} --key <k>, swarmoo bb list, swarmoo skill list, swarmoo skill read <id>, swarmoo task review --task {} --summary \"<text>\" [--winner a|b] [--approve | --reject --blocker \"<file>:<line>:<rationale>\"] [--nit \"<rationale>\"], swarmoo orchestrate list, swarmoo orchestrate show {run_ref}, swarmoo orchestrate handoff {run_ref}, swarmoo orchestrate propose-plan {run_ref} --json <payload>, swarmoo orchestrate audit {run_ref} <milestone_scope> --layer <spec_conformance|adversarial_audit|challenge> --approved <true|false> --summary \"<text>\", swarmoo orchestrate bus post|read|ack {run_ref} ...",
                         spec.project_id, spec.task_id
                     )
                 } else {

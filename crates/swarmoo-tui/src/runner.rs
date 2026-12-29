@@ -67,6 +67,7 @@ async fn fetch_snapshot(session: &IpcSessionHandle) -> Result<WorkspaceSnapshot>
     }
 }
 
+#[cfg(test)]
 async fn send_requests(session: &IpcSessionHandle, reqs: &[IpcRequest]) -> Result<()> {
     for req in reqs {
         if let IpcResponse::Error { code, message } = session
@@ -75,6 +76,25 @@ async fn send_requests(session: &IpcSessionHandle, reqs: &[IpcRequest]) -> Resul
             .context("failed to send ipc request")?
         {
             tracing::warn!(%code, %message, "daemon returned error response");
+        }
+    }
+    Ok(())
+}
+
+async fn send_requests_for_app(
+    session: &IpcSessionHandle,
+    app: &mut TuiApp,
+    reqs: &[IpcRequest],
+) -> Result<()> {
+    for req in reqs {
+        let resp = session
+            .request(req.clone())
+            .await
+            .context("failed to send ipc request")?;
+        if let IpcResponse::Error { code, message } = &resp {
+            tracing::warn!(%code, %message, "daemon returned error response");
+        } else {
+            app.apply_response(req, resp);
         }
     }
     Ok(())
@@ -102,7 +122,7 @@ async fn refresh_snapshot_if_needed(
         }
     };
     let attach_reqs = app.apply_snapshot(&snapshot);
-    send_requests(session, &attach_reqs).await?;
+    send_requests_for_app(session, app, &attach_reqs).await?;
     Ok(true)
 }
 
@@ -124,7 +144,7 @@ pub async fn run_tui(paths: SwarmooPaths) -> Result<()> {
 
     let mut app = TuiApp::new(cols, rows, snapshot.config.locale);
     let initial_reqs = app.apply_snapshot(&snapshot);
-    send_requests(&handle, &initial_reqs).await?;
+    send_requests_for_app(&handle, &mut app, &initial_reqs).await?;
     terminal.draw(|f| app.render(f)).context("failed to draw frame")?;
 
     let mut tick = tokio::time::interval(EVENT_POLL_INTERVAL);
@@ -154,7 +174,7 @@ pub async fn run_tui(paths: SwarmooPaths) -> Result<()> {
                 while poll(Duration::ZERO).context("failed to poll terminal events")? {
                     let event: Event = read().context("failed to read terminal event")?;
                     let reqs = app.handle_event(event);
-                    send_requests(&handle, &reqs).await?;
+                    send_requests_for_app(&handle, &mut app, &reqs).await?;
                     dirty = true;
                     if app.should_quit() {
                         break;
@@ -211,6 +231,7 @@ mod tests {
             user_inbox: vec![],
             active_runs: vec![],
             scope_leases: vec![],
+            orchestrations: vec![],
             quota: QuotaSnapshot::default(),
             ledger: LedgerSummary::default(),
             remote: RemoteStatus::default(),
@@ -230,6 +251,7 @@ mod tests {
             let Some(IpcFrame::Request {
                 id: id0,
                 req: IpcRequest::SubscribeEvents,
+                ..
             }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected SubscribeEvents");
@@ -247,6 +269,7 @@ mod tests {
             let Some(IpcFrame::Request {
                 id: id1,
                 req: IpcRequest::GetSnapshot,
+                ..
             }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected GetSnapshot");
@@ -265,7 +288,7 @@ mod tests {
             .await
             .unwrap();
 
-            let Some(IpcFrame::Request { id: id2, req }) =
+            let Some(IpcFrame::Request { id: id2, req, .. }) =
                 read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected PtyAttach");
@@ -299,7 +322,7 @@ mod tests {
             .await
             .unwrap();
 
-            let Some(IpcFrame::Request { id: id3, req }) =
+            let Some(IpcFrame::Request { id: id3, req, .. }) =
                 read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected Ctrl+C PtyInput");
@@ -362,6 +385,7 @@ mod tests {
             let Some(IpcFrame::Request {
                 id,
                 req: IpcRequest::SubscribeEvents,
+                ..
             }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected SubscribeEvents");
@@ -379,6 +403,7 @@ mod tests {
             let Some(IpcFrame::Request {
                 id,
                 req: IpcRequest::GetSnapshot,
+                ..
             }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected GetSnapshot 1");
@@ -406,6 +431,7 @@ mod tests {
             let Some(IpcFrame::Request {
                 id,
                 req: IpcRequest::GetSnapshot,
+                ..
             }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected GetSnapshot 2");
@@ -424,7 +450,7 @@ mod tests {
             .await
             .unwrap();
 
-            let Some(IpcFrame::Request { id, req }) =
+            let Some(IpcFrame::Request { id, req, .. }) =
                 read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected PtyAttach 1");
@@ -460,6 +486,7 @@ mod tests {
             let Some(IpcFrame::Request {
                 id,
                 req: IpcRequest::GetSnapshot,
+                ..
             }) = read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected GetSnapshot 3");
@@ -478,7 +505,7 @@ mod tests {
             .await
             .unwrap();
 
-            let Some(IpcFrame::Request { id, req }) =
+            let Some(IpcFrame::Request { id, req, .. }) =
                 read_frame::<_, IpcFrame>(&mut stream).await.unwrap()
             else {
                 panic!("expected PtyAttach 2");

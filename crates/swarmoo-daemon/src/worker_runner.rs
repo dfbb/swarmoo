@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use swarmoo_cli_adapter::{WorkerLaunchPlan, WorkerStreamEvent, parse_stream_json_line};
-use swarmoo_core::{EngineKind, IpcEvent};
+use swarmoo_core::{EngineKind, IpcEvent, redact::redact_secrets_with_literals, redact_secrets};
 use swarmoo_vt::Terminal;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub type WorkerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -233,8 +233,237 @@ struct NativeWorkerHandle {
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     log_file: Arc<Mutex<Option<File>>>,
+    secret_literals: Vec<String>,
     cancelled: bool,
     exit_status: Option<WorkerExitStatus>,
+}
+
+/// Aggregated result of driving a `WorkerHandle` to completion, cancellation, or timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerStreamOutcome {
+    pub exit_status: WorkerExitStatus,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub saw_progress: bool,
+    pub saw_rate_limit: bool,
+    pub cli_session_id: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub error_summary: Option<String>,
+}
+
+/// Consumes a `WorkerHandle` event stream under `tokio::select!` cancellation and optional
+/// wall-clock timeout preemption, redacting every event before calling `on_event` and awaiting
+/// full `WorkerHandle::cancel()` + `exit_status()` confirmation before returning.
+pub async fn consume_worker_stream<F, Fut>(
+    handle: &mut dyn WorkerHandle,
+    mut cancel_rx: watch::Receiver<bool>,
+    timeout: Option<Duration>,
+    mut on_event: F,
+) -> WorkerStreamOutcome
+where
+    F: FnMut(WorkerStreamEvent) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let mut saw_progress = false;
+    let mut saw_rate_limit = false;
+    let mut cli_session_id = None;
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut error_summary: Option<String> = None;
+    let mut last_stderr: Vec<String> = Vec::new();
+
+    loop {
+        let wait_cancel = async {
+            let _ = cancel_rx.wait_for(|&c| c).await;
+        };
+        let wait_timeout = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancel => {
+                cancelled = true;
+                let _ = handle.cancel().await;
+                break;
+            }
+            _ = wait_timeout => {
+                timed_out = true;
+                let _ = handle.cancel().await;
+                break;
+            }
+            ev_opt = handle.next_event() => {
+                let Some(raw_ev) = ev_opt else {
+                    break;
+                };
+                let ev = redact_worker_stream_event(raw_ev);
+                match &ev {
+                    WorkerStreamEvent::SessionStarted { cli_session_id: sid } => {
+                        cli_session_id = Some(sid.clone());
+                    }
+                    WorkerStreamEvent::TextDelta { .. } | WorkerStreamEvent::ToolCall { .. } => {
+                        saw_progress = true;
+                    }
+                    WorkerStreamEvent::TokenUsage {
+                        input_tokens: inp,
+                        output_tokens: out,
+                    } => {
+                        input_tokens = input_tokens.saturating_add(*inp);
+                        output_tokens = output_tokens.saturating_add(*out);
+                    }
+                    WorkerStreamEvent::RateLimited { detail, .. } => {
+                        saw_rate_limit = true;
+                        error_summary = Some(redact_secrets(detail));
+                    }
+                    WorkerStreamEvent::TurnCompleted { is_error, summary } => {
+                        if *is_error && !summary.is_empty() {
+                            error_summary = Some(redact_secrets(summary));
+                        }
+                    }
+                    WorkerStreamEvent::ToolResult { .. } => {}
+                    WorkerStreamEvent::RawLine { line } => {
+                        if let Some(msg) = line
+                            .strip_prefix("[stderr]")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if last_stderr.len() >= 3 {
+                                last_stderr.remove(0);
+                            }
+                            last_stderr.push(msg.to_string());
+                        }
+                    }
+                }
+                on_event(ev).await;
+            }
+        }
+    }
+
+    let exit_res = if cancelled || timed_out {
+        handle.exit_status().await
+    } else {
+        let wait_cancel = async {
+            let _ = cancel_rx.wait_for(|&c| c).await;
+        };
+        let wait_timeout = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancel => {
+                cancelled = true;
+                let _ = handle.cancel().await;
+                handle.exit_status().await
+            }
+            _ = wait_timeout => {
+                timed_out = true;
+                let _ = handle.cancel().await;
+                handle.exit_status().await
+            }
+            res = handle.exit_status() => res,
+        }
+    };
+    let exit_status = exit_res.unwrap_or(WorkerExitStatus {
+        exit_code: Some(-1),
+        cancelled: cancelled || timed_out || *cancel_rx.borrow(),
+    });
+    if error_summary.is_none() && exit_status.exit_code != Some(0) && !last_stderr.is_empty() {
+        let joined = last_stderr.join(" | ");
+        error_summary = Some(redact_secrets(&joined.chars().take(400).collect::<String>()));
+    }
+
+    WorkerStreamOutcome {
+        exit_status,
+        cancelled: cancelled || *cancel_rx.borrow(),
+        timed_out,
+        saw_progress,
+        saw_rate_limit,
+        cli_session_id,
+        input_tokens,
+        output_tokens,
+        error_summary,
+    }
+}
+
+/// Scrubs secrets from user-visible text fields of a `WorkerStreamEvent` while leaving
+/// protocol identifiers such as `cli_session_id` and token counts intact.
+pub fn redact_worker_stream_event(event: WorkerStreamEvent) -> WorkerStreamEvent {
+    redact_worker_stream_event_with_literals(event, &[])
+}
+
+fn redact_with_literals(text: &str, literals: &[String]) -> String {
+    if literals.is_empty() {
+        return redact_secrets(text);
+    }
+    let refs: Vec<&str> = literals.iter().map(String::as_str).collect();
+    redact_secrets_with_literals(text, &refs)
+}
+
+fn redact_worker_stream_event_with_literals(
+    event: WorkerStreamEvent,
+    literals: &[String],
+) -> WorkerStreamEvent {
+    match event {
+        WorkerStreamEvent::SessionStarted { cli_session_id } => {
+            let mut scrubbed = cli_session_id;
+            for secret in literals {
+                if !secret.is_empty() && scrubbed.contains(secret.as_str()) {
+                    scrubbed = scrubbed.replace(secret.as_str(), "[redacted]");
+                }
+            }
+            WorkerStreamEvent::SessionStarted {
+                cli_session_id: scrubbed,
+            }
+        }
+        WorkerStreamEvent::TextDelta { text } => WorkerStreamEvent::TextDelta {
+            text: redact_with_literals(&text, literals),
+        },
+        WorkerStreamEvent::ToolCall { tool, summary } => WorkerStreamEvent::ToolCall {
+            tool,
+            summary: redact_with_literals(&summary, literals),
+        },
+        WorkerStreamEvent::ToolResult {
+            tool,
+            is_error,
+            summary,
+        } => WorkerStreamEvent::ToolResult {
+            tool,
+            is_error,
+            summary: redact_with_literals(&summary, literals),
+        },
+        WorkerStreamEvent::TokenUsage {
+            input_tokens,
+            output_tokens,
+        } => WorkerStreamEvent::TokenUsage {
+            input_tokens,
+            output_tokens,
+        },
+        WorkerStreamEvent::RateLimited {
+            resets_at_epoch_secs,
+            detail,
+        } => WorkerStreamEvent::RateLimited {
+            resets_at_epoch_secs,
+            detail: redact_with_literals(&detail, literals),
+        },
+        WorkerStreamEvent::TurnCompleted { is_error, summary } => {
+            WorkerStreamEvent::TurnCompleted {
+                is_error,
+                summary: redact_with_literals(&summary, literals),
+            }
+        }
+        WorkerStreamEvent::RawLine { line } => WorkerStreamEvent::RawLine {
+            line: redact_with_literals(&line, literals),
+        },
+    }
 }
 
 impl WorkerHandle for NativeWorkerHandle {
@@ -247,18 +476,26 @@ impl WorkerHandle for NativeWorkerHandle {
                 let item = self.rx.recv().await?;
                 match item {
                     StreamLine::Stdout(line) => {
-                        append_log_line(&self.log_file, &line);
                         let events = parse_stream_json_line(self.engine, &line);
+                        append_log_line(
+                            &self.log_file,
+                            &redact_with_literals(&line, &self.secret_literals),
+                        );
                         if events.is_empty() {
-                            return Some(WorkerStreamEvent::RawLine { line });
+                            return Some(WorkerStreamEvent::RawLine {
+                                line: redact_with_literals(&line, &self.secret_literals),
+                            });
                         }
-                        self.pending.extend(events);
+                        self.pending.extend(events.into_iter().map(|ev| {
+                            redact_worker_stream_event_with_literals(ev, &self.secret_literals)
+                        }));
                     }
                     StreamLine::Stderr(line) => {
-                        let wrapped = serde_json::json!({ "swarmoo_stderr": line }).to_string();
+                        let redacted = redact_with_literals(&line, &self.secret_literals);
+                        let wrapped = serde_json::json!({ "swarmoo_stderr": redacted }).to_string();
                         append_log_line(&self.log_file, &wrapped);
                         return Some(WorkerStreamEvent::RawLine {
-                            line: format!("[stderr] {line}"),
+                            line: format!("[stderr] {redacted}"),
                         });
                     }
                 }
@@ -336,6 +573,13 @@ impl WorkerBackend for NativeWorkerBackend {
             let log_path = logs_dir.join(format!("{run_id_owned}.jsonl"));
             let log_file = File::create(&log_path)?;
 
+            let secret_literals: Vec<String> = plan
+                .env
+                .iter()
+                .filter(|(k, v)| k == "SWARMOO_WORKER_TOKEN" && !v.trim().is_empty())
+                .map(|(_, v)| v.clone())
+                .collect();
+
             let mut cmd = Command::new(&plan.program);
             cmd.args(&plan.args)
                 .current_dir(&plan.cwd)
@@ -385,6 +629,7 @@ impl WorkerBackend for NativeWorkerBackend {
                 stdout_task: Some(stdout_task),
                 stderr_task: Some(stderr_task),
                 log_file: Arc::new(Mutex::new(Some(log_file))),
+                secret_literals,
                 cancelled: false,
                 exit_status: None,
             }) as Box<dyn WorkerHandle>)
@@ -777,5 +1022,102 @@ mod tests {
         }
         assert!(dead, "grandchild pid {gpid} must be terminated after cancel");
         assert!(logs_dir.join("run-killpg.jsonl").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_worker_backend_redacts_live_hex_worker_token_preserving_git_sha() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        let backend = NativeWorkerBackend::new(&logs_dir);
+        let live_token = "deadbeef01234567deadbeef01234567deadbeef01234567deadbeef01234567";
+        let git_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let script = format!(
+            "printf '%s\\n' '{live_token} sha256={git_sha256}'; printf '%s\\n' 'err={live_token}' >&2"
+        );
+        let plan = WorkerLaunchPlan {
+            program: "sh".into(),
+            args: vec!["-c".into(), script],
+            env: vec![("SWARMOO_WORKER_TOKEN".into(), live_token.into())],
+            cwd: dir.path().to_path_buf(),
+            profile_dir: dir.path().to_path_buf(),
+            mcp_config_path: None,
+        };
+        let mut handle = backend
+            .spawn("run-tok-redact", EngineKind::ClaudeCode, plan)
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = handle.next_event().await {
+            events.push(format!("{ev:?}"));
+        }
+        let _ = handle.exit_status().await.unwrap();
+
+        let jsonl = fs::read_to_string(logs_dir.join("run-tok-redact.jsonl")).unwrap();
+        assert!(!jsonl.contains(live_token), "worker token leaked to jsonl: {jsonl}");
+        assert!(jsonl.contains(git_sha256), "legitimate git sha scrubbed in jsonl: {jsonl}");
+        let joined = events.join("\n");
+        assert!(!joined.contains(live_token), "worker token leaked to events: {joined}");
+        assert!(joined.contains(git_sha256), "legitimate git sha scrubbed in events: {joined}");
+    }
+
+    #[tokio::test]
+    async fn consume_worker_stream_enforces_cancel_and_timeout_after_eof() {
+        struct EofThenHangHandle {
+            cancelled: Arc<AtomicBool>,
+        }
+        impl WorkerHandle for EofThenHangHandle {
+            fn next_event(&mut self) -> WorkerFuture<'_, Option<WorkerStreamEvent>> {
+                Box::pin(async { None })
+            }
+            fn cancel(&mut self) -> WorkerFuture<'_, io::Result<()>> {
+                self.cancelled.store(true, Ordering::Release);
+                Box::pin(async { Ok(()) })
+            }
+            fn exit_status(&mut self) -> WorkerFuture<'_, io::Result<WorkerExitStatus>> {
+                if self.cancelled.load(Ordering::Acquire) {
+                    Box::pin(async {
+                        Ok(WorkerExitStatus {
+                            exit_code: Some(137),
+                            cancelled: true,
+                        })
+                    })
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            }
+        }
+
+        // Timeout after EOF
+        let c1 = Arc::new(AtomicBool::new(false));
+        let mut h1 = EofThenHangHandle {
+            cancelled: Arc::clone(&c1),
+        };
+        let (_tx1, rx1) = watch::channel(false);
+        let t0 = Instant::now();
+        let out1 = consume_worker_stream(&mut h1, rx1, Some(Duration::from_millis(60)), |_| async {})
+            .await;
+        assert!(out1.timed_out);
+        assert!(out1.exit_status.cancelled);
+        assert!(c1.load(Ordering::Acquire));
+        assert!(t0.elapsed() < Duration::from_millis(600));
+
+        // Cancel after EOF
+        let c2 = Arc::new(AtomicBool::new(false));
+        let mut h2 = EofThenHangHandle {
+            cancelled: Arc::clone(&c2),
+        };
+        let (tx2, rx2) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx2.send(true);
+        });
+        let t1 = Instant::now();
+        let out2 = consume_worker_stream(&mut h2, rx2, None, |_| async {}).await;
+        assert!(out2.cancelled);
+        assert!(!out2.timed_out);
+        assert!(out2.exit_status.cancelled);
+        assert!(c2.load(Ordering::Acquire));
+        assert!(t1.elapsed() < Duration::from_millis(600));
     }
 }

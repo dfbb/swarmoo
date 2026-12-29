@@ -4277,6 +4277,7 @@ dependencies = [
  "parking_lot",
  "quinn",
  "rcgen",
+ "regex-lite",
  "ring",
  "rustls",
  "serde",

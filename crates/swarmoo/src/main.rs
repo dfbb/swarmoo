@@ -1,3 +1,4 @@
+mod orchestrate;
 mod shim;
 
 use std::fs;
@@ -34,7 +35,7 @@ enum Commands {
         #[command(subcommand)]
         action: Option<DaemonAction>,
     },
-    /// Run 17-tool stdio MCP server
+    /// Run 25-tool stdio MCP server
     Mcp,
     /// Interact with User/Bot Inbox
     Inbox {
@@ -91,6 +92,13 @@ enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
+    /// Start, inspect, control, audit, and coordinate multi-agent orchestration runs
+    Orchestrate {
+        #[command(subcommand)]
+        action: orchestrate::OrchestrateAction,
+    },
+    /// Direct entry alias for goal-mode Teamwork orchestration (requires >= 1 criterion)
+    Goal(orchestrate::GoalArgs),
     /// Inspect or cancel headless Worker runs
     Worker {
         #[command(subcommand)]
@@ -309,6 +317,8 @@ enum WorkerAction {
         project: Option<String>,
         #[arg(long)]
         task: Option<String>,
+        #[arg(long)]
+        orchestration_run_id: Option<String>,
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
@@ -773,6 +783,8 @@ async fn dispatch(paths: SwarmooPaths, cmd: Commands) -> Result<i32> {
             }
         },
         Commands::Task { action } => dispatch_task(&paths, action).await,
+        Commands::Orchestrate { action } => orchestrate::dispatch_orchestrate(&paths, action).await,
+        Commands::Goal(args) => orchestrate::dispatch_goal(&paths, args).await,
         Commands::Status { report, bot } => {
             if let Some(state_str) = report {
                 let ctx = RequestContext::from_env(false);
@@ -1172,6 +1184,7 @@ async fn dispatch_worker(paths: &SwarmooPaths, action: WorkerAction) -> Result<i
         WorkerAction::List {
             project,
             task,
+            orchestration_run_id,
             status,
             limit,
         } => {
@@ -1183,6 +1196,7 @@ async fn dispatch_worker(paths: &SwarmooPaths, action: WorkerAction) -> Result<i
                 &IpcRequest::WorkerRunList {
                     project_id: normalize_all_filter(project.or(ctx.project_id)),
                     task_id: task,
+                    orchestration_run_id,
                     status: status_enum,
                     limit: Some(limit.unwrap_or(DEFAULT_LIST_LIMIT)),
                 },
@@ -1751,14 +1765,14 @@ fn parse_nit_finding(raw: &str) -> ReviewFinding {
     }
 }
 
-fn normalize_all_filter(project: Option<String>) -> Option<String> {
+pub(crate) fn normalize_all_filter(project: Option<String>) -> Option<String> {
     project.filter(|p| {
         let trimmed = p.trim();
         !trimmed.is_empty() && trimmed != "all" && trimmed != "*"
     })
 }
 
-async fn send_payload(paths: &SwarmooPaths, req: &IpcRequest) -> Result<i32> {
+pub(crate) async fn send_payload(paths: &SwarmooPaths, req: &IpcRequest) -> Result<i32> {
     let resp = IpcClient::request_or_spawn(paths, req).await?;
     if !resp.is_ok() {
         return print_response(&resp);
@@ -1771,7 +1785,7 @@ fn env_run_id() -> Option<String> {
     std::env::var("SWARMOO_RUN_ID").ok().filter(|s| !s.is_empty())
 }
 
-fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str, label: &str) -> Result<T> {
+pub(crate) fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str, label: &str) -> Result<T> {
     let quoted = serde_json::to_string(raw)?;
     serde_json::from_str(&quoted).with_context(|| format!("invalid {label}: `{raw}`"))
 }

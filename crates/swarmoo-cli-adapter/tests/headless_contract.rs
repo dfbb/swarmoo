@@ -47,6 +47,11 @@ fn mk_spec(
         hot_context_body: "# Role\nFollow TDD.".into(),
         prompt: "Implement slice".into(),
         resume_session_id: resume_session_id.map(str::to_owned),
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
+        handoff_id: None,
+        worker_token: None,
     }
 }
 
@@ -432,4 +437,240 @@ fn stream_json_normalizer_parses_claude_codex_agy_and_non_json_lines() {
         }]
     );
     assert!(parse_stream_json_line(EngineKind::Codex, "   ").is_empty());
+}
+
+#[test]
+fn worker_token_and_orchestration_env_stay_out_of_args_and_settings_and_forward_via_codex_env_vars() {
+    let dir = TempDir::new().unwrap();
+    let secret = "deadbeef0123456789abcdefdeadbeef0123456789abcdefdeadbeef01234567";
+
+    for engine in [EngineKind::ClaudeCode, EngineKind::Codex, EngineKind::Agy] {
+        let mut spec = mk_spec(
+            &dir,
+            engine,
+            WorkerRunRole::SpecAuditor,
+            SafetyMode::Tiered,
+            true,
+            None,
+            vec![],
+        );
+        spec.orchestration_run_id = Some("orch-42".into());
+        spec.milestone_id = Some("ms-2".into());
+        spec.generation = Some(3);
+        spec.handoff_id = Some("ho-9".into());
+        spec.worker_token = Some(secret.into());
+
+        let plan = build_worker_launch_plan(&spec).unwrap();
+        assert_eq!(env_val(&plan.env, "SWARMOO_ORCHESTRATION_ID"), Some("orch-42"));
+        assert_eq!(env_val(&plan.env, "SWARMOO_MILESTONE_ID"), Some("ms-2"));
+        assert_eq!(env_val(&plan.env, "SWARMOO_GENERATION"), Some("3"));
+        assert_eq!(env_val(&plan.env, "SWARMOO_HANDOFF_ID"), Some("ho-9"));
+        assert_eq!(env_val(&plan.env, "SWARMOO_WORKER_TOKEN"), Some(secret));
+
+        // Token value must NEVER appear in command args or any file under profile_dir / hot_context.
+        assert!(
+            plan.args.iter().all(|a| !a.contains(secret)),
+            "{engine:?} args leaked SWARMOO_WORKER_TOKEN: {:?}",
+            plan.args
+        );
+        let hot_body = fs::read_to_string(&spec.hot_context_path).unwrap();
+        assert!(!hot_body.contains(secret), "{engine:?} hot_context leaked token");
+        for entry in fs::read_dir(&plan.profile_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let body = fs::read_to_string(&path).unwrap();
+                assert!(
+                    !body.contains(secret),
+                    "{engine:?} profile file {} leaked token",
+                    path.display()
+                );
+            }
+        }
+
+        if engine == EngineKind::Codex {
+            assert!(
+                plan.args
+                    .windows(2)
+                    .any(|w| w == ["-c", "mcp_servers.swarmoo.env_vars=[\"SWARMOO_WORKER_TOKEN\"]"]),
+                "Codex must forward SWARMOO_WORKER_TOKEN by env-var name: {:?}",
+                plan.args
+            );
+            let joined = plan.args.join(" ");
+            assert!(joined.contains("SWARMOO_ORCHESTRATION_ID=\"orch-42\""));
+            assert!(joined.contains("SWARMOO_MILESTONE_ID=\"ms-2\""));
+            assert!(joined.contains("SWARMOO_GENERATION=\"3\""));
+            assert!(joined.contains("SWARMOO_HANDOFF_ID=\"ho-9\""));
+        }
+    }
+
+    // Absent/whitespace token must NOT emit env var or Codex env_vars passthrough.
+    let mut no_tok = mk_spec(
+        &dir,
+        EngineKind::Codex,
+        WorkerRunRole::Implementer,
+        SafetyMode::Tiered,
+        false,
+        None,
+        vec![],
+    );
+    no_tok.worker_token = Some("   ".into());
+    let no_tok_plan = build_worker_launch_plan(&no_tok).unwrap();
+    assert_eq!(env_val(&no_tok_plan.env, "SWARMOO_WORKER_TOKEN"), None);
+    assert!(
+        no_tok_plan
+            .args
+            .iter()
+            .all(|a| !a.contains("mcp_servers.swarmoo.env_vars")),
+        "Codex must not emit env_vars when worker_token is absent/blank: {:?}",
+        no_tok_plan.args
+    );
+}
+
+fn flag_csv<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].split(',').collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn read_only_worker_allowlists_drop_inbox_ack_scope_claude_tools_and_enable_agy_orchestrate() {
+    let dir = TempDir::new().unwrap();
+    let human_only = [
+        "mcp__swarmoo__inbox_ack",
+        "mcp__swarmoo__orchestration_start",
+        "mcp__swarmoo__orchestration_control",
+        "mcp__swarmoo__orchestration_pause",
+        "mcp__swarmoo__orchestration_resume",
+        "mcp__swarmoo__orchestration_cancel",
+        "mcp__swarmoo__orchestration_rotate",
+        "mcp__swarmoo__orchestration_approve_plan",
+        "mcp__swarmoo__orchestration_approve_ratchet",
+        "mcp__swarmoo__orchestration_adjudicate_finding",
+    ];
+    let common_orch = [
+        "mcp__swarmoo__orchestration_list",
+        "mcp__swarmoo__orchestration_status",
+        "mcp__swarmoo__orchestration_handoff_get",
+        "mcp__swarmoo__swarm_bus_read",
+    ];
+
+    let roles = [
+        WorkerRunRole::Planner,
+        WorkerRunRole::SpecAuditor,
+        WorkerRunRole::AdversarialAuditor,
+        WorkerRunRole::Challenger,
+        WorkerRunRole::HandoffDistiller,
+        WorkerRunRole::SpecialistReviewer,
+        WorkerRunRole::FinalReviewer,
+    ];
+    for role in roles {
+        let plan = build_worker_launch_plan(&mk_spec(
+            &dir,
+            EngineKind::ClaudeCode,
+            role,
+            SafetyMode::Tiered,
+            true,
+            None,
+            vec![],
+        ))
+        .unwrap();
+        let allowed = flag_csv(&plan.args, "--allowedTools");
+        let disallowed = flag_csv(&plan.args, "--disallowedTools");
+        for t in human_only {
+            assert!(!allowed.contains(&t), "{role:?} must not allow {t}");
+            assert!(disallowed.contains(&t), "{role:?} must explicitly disallow {t}");
+        }
+        for t in common_orch {
+            assert!(allowed.contains(&t), "{role:?} must allow {t}");
+        }
+        match role {
+            WorkerRunRole::Planner => {
+                assert!(allowed.contains(&"mcp__swarmoo__orchestration_propose_plan"));
+                assert!(disallowed.contains(&"mcp__swarmoo__orchestration_audit_submit"));
+                assert!(disallowed.contains(&"mcp__swarmoo__swarm_bus_post"));
+                assert!(disallowed.contains(&"mcp__swarmoo__swarm_bus_ack"));
+            }
+            WorkerRunRole::SpecAuditor
+            | WorkerRunRole::AdversarialAuditor
+            | WorkerRunRole::Challenger => {
+                assert!(allowed.contains(&"mcp__swarmoo__orchestration_audit_submit"));
+                assert!(allowed.contains(&"mcp__swarmoo__swarm_bus_post"));
+                assert!(disallowed.contains(&"mcp__swarmoo__orchestration_propose_plan"));
+                assert!(disallowed.contains(&"mcp__swarmoo__swarm_bus_ack"));
+            }
+            WorkerRunRole::HandoffDistiller => {
+                assert!(disallowed.contains(&"mcp__swarmoo__orchestration_propose_plan"));
+                assert!(disallowed.contains(&"mcp__swarmoo__orchestration_audit_submit"));
+                assert!(disallowed.contains(&"mcp__swarmoo__swarm_bus_post"));
+                assert!(disallowed.contains(&"mcp__swarmoo__swarm_bus_ack"));
+            }
+            WorkerRunRole::SpecialistReviewer | WorkerRunRole::FinalReviewer => {
+                assert!(allowed.contains(&"mcp__swarmoo__swarm_bus_post"));
+                assert!(disallowed.contains(&"mcp__swarmoo__orchestration_propose_plan"));
+                assert!(disallowed.contains(&"mcp__swarmoo__orchestration_audit_submit"));
+                assert!(disallowed.contains(&"mcp__swarmoo__swarm_bus_ack"));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Headless read-only AGY settings + cli_hint
+    let mut agy_spec = mk_spec(
+        &dir,
+        EngineKind::Agy,
+        WorkerRunRole::SpecAuditor,
+        SafetyMode::Yolo,
+        true,
+        None,
+        vec![],
+    );
+    agy_spec.orchestration_run_id = Some("orch-99".into());
+    let agy_plan = build_worker_launch_plan(&agy_spec).unwrap();
+    let settings = fs::read_to_string(agy_plan.profile_dir.join("agy_settings.json")).unwrap();
+    assert!(!settings.contains("inbox ack"), "RO AGY must drop inbox ack: {settings}");
+    for sub in [
+        "orchestrate list",
+        "orchestrate show",
+        "orchestrate handoff",
+        "orchestrate propose-plan",
+        "orchestrate audit",
+        "orchestrate bus post",
+        "orchestrate bus read",
+        "orchestrate bus ack",
+    ] {
+        assert!(
+            settings.contains(&format!("command(swarmoo {sub})")),
+            "missing swarmoo {sub} in {settings}"
+        );
+        assert!(
+            settings.contains(&format!("command(/opt/swarmoo/bin/swarmoo {sub})")),
+            "missing absolute {sub} in {settings}"
+        );
+    }
+    for forbidden in [
+        "orchestrate start",
+        "orchestrate pause",
+        "orchestrate resume",
+        "orchestrate cancel",
+        "orchestrate rotate",
+        "orchestrate approve-plan",
+        "orchestrate approve-ratchet",
+        "orchestrate adjudicate",
+        "command(swarmoo goal",
+    ] {
+        assert!(!settings.contains(forbidden), "RO AGY must forbid {forbidden}: {settings}");
+    }
+    let prompt = agy_plan.args.last().unwrap();
+    for hint in [
+        "swarmoo orchestrate list",
+        "swarmoo orchestrate show orch-99",
+        "swarmoo orchestrate handoff orch-99",
+        "swarmoo orchestrate propose-plan orch-99",
+        "swarmoo orchestrate audit orch-99",
+        "swarmoo orchestrate bus post",
+    ] {
+        assert!(prompt.contains(hint), "AGY RO cli_hint missing {hint}: {prompt}");
+    }
+    assert!(!prompt.contains("inbox ack"), "AGY RO cli_hint must not suggest inbox ack");
 }

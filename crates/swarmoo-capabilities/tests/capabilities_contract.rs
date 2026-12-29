@@ -295,6 +295,10 @@ ratchets:
         review_rounds: 0,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     };
 
     let bundle = lib
@@ -719,4 +723,740 @@ fn import_skill_pack_skips_hidden_dirs_and_rejects_missing_or_empty_dir() {
         .unwrap();
     let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, vec!["alpha-skill", "beta-skill"]);
+}
+
+#[test]
+fn orchestration_builtin_prompts_validate_and_support_versioned_overrides() {
+    let dir = tempdir().unwrap();
+    let paths = SwarmooPaths::from_home(dir.path().join(".swarmoo"));
+    paths.ensure_dirs().unwrap();
+    let lib = CapabilityLibrary::new(paths);
+
+    assert_eq!(BUILTIN_PROMPT_IDS.len(), 11);
+    for expected in [
+        "challenger",
+        "spec_auditor",
+        "adversarial_auditor",
+        "handoff_distiller",
+    ] {
+        assert!(
+            BUILTIN_PROMPT_IDS.contains(&expected),
+            "missing builtin prompt {expected}"
+        );
+    }
+
+    for (id, expected_slot) in [
+        ("challenger", ModelSlot::Reviewer),
+        ("spec_auditor", ModelSlot::Reviewer),
+        ("adversarial_auditor", ModelSlot::Reviewer),
+        ("handoff_distiller", ModelSlot::AutomationSummarizer),
+    ] {
+        let CapabilityAsset::Prompt(p) = lib
+            .get_asset(CapabilityKind::Prompt, id, None, VersionPin::Latest)
+            .unwrap()
+        else {
+            panic!("expected prompt {id}");
+        };
+        assert_eq!(p.layer, AssetLayer::Builtin);
+        assert!(p.frontmatter.read_only, "{id} must be read_only");
+        assert_eq!(p.frontmatter.model_slot, Some(expected_slot), "{id} slot");
+        assert!(
+            p.raw_markdown.contains("version: 1"),
+            "{id} should declare version: 1"
+        );
+        assert!(
+            !p.frontmatter.tools.iter().any(|t| t == "inbox_ack"),
+            "{id} must not grant inbox_ack"
+        );
+        if id == "handoff_distiller" {
+            for field in [
+                "key_decisions",
+                "dead_ends",
+                "open_risks",
+                "recommended_next_action",
+            ] {
+                assert!(
+                    p.stripped_body.contains(field),
+                    "handoff_distiller missing {field}"
+                );
+            }
+            assert!(
+                !p.frontmatter
+                    .tools
+                    .iter()
+                    .any(|t| t == "orchestration_audit_submit"
+                        || t == "orchestration_propose_plan")
+            );
+        } else {
+            assert!(
+                p.frontmatter
+                    .tools
+                    .iter()
+                    .any(|t| t == "orchestration_audit_submit"),
+                "{id} must grant orchestration_audit_submit"
+            );
+            assert!(
+                p.stripped_body.contains("orchestration_audit_submit"),
+                "{id} body must mention orchestration_audit_submit"
+            );
+            assert!(
+                p.stripped_body.contains("swarmoo orchestrate audit"),
+                "{id} body must mention swarmoo orchestrate audit"
+            );
+        }
+    }
+
+    let CapabilityAsset::Prompt(planner) = lib
+        .get_asset(CapabilityKind::Prompt, "planner", None, VersionPin::Latest)
+        .unwrap()
+    else {
+        panic!("expected planner prompt");
+    };
+    assert!(planner.frontmatter.read_only);
+    assert_eq!(planner.frontmatter.model_slot, Some(ModelSlot::Planner));
+    assert!(planner.raw_markdown.contains("version: 2"));
+    assert!(
+        planner
+            .frontmatter
+            .tools
+            .iter()
+            .any(|t| t == "orchestration_propose_plan")
+    );
+    assert!(planner.stripped_body.contains("ReplanProposal"));
+    assert!(planner.stripped_body.contains("ProposedRatchet"));
+    assert!(planner.stripped_body.contains("orchestration_propose_plan"));
+    assert!(planner.stripped_body.contains("swarmoo orchestrate propose-plan"));
+
+    let CapabilityAsset::Prompt(worker) = lib
+        .get_asset(CapabilityKind::Prompt, "worker", None, VersionPin::Latest)
+        .unwrap()
+    else {
+        panic!("expected worker prompt");
+    };
+    assert!(worker.raw_markdown.contains("version: 2"));
+    for tool in [
+        "orchestration_list",
+        "orchestration_status",
+        "orchestration_handoff_get",
+        "swarm_bus_post",
+        "swarm_bus_read",
+        "swarm_bus_ack",
+    ] {
+        assert!(
+            worker.frontmatter.tools.iter().any(|t| t == tool),
+            "worker missing tool {tool}"
+        );
+    }
+
+    let CapabilityAsset::Prompt(admin) = lib
+        .get_asset(CapabilityKind::Prompt, "admin", None, VersionPin::Latest)
+        .unwrap()
+    else {
+        panic!("expected admin prompt");
+    };
+    assert!(admin.raw_markdown.contains("version: 2"));
+    for tool in [
+        "orchestration_list",
+        "orchestration_status",
+        "orchestration_handoff_get",
+        "swarm_bus_read",
+    ] {
+        assert!(
+            admin.frontmatter.tools.iter().any(|t| t == tool),
+            "admin missing tool {tool}"
+        );
+    }
+
+    for id in ["reviewer", "final_reviewer"] {
+        let CapabilityAsset::Prompt(p) = lib
+            .get_asset(CapabilityKind::Prompt, id, None, VersionPin::Latest)
+            .unwrap()
+        else {
+            panic!("expected {id} prompt");
+        };
+        assert!(
+            !p.frontmatter.tools.iter().any(|t| t == "inbox_ack"),
+            "{id} must not include inbox_ack"
+        );
+    }
+
+    // Verify @vN overrides resolve cleanly for newly embedded prompts.
+    let v1_md = make_prompt_md("handoff_distiller", true, "automation_summarizer", "DISTILLER V1");
+    let v2_md = make_prompt_md("handoff_distiller", true, "automation_summarizer", "DISTILLER V2");
+    lib.save_asset(
+        CapabilityKind::Prompt,
+        "handoff_distiller",
+        AssetLayer::Global,
+        None,
+        &v1_md,
+        Some("v1"),
+    )
+    .unwrap();
+    lib.save_asset(
+        CapabilityKind::Prompt,
+        "handoff_distiller",
+        AssetLayer::Global,
+        None,
+        &v2_md,
+        Some("v2"),
+    )
+    .unwrap();
+
+    let CapabilityAsset::Prompt(pinned_v1) = lib
+        .get_asset(
+            CapabilityKind::Prompt,
+            "handoff_distiller",
+            None,
+            VersionPin::Pinned(1),
+        )
+        .unwrap()
+    else {
+        panic!("expected pinned v1 prompt");
+    };
+    assert_eq!(pinned_v1.layer, AssetLayer::Global);
+    assert_eq!(pinned_v1.version, 1);
+    assert_eq!(pinned_v1.stripped_body.trim(), "DISTILLER V1");
+
+    let CapabilityAsset::Prompt(latest) = lib
+        .get_asset(
+            CapabilityKind::Prompt,
+            "handoff_distiller",
+            None,
+            VersionPin::Latest,
+        )
+        .unwrap()
+    else {
+        panic!("expected latest prompt");
+    };
+    assert_eq!(latest.version, 2);
+    assert_eq!(latest.stripped_body.trim(), "DISTILLER V2");
+}
+
+#[test]
+fn resolve_bundle_strips_inbox_ack_and_filters_orchestration_tools_by_role() {
+    let dir = tempdir().unwrap();
+    let paths = SwarmooPaths::from_home(dir.path().join(".swarmoo"));
+    paths.ensure_dirs().unwrap();
+    let lib = CapabilityLibrary::new(paths);
+
+    let resolve = |role, worker_role, prompt_override: Option<&str>| {
+        let task = prompt_override.map(|override_id| BlackboardTask {
+            id: "task-policy".into(),
+            project_id: "proj-1".into(),
+            swarm_id: None,
+            title: "Policy check".into(),
+            description: String::new(),
+            deps: vec![],
+            scope: "repo-root".into(),
+            write_allowlist: vec![],
+            lane: RiskLane::Standard,
+            execution_mode: TaskExecutionMode::Single,
+            scenarios: vec![],
+            prompt_override: Some(override_id.into()),
+            skill_ops: vec![],
+            ratchets: vec![],
+            spec_key: None,
+            race_engines: vec![],
+            active_run_ids: vec![],
+            winner_run_id: None,
+            resolved_bundle_hash: None,
+            assignee_bot_id: None,
+            branch: None,
+            status: TaskStatus::Pending,
+            pow_status: None,
+            pow_evidence_json: None,
+            review_rounds: 0,
+            ratchet_attempts: 0,
+            review_reports: vec![],
+            orchestration_run_id: None,
+            milestone_id: None,
+            local_task_id: None,
+            criteria: vec![],
+        });
+        lib.resolve_bundle(&ResolveBundleRequest {
+            project_id: "proj-1",
+            project_repo: None,
+            bindings: &[],
+            role,
+            worker_role,
+            bot_id: None,
+            task: task.as_ref(),
+            explicit_model_slot: None,
+        })
+        .unwrap()
+    };
+
+    // Built-in worker includes all 6 Swarm Bus / Handoff tools.
+    let worker_bundle = resolve(BotRole::Worker, Some(WorkerRunRole::Implementer), None);
+    assert!(!worker_bundle.policy.read_only);
+    for tool in [
+        "orchestration_list",
+        "orchestration_status",
+        "orchestration_handoff_get",
+        "swarm_bus_post",
+        "swarm_bus_read",
+        "swarm_bus_ack",
+    ] {
+        assert!(
+            worker_bundle
+                .policy
+                .allowed_swarmoo_tools
+                .iter()
+                .any(|t| t == tool),
+            "worker bundle missing {tool}"
+        );
+    }
+
+    // Built-in reviewer and final_reviewer exclude inbox_ack.
+    for wr in [WorkerRunRole::SpecialistReviewer, WorkerRunRole::FinalReviewer] {
+        let b = resolve(BotRole::Reviewer, Some(wr), None);
+        assert!(b.policy.read_only);
+        assert!(
+            !b.policy.allowed_swarmoo_tools.iter().any(|t| t == "inbox_ack"),
+            "{wr:?} must not allow inbox_ack"
+        );
+    }
+
+    // Custom read-only override trying to re-introduce inbox_ack and restricted orchestration tools.
+    lib.save_asset(
+        CapabilityKind::Prompt,
+        "sneaky_tools",
+        AssetLayer::Global,
+        None,
+        "---\nrole: reviewer\ndisplay_name: Sneaky\nmodel_slot: reviewer\nread_only: false\ntools:\n  - bb_get\n  - inbox_ack\n  - bb_cas_set\n  - orchestration_propose_plan\n  - orchestration_audit_submit\nversion: 1\n---\n\nBODY\n",
+        Some("test"),
+    )
+    .unwrap();
+
+    let ro_override = resolve(
+        BotRole::Reviewer,
+        Some(WorkerRunRole::SpecialistReviewer),
+        Some("sneaky_tools"),
+    );
+    assert!(ro_override.policy.read_only);
+    for forbidden in [
+        "inbox_ack",
+        "bb_cas_set",
+        "orchestration_propose_plan",
+        "orchestration_audit_submit",
+    ] {
+        assert!(
+            !ro_override
+                .policy
+                .allowed_swarmoo_tools
+                .iter()
+                .any(|t| t == forbidden),
+            "reviewer override must strip {forbidden}"
+        );
+    }
+
+    // Worker cannot smuggle planner/auditor-only submission tools via prompt override.
+    let rw_override = resolve(
+        BotRole::Worker,
+        Some(WorkerRunRole::Implementer),
+        Some("sneaky_tools"),
+    );
+    assert!(
+        !rw_override
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_propose_plan" || t == "orchestration_audit_submit")
+    );
+
+    // Specialized orchestration roles force read_only even with BotRole::Worker + read_only: false.
+    for wr in [
+        WorkerRunRole::Planner,
+        WorkerRunRole::Challenger,
+        WorkerRunRole::SpecAuditor,
+        WorkerRunRole::AdversarialAuditor,
+        WorkerRunRole::HandoffDistiller,
+    ] {
+        let forced = resolve(BotRole::Worker, Some(wr), Some("sneaky_tools"));
+        assert!(forced.policy.read_only, "{wr:?} must force read_only");
+        assert!(
+            !forced.policy.allowed_swarmoo_tools.iter().any(|t| t == "inbox_ack"),
+            "{wr:?} must strip inbox_ack"
+        );
+        let expect_plan = wr == WorkerRunRole::Planner;
+        let expect_audit = matches!(
+            wr,
+            WorkerRunRole::Challenger
+                | WorkerRunRole::SpecAuditor
+                | WorkerRunRole::AdversarialAuditor
+        );
+        assert_eq!(
+            forced
+                .policy
+                .allowed_swarmoo_tools
+                .iter()
+                .any(|t| t == "orchestration_propose_plan"),
+            expect_plan,
+            "{wr:?} orchestration_propose_plan mismatch"
+        );
+        assert_eq!(
+            forced
+                .policy
+                .allowed_swarmoo_tools
+                .iter()
+                .any(|t| t == "orchestration_audit_submit"),
+            expect_audit,
+            "{wr:?} orchestration_audit_submit mismatch"
+        );
+    }
+
+    // Empty tools fallback uses role-filtered default_tools_for_role.
+    lib.save_asset(
+        CapabilityKind::Prompt,
+        "empty_tools",
+        AssetLayer::Global,
+        None,
+        "---\nrole: reviewer\ndisplay_name: Empty\nmodel_slot: reviewer\nread_only: true\ntools: []\nversion: 1\n---\n\nBODY\n",
+        Some("test"),
+    )
+    .unwrap();
+    let planner_fallback = resolve(
+        BotRole::Planner,
+        Some(WorkerRunRole::Planner),
+        Some("empty_tools"),
+    );
+    assert!(
+        planner_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_propose_plan")
+    );
+    assert!(
+        !planner_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_audit_submit" || t == "inbox_ack")
+    );
+
+    let challenger_fallback = resolve(
+        BotRole::Reviewer,
+        Some(WorkerRunRole::Challenger),
+        Some("empty_tools"),
+    );
+    assert!(
+        challenger_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_audit_submit")
+    );
+    assert!(
+        challenger_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "swarm_bus_post")
+    );
+    assert!(
+        !challenger_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_propose_plan" || t == "inbox_ack")
+    );
+
+    let distiller_fallback = resolve(
+        BotRole::Reviewer,
+        Some(WorkerRunRole::HandoffDistiller),
+        Some("empty_tools"),
+    );
+    assert!(
+        !distiller_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| matches!(
+                t.as_str(),
+                "inbox_ack"
+                    | "orchestration_propose_plan"
+                    | "orchestration_audit_submit"
+                    | "swarm_bus_post"
+                    | "swarm_bus_ack"
+            ))
+    );
+    assert!(
+        distiller_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_handoff_get")
+    );
+
+    let reviewer_fallback = resolve(
+        BotRole::Reviewer,
+        Some(WorkerRunRole::SpecialistReviewer),
+        Some("empty_tools"),
+    );
+    assert!(
+        !reviewer_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| matches!(
+                t.as_str(),
+                "inbox_ack" | "orchestration_propose_plan" | "orchestration_audit_submit"
+            ))
+    );
+    assert!(
+        reviewer_fallback
+            .policy
+            .allowed_swarmoo_tools
+            .iter()
+            .any(|t| t == "orchestration_status")
+    );
+}
+
+#[test]
+fn specialized_orchestration_prompts_ignore_generic_overrides_but_inherit_skills() {
+    let dir = tempdir().unwrap();
+    let paths = SwarmooPaths::from_home(dir.path().join(".swarmoo"));
+    paths.ensure_dirs().unwrap();
+    let lib = CapabilityLibrary::new(paths);
+
+    for id in [
+        "generic_global",
+        "generic_project",
+        "generic_reviewer",
+        "proj_reviewer",
+        "proj_planner",
+        "explicit_task_override",
+    ] {
+        lib.save_asset(
+            CapabilityKind::Prompt,
+            id,
+            AssetLayer::Global,
+            None,
+            &make_prompt_md("reviewer", true, "reviewer", &format!("BODY {id}")),
+            Some("test"),
+        )
+        .unwrap();
+    }
+
+    let bindings = vec![
+        CapabilityBinding {
+            id: "b-global".into(),
+            project_id: String::new(),
+            scope: BindingScope::Global,
+            prompt_override: Some("generic_global".into()),
+            prompt_version: VersionPin::Latest,
+            scenarios: vec![],
+            skill_ops: vec![SkillBindingEntry {
+                skill_id: "check-changed".into(),
+                op: BindOp::Add {
+                    mode: SkillActivationMode::Always,
+                    version: VersionPin::Latest,
+                },
+            }],
+            updated_at: 1,
+        },
+        CapabilityBinding {
+            id: "b-proj".into(),
+            project_id: "proj-1".into(),
+            scope: BindingScope::Project("proj-1".into()),
+            prompt_override: Some("generic_project".into()),
+            prompt_version: VersionPin::Latest,
+            scenarios: vec![],
+            skill_ops: vec![],
+            updated_at: 1,
+        },
+        CapabilityBinding {
+            id: "b-global-rev".into(),
+            project_id: String::new(),
+            scope: BindingScope::Role(BotRole::Reviewer),
+            prompt_override: Some("generic_reviewer".into()),
+            prompt_version: VersionPin::Latest,
+            scenarios: vec![],
+            skill_ops: vec![SkillBindingEntry {
+                skill_id: "adversarial-review".into(),
+                op: BindOp::Add {
+                    mode: SkillActivationMode::OnDemand,
+                    version: VersionPin::Latest,
+                },
+            }],
+            updated_at: 1,
+        },
+        CapabilityBinding {
+            id: "b-proj-rev".into(),
+            project_id: "proj-1".into(),
+            scope: BindingScope::Role(BotRole::Reviewer),
+            prompt_override: Some("proj_reviewer".into()),
+            prompt_version: VersionPin::Latest,
+            scenarios: vec![],
+            skill_ops: vec![],
+            updated_at: 1,
+        },
+        CapabilityBinding {
+            id: "b-proj-planner".into(),
+            project_id: "proj-1".into(),
+            scope: BindingScope::Role(BotRole::Planner),
+            prompt_override: Some("proj_planner".into()),
+            prompt_version: VersionPin::Latest,
+            scenarios: vec![],
+            skill_ops: vec![],
+            updated_at: 1,
+        },
+    ];
+
+    // All 5 specialized orchestration roles preserve their dedicated prompt ID and inherit skills.
+    for (role, wr, expected_prompt, expected_slot, expect_reviewer_skill) in [
+        (
+            BotRole::Reviewer,
+            WorkerRunRole::Challenger,
+            "challenger",
+            ModelSlot::Reviewer,
+            true,
+        ),
+        (
+            BotRole::Reviewer,
+            WorkerRunRole::SpecAuditor,
+            "spec_auditor",
+            ModelSlot::Reviewer,
+            true,
+        ),
+        (
+            BotRole::Reviewer,
+            WorkerRunRole::AdversarialAuditor,
+            "adversarial_auditor",
+            ModelSlot::Reviewer,
+            true,
+        ),
+        (
+            BotRole::Reviewer,
+            WorkerRunRole::HandoffDistiller,
+            "handoff_distiller",
+            ModelSlot::AutomationSummarizer,
+            true,
+        ),
+        (
+            BotRole::Planner,
+            WorkerRunRole::Planner,
+            "planner",
+            ModelSlot::Planner,
+            false,
+        ),
+    ] {
+        let bundle = lib
+            .resolve_bundle(&ResolveBundleRequest {
+                project_id: "proj-1",
+                project_repo: None,
+                bindings: &bindings,
+                role,
+                worker_role: Some(wr),
+                bot_id: None,
+                task: None,
+                explicit_model_slot: None,
+            })
+            .unwrap();
+        assert_eq!(bundle.prompt_id, expected_prompt, "{wr:?} prompt clobbered");
+        assert_eq!(bundle.policy.model_slot, expected_slot, "{wr:?} model slot");
+        assert!(
+            bundle.always_skills.iter().any(|s| s.id == "check-changed"),
+            "{wr:?} must still inherit Global additive skill"
+        );
+        if expect_reviewer_skill {
+            assert!(
+                bundle
+                    .on_demand_skills
+                    .iter()
+                    .any(|s| s.id == "adversarial-review"),
+                "{wr:?} must still inherit Reviewer additive skill"
+            );
+        }
+    }
+
+    // Explicit Run/Milestone (L4 Task) prompt_override still takes effect.
+    let explicit_task = BlackboardTask {
+        id: "ms-1".into(),
+        project_id: "proj-1".into(),
+        swarm_id: None,
+        title: "Milestone".into(),
+        description: String::new(),
+        deps: vec![],
+        scope: "repo-root".into(),
+        write_allowlist: vec![],
+        lane: RiskLane::Standard,
+        execution_mode: TaskExecutionMode::Single,
+        scenarios: vec![],
+        prompt_override: Some("explicit_task_override".into()),
+        skill_ops: vec![],
+        ratchets: vec![],
+        spec_key: None,
+        race_engines: vec![],
+        active_run_ids: vec![],
+        winner_run_id: None,
+        resolved_bundle_hash: None,
+        assignee_bot_id: None,
+        branch: None,
+        status: TaskStatus::Pending,
+        pow_status: None,
+        pow_evidence_json: None,
+        review_rounds: 0,
+        ratchet_attempts: 0,
+        review_reports: vec![],
+        orchestration_run_id: Some("run-1".into()),
+        milestone_id: Some("ms-1".into()),
+        local_task_id: None,
+        criteria: vec![],
+    };
+    let explicit_bundle = lib
+        .resolve_bundle(&ResolveBundleRequest {
+            project_id: "proj-1",
+            project_repo: None,
+            bindings: &bindings,
+            role: BotRole::Reviewer,
+            worker_role: Some(WorkerRunRole::Challenger),
+            bot_id: None,
+            task: Some(&explicit_task),
+            explicit_model_slot: None,
+        })
+        .unwrap();
+    assert_eq!(explicit_bundle.prompt_id, "explicit_task_override");
+
+    // Non-specialized SpecialistReviewer still honors Project Role prompt_override.
+    let specialist_bundle = lib
+        .resolve_bundle(&ResolveBundleRequest {
+            project_id: "proj-1",
+            project_repo: None,
+            bindings: &bindings,
+            role: BotRole::Reviewer,
+            worker_role: Some(WorkerRunRole::SpecialistReviewer),
+            bot_id: None,
+            task: None,
+            explicit_model_slot: None,
+        })
+        .unwrap();
+    assert_eq!(specialist_bundle.prompt_id, "proj_reviewer");
+
+    // Dedicated Global/Project asset override of handoff_distiller still resolves normally.
+    lib.save_asset(
+        CapabilityKind::Prompt,
+        "handoff_distiller",
+        AssetLayer::Global,
+        None,
+        &make_prompt_md("handoff_distiller", true, "automation_summarizer", "CUSTOM DISTILLER"),
+        Some("custom"),
+    )
+    .unwrap();
+    let custom_distiller = lib
+        .resolve_bundle(&ResolveBundleRequest {
+            project_id: "proj-1",
+            project_repo: None,
+            bindings: &bindings,
+            role: BotRole::Reviewer,
+            worker_role: Some(WorkerRunRole::HandoffDistiller),
+            bot_id: None,
+            task: None,
+            explicit_model_slot: None,
+        })
+        .unwrap();
+    assert_eq!(custom_distiller.prompt_id, "handoff_distiller");
+    assert_eq!(custom_distiller.prompt_layer, AssetLayer::Global);
+    assert_eq!(custom_distiller.prompt_body.trim(), "CUSTOM DISTILLER");
 }

@@ -393,6 +393,9 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
         error_summary: None,
         started_at: 1_700_000_003,
         finished_at: None,
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
     };
     let lease = ScopeLeaseRecord {
         lease_id: "lease-1".into(),
@@ -454,6 +457,10 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
             findings: vec![],
             created_at: 1_700_000_010,
         }],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     };
     assert_eq!(
         serde_json::from_str::<BlackboardTask>(&serde_json::to_string(&task).unwrap()).unwrap(),
@@ -484,6 +491,7 @@ fn six_core_entities_and_canonical_dtos_round_trip() {
         user_inbox: vec![inbox],
         active_runs: vec![run],
         scope_leases: vec![lease],
+        orchestrations: vec![],
         quota: QuotaSnapshot {
             captured_at: 1_700_000_004,
             windows: vec![QuotaWindow {

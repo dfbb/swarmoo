@@ -38,6 +38,7 @@ fn make_snapshot(bots: Vec<Bot>) -> WorkspaceSnapshot {
         user_inbox: vec![],
         active_runs: vec![],
         scope_leases: vec![],
+        orchestrations: vec![],
         quota: QuotaSnapshot::default(),
         ledger: LedgerSummary::default(),
         remote: RemoteStatus::default(),
@@ -470,6 +471,9 @@ fn worker_run_tabs_attach_read_only_and_render_projected_output() {
         error_summary: None,
         started_at: 1,
         finished_at: None,
+        orchestration_run_id: None,
+        milestone_id: None,
+        generation: None,
     };
     let mut snapshot = make_snapshot(vec![make_bot("b1", "Admin", BotState::Idle)]);
     snapshot.active_runs = vec![run.clone()];
@@ -559,4 +563,196 @@ fn worker_run_tabs_attach_read_only_and_render_projected_output() {
     assert!(body.contains("[session] sid-1"), "expected session line: {body}");
     assert!(body.contains("[done] checks ok"), "expected worker output delta: {body}");
     assert!(footer.contains("[RO]"), "expected [RO] footer badge: {footer}");
+}
+
+#[test]
+fn orchestration_tab_is_read_only_cycles_and_renders_live_audits_bus_and_worker_tail() {
+    use swarmoo_core::{
+        AuditLayer, LandingStatus, MilestoneExecutionMode, MilestoneRecord, MilestoneStatus,
+        OrchestrationRunStatus, OrchestrationRunSummary, OrchestrationStrategy, SwarmBusKind,
+        SwarmBusMessage,
+    };
+
+    let width = 120u16;
+    let height = 18u16;
+    let orch = OrchestrationRunSummary {
+        id: "orch-abcdef123456".into(),
+        project_id: "proj-1".into(),
+        strategy: OrchestrationStrategy::Teamwork,
+        entry_alias: Some("goal".into()),
+        objective: "Ship TUI orchestration panel".into(),
+        status: OrchestrationRunStatus::Running,
+        paused_from_status: None,
+        pause_reason: None,
+        stop_reason: None,
+        branch: Some("swarmoo/orch/orch-abcdef123456".into()),
+        landing_status: Some(LandingStatus::KeepBranch {
+            branch: Some("swarmoo/orch/orch-abcdef123456".into()),
+        }),
+        current_round: 1,
+        current_generation: 2,
+        milestones_completed: 1,
+        milestones_total: 2,
+        total_input_tokens: 100,
+        total_output_tokens: 50,
+        created_at: 1,
+        updated_at: 2,
+        finished_at: None,
+    };
+    let orch_worker = WorkerRunRecord {
+        id: "wr-orch-99".into(),
+        project_id: "proj-1".into(),
+        task_id: "task-o1".into(),
+        parent_run_id: None,
+        attempt: 1,
+        role: WorkerRunRole::Implementer,
+        engine: EngineKind::Codex,
+        model: None,
+        effort: None,
+        cli_session_id: None,
+        worktree_path: "/tmp/wt".into(),
+        branch: Some("swarmoo/orch/orch-abcdef123456".into()),
+        bundle_hash: "c".repeat(64),
+        read_only: false,
+        status: WorkerRunStatus::Running,
+        exit_code: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        fallback_warning: None,
+        error_summary: None,
+        started_at: 1,
+        finished_at: None,
+        orchestration_run_id: Some("orch-abcdef123456".into()),
+        milestone_id: Some("ms-2".into()),
+        generation: Some(2),
+    };
+    let mut snapshot = make_snapshot(vec![make_bot("b1", "Admin", BotState::Idle)]);
+    snapshot.active_runs = vec![orch_worker];
+    snapshot.orchestrations = vec![orch.clone()];
+
+    let mut app = TuiApp::new(width, height, Locale::En);
+    let _ = app.apply_snapshot(&snapshot);
+
+    // Alt+Right: Bot -> WorkerRun -> Orchestration
+    let _ = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(app.active_run_id(), Some("wr-orch-99"));
+
+    let reqs = app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(app.active_bot_id(), None);
+    assert_eq!(app.active_run_id(), None);
+    assert_eq!(app.active_orchestration_id(), Some("orch-abcdef123456"));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::OrchestrationGet { run_id } if run_id == "orch-abcdef123456"
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        IpcRequest::SwarmBusRead { run_id, .. } if run_id == "orch-abcdef123456"
+    )));
+
+    // Strictly read-only: typing, Ctrl+C, Paste, and Resize are ignored.
+    assert!(app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))).is_empty());
+    assert!(app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))).is_empty());
+    assert!(app.handle_event(Event::Paste("echo pwned".into())).is_empty());
+    assert!(app.handle_event(Event::Resize(100, 30)).is_empty());
+    assert!(!app.should_quit());
+
+    // Live events populate status, milestones, generation, audits, Swarm Bus, and linked worker tail.
+    let mut paused = orch;
+    paused.status = OrchestrationRunStatus::Paused;
+    paused.paused_from_status = Some(OrchestrationRunStatus::Auditing);
+    app.apply_event(IpcEvent::OrchestrationUpdated(paused));
+    app.apply_event(IpcEvent::OrchestrationGenerationRotated {
+        run_id: "orch-abcdef123456".into(),
+        generation: 3,
+        reason: "token_ratio".into(),
+        handoff_id: "hf-3".into(),
+    });
+    app.apply_event(IpcEvent::OrchestrationMilestoneUpdated {
+        run_id: "orch-abcdef123456".into(),
+        milestone: MilestoneRecord {
+            run_id: "orch-abcdef123456".into(),
+            id: "ms-1".into(),
+            seq_order: 1,
+            title: "Core wiring".into(),
+            description: String::new(),
+            deps: vec![],
+            execution_mode: MilestoneExecutionMode::SingleWorker,
+            scope: "repo-root".into(),
+            write_allowlist: vec![],
+            protected_paths: vec![],
+            allow_test_modification: false,
+            required_audit_layers: vec![AuditLayer::DeterministicRatchet, AuditLayer::SpecConformance],
+            criteria: vec![],
+            ratchet_ids: vec![],
+            status: MilestoneStatus::Completed,
+            audit_attempts: 1,
+            audit_base_commit_sha: None,
+            checkpoint_commit_sha: Some("abc1234567".into()),
+            worktree_path: None,
+            updated_at: 3,
+        },
+    });
+    app.apply_event(IpcEvent::OrchestrationAuditRecorded {
+        run_id: "orch-abcdef123456".into(),
+        milestone_scope: "ms-1".into(),
+        layer: AuditLayer::DeterministicRatchet,
+        attempt: 1,
+        approved: true,
+    });
+    app.apply_event(IpcEvent::OrchestrationAuditRecorded {
+        run_id: "orch-abcdef123456".into(),
+        milestone_scope: "ms-1".into(),
+        layer: AuditLayer::SpecConformance,
+        attempt: 1,
+        approved: false,
+    });
+    app.apply_event(IpcEvent::SwarmBusMessageAdded(SwarmBusMessage {
+        run_id: "orch-abcdef123456".into(),
+        seq: 1,
+        channel: "general".into(),
+        sender_id: "worker-1".into(),
+        kind: SwarmBusKind::Progress,
+        content: "Running checks".into(),
+        mentions: vec![],
+        reply_to_seq: None,
+        requires_ack: false,
+        acked_by: vec![],
+        created_at: 4,
+    }));
+    app.apply_event(IpcEvent::WorkerOutput {
+        run_id: "wr-orch-99".into(),
+        task_id: "task-o1".into(),
+        seq: 1,
+        data: b"tail-line-from-worker\r\n".to_vec(),
+    });
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = RatatuiTerminal::new(backend).expect("test terminal");
+    terminal.draw(|f| app.render(f)).expect("draw orch panel");
+
+    let all_rows: String = (0..height)
+        .map(|y| row_text(terminal.backend(), y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_rows.contains("O:orch-abc"), "expected orchestration tab label: {all_rows}");
+    assert!(all_rows.contains("Goal"), "expected Goal alias badge: {all_rows}");
+    assert!(all_rows.contains("Paused"), "expected Paused status: {all_rows}");
+    assert!(all_rows.contains("Gen #3"), "expected rotated Gen #3: {all_rows}");
+    assert!(all_rows.contains("L1:OK"), "expected L1:OK audit badge: {all_rows}");
+    assert!(all_rows.contains("L2:BLK"), "expected L2:BLK audit badge: {all_rows}");
+    assert!(all_rows.contains("Running checks"), "expected Swarm Bus message: {all_rows}");
+    assert!(all_rows.contains("tail-line-from-worker"), "expected linked worker output tail: {all_rows}");
+    assert!(row_text(terminal.backend(), height - 1).contains("[RO]"));
+
+    // Toggle to ZH and verify [只读] badge.
+    let _ = app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT)));
+    terminal.draw(|f| app.render(f)).expect("draw zh orch panel");
+    assert!(row_text(terminal.backend(), height - 1).contains("[只读]"));
 }

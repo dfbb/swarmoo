@@ -219,14 +219,18 @@ pub fn render_tasks_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
             &mut ctrl.drafts.bb_subtab,
             &[
                 (0u8, i18n::t(loc, "kanban.board")),
+                (2u8, i18n::t(loc, "kanban.runs")),
                 (1u8, i18n::t(loc, "kanban.blackboard")),
             ],
-        ) && ctrl.drafts.bb_subtab == 1
-            && prev != 1
-        {
-            let ns = ctrl.drafts.bb_namespace.clone();
-            if !ns.is_empty() {
-                ctrl.list_bb(ns);
+        ) {
+            if ctrl.drafts.bb_subtab == 1 && prev != 1 {
+                let ns = ctrl.drafts.bb_namespace.clone();
+                if !ns.is_empty() {
+                    ctrl.list_bb(ns);
+                }
+            } else if ctrl.drafts.bb_subtab == 2 && prev != 2 {
+                let pid = ctrl.active_project().map(|p| p.id.clone());
+                ctrl.list_orchestrations(pid, None, None, None);
             }
         }
 
@@ -286,6 +290,8 @@ pub fn render_tasks_panel(ctrl: &mut GuiController, ui: &mut egui::Ui) {
 
     if ctrl.drafts.bb_subtab == 0 {
         render_task_board_and_inspector(ctrl, ui, loc, is_zh);
+    } else if ctrl.drafts.bb_subtab == 2 {
+        crate::runs_view::render_runs_subtab(ctrl, ui, loc, is_zh);
     } else {
         render_blackboard_subtab(ctrl, ui, loc, is_zh);
     }

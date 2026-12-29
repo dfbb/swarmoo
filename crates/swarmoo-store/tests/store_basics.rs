@@ -63,7 +63,7 @@ async fn opening_db_creates_all_nine_locked_tables_with_wal_and_key_columns() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(user_version, SCHEMA_VERSION);
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
 
     let columns = |table: &str| -> Vec<(String, i64)> {
         let mut s = conn
@@ -224,6 +224,10 @@ async fn crud_round_trips_all_core_entities() {
         review_rounds: 1,
         ratchet_attempts: 0,
         review_reports: vec![],
+        orchestration_run_id: None,
+        milestone_id: None,
+        local_task_id: None,
+        criteria: vec![],
     };
     store.upsert_task(task.clone()).await.unwrap();
     assert_eq!(store.get_task("task-1").unwrap(), Some(task));

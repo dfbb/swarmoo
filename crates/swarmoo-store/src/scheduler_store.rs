@@ -15,11 +15,13 @@ pub(crate) const TASK_COLS: &str = "id, project_id, swarm_id, title, description
     lane, execution_mode, scope, write_allowlist_json, scenarios_json, prompt_override, \
     skill_ops_json, ratchets_json, spec_key, race_engines_json, active_run_ids_json, \
     winner_run_id, resolved_bundle_hash, assignee_bot_id, branch, status, pow_status, \
-    pow_evidence_json, review_rounds, ratchet_attempts, review_reports_json";
+    pow_evidence_json, review_rounds, ratchet_attempts, review_reports_json, \
+    orchestration_run_id, milestone_id, local_task_id, criteria_json";
 
 const RUN_COLS: &str = "id, project_id, task_id, parent_run_id, attempt, role, engine, model, \
     effort, cli_session_id, worktree_path, branch, bundle_hash, read_only, status, exit_code, \
-    input_tokens, output_tokens, fallback_warning, error_summary, started_at, finished_at";
+    input_tokens, output_tokens, fallback_warning, error_summary, started_at, finished_at, \
+    orchestration_run_id, milestone_id, generation";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
@@ -35,13 +37,15 @@ pub(crate) fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()
             lane, execution_mode, scope, write_allowlist_json, scenarios_json, prompt_override,
             skill_ops_json, ratchets_json, spec_key, race_engines_json, active_run_ids_json,
             winner_run_id, resolved_bundle_hash, assignee_bot_id, branch, status, pow_status,
-            pow_evidence_json, review_rounds, ratchet_attempts, review_reports_json
+            pow_evidence_json, review_rounds, ratchet_attempts, review_reports_json,
+            orchestration_run_id, milestone_id, local_task_id, criteria_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16, ?17,
             ?18, ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27
+            ?24, ?25, ?26, ?27,
+            ?28, ?29, ?30, ?31
         )
         ON CONFLICT(id) DO UPDATE SET
             project_id = excluded.project_id,
@@ -69,7 +73,11 @@ pub(crate) fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()
             pow_evidence_json = excluded.pow_evidence_json,
             review_rounds = excluded.review_rounds,
             ratchet_attempts = excluded.ratchet_attempts,
-            review_reports_json = excluded.review_reports_json",
+            review_reports_json = excluded.review_reports_json,
+            orchestration_run_id = excluded.orchestration_run_id,
+            milestone_id = excluded.milestone_id,
+            local_task_id = excluded.local_task_id,
+            criteria_json = excluded.criteria_json",
         params![
             t.id,
             t.project_id,
@@ -98,6 +106,10 @@ pub(crate) fn upsert_task(tx: &Transaction<'_>, t: &BlackboardTask) -> Result<()
             i64::from(t.review_rounds),
             i64::from(t.ratchet_attempts),
             serde_json::to_string(&t.review_reports)?,
+            t.orchestration_run_id,
+            t.milestone_id,
+            t.local_task_id,
+            serde_json::to_string(&t.criteria)?,
         ],
     )?;
     Ok(())
@@ -205,6 +217,10 @@ pub(crate) fn row_to_task(r: &Row<'_>) -> rusqlite::Result<Result<BlackboardTask
     let review_rounds: i64 = r.get(24)?;
     let ratchet_attempts: i64 = r.get(25)?;
     let review_reports_json: String = r.get(26)?;
+    let orchestration_run_id: Option<String> = r.get(27)?;
+    let milestone_id: Option<String> = r.get(28)?;
+    let local_task_id: Option<String> = r.get(29)?;
+    let criteria_json: String = r.get(30)?;
     Ok((|| {
         Ok(BlackboardTask {
             id,
@@ -234,8 +250,31 @@ pub(crate) fn row_to_task(r: &Row<'_>) -> rusqlite::Result<Result<BlackboardTask
             review_rounds: review_rounds.max(0) as u32,
             ratchet_attempts: ratchet_attempts.max(0) as u32,
             review_reports: serde_json::from_str(&review_reports_json)?,
+            orchestration_run_id,
+            milestone_id,
+            local_task_id,
+            criteria: serde_json::from_str(&criteria_json)?,
         })
     })())
+}
+
+pub(crate) fn list_tasks_by_orchestration(
+    conn: &Connection,
+    orchestration_run_id: &str,
+    milestone_id: Option<&str>,
+) -> Result<Vec<BlackboardTask>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {TASK_COLS}
+         FROM blackboard_tasks
+         WHERE orchestration_run_id = ?1
+           AND (?2 IS NULL OR milestone_id = ?2)
+         ORDER BY rowid ASC"
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![orchestration_run_id, milestone_id], row_to_task)? {
+        out.push(row??);
+    }
+    Ok(out)
 }
 
 pub(crate) fn upsert_worker_run(tx: &Transaction<'_>, r: &WorkerRunRecord) -> Result<()> {
@@ -244,12 +283,14 @@ pub(crate) fn upsert_worker_run(tx: &Transaction<'_>, r: &WorkerRunRecord) -> Re
             id, project_id, task_id, parent_run_id, attempt, role, engine, model,
             effort, cli_session_id, worktree_path, branch, bundle_hash, read_only,
             status, exit_code, input_tokens, output_tokens, fallback_warning,
-            error_summary, started_at, finished_at
+            error_summary, started_at, finished_at,
+            orchestration_run_id, milestone_id, generation
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18, ?19,
-            ?20, ?21, ?22
+            ?20, ?21, ?22,
+            ?23, ?24, ?25
         )
         ON CONFLICT(id) DO UPDATE SET
             cli_session_id = excluded.cli_session_id,
@@ -283,6 +324,9 @@ pub(crate) fn upsert_worker_run(tx: &Transaction<'_>, r: &WorkerRunRecord) -> Re
             r.error_summary,
             r.started_at,
             r.finished_at,
+            r.orchestration_run_id,
+            r.milestone_id,
+            r.generation.map(i64::from),
         ],
     )?;
     Ok(())
@@ -299,10 +343,11 @@ pub(crate) fn get_worker_run(conn: &Connection, run_id: &str) -> Result<Option<W
     .and_then(|opt| opt.transpose())
 }
 
-pub(crate) fn list_worker_runs(
+pub(crate) fn list_worker_runs_filtered(
     conn: &Connection,
     project_id: Option<&str>,
     task_id: Option<&str>,
+    orchestration_run_id: Option<&str>,
     status: Option<WorkerRunStatus>,
     limit: Option<usize>,
 ) -> Result<Vec<WorkerRunRecord>> {
@@ -313,13 +358,14 @@ pub(crate) fn list_worker_runs(
          FROM worker_runs
          WHERE (?1 IS NULL OR project_id = ?1)
            AND (?2 IS NULL OR task_id = ?2)
-           AND (?3 IS NULL OR status = ?3)
+           AND (?3 IS NULL OR orchestration_run_id = ?3)
+           AND (?4 IS NULL OR status = ?4)
          ORDER BY started_at DESC, rowid DESC
-         LIMIT COALESCE(?4, -1)"
+         LIMIT COALESCE(?5, -1)"
     ))?;
     let mut out = Vec::new();
     for row in stmt.query_map(
-        params![project_id, task_id, status_str, limit_i64],
+        params![project_id, task_id, orchestration_run_id, status_str, limit_i64],
         row_to_worker_run,
     )? {
         out.push(row??);
@@ -350,6 +396,9 @@ fn row_to_worker_run(r: &Row<'_>) -> rusqlite::Result<Result<WorkerRunRecord>> {
     let error_summary: Option<String> = r.get(19)?;
     let started_at: i64 = r.get(20)?;
     let finished_at: Option<i64> = r.get(21)?;
+    let orchestration_run_id: Option<String> = r.get(22)?;
+    let milestone_id: Option<String> = r.get(23)?;
+    let generation: Option<i64> = r.get(24)?;
     Ok((|| {
         Ok(WorkerRunRecord {
             id,
@@ -374,6 +423,9 @@ fn row_to_worker_run(r: &Row<'_>) -> rusqlite::Result<Result<WorkerRunRecord>> {
             error_summary,
             started_at,
             finished_at,
+            orchestration_run_id,
+            milestone_id,
+            generation: generation.map(|g| g.max(0) as u32),
         })
     })())
 }
@@ -493,9 +545,18 @@ pub(crate) fn reconcile_crashed_runs_and_leases(
 ) -> Result<ReconcileReport> {
     let mut task_ids: BTreeSet<String> = BTreeSet::new();
 
+    // Skip rows owned by non-terminal orchestration_runs so OrchestrationEngine::reconcile_on_boot
+    // performs fine-grained phase recovery and lease hydration cleanly.
     {
-        let mut stmt =
-            tx.prepare("SELECT task_id FROM worker_runs WHERE status IN ('queued', 'running')")?;
+        let mut stmt = tx.prepare(
+            "SELECT task_id FROM worker_runs
+             WHERE status IN ('queued', 'running')
+               AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_runs r
+                   WHERE r.id = worker_runs.orchestration_run_id
+                     AND r.status NOT IN ('completed', 'cancelled')
+               )",
+        )?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             task_ids.insert(row?);
         }
@@ -503,14 +564,24 @@ pub(crate) fn reconcile_crashed_runs_and_leases(
     let failed_runs = tx.execute(
         "UPDATE worker_runs
          SET status = 'failed', error_summary = 'daemon_restarted', finished_at = ?1
-         WHERE status IN ('queued', 'running')",
+         WHERE status IN ('queued', 'running')
+           AND NOT EXISTS (
+               SELECT 1 FROM orchestration_runs r
+               WHERE r.id = worker_runs.orchestration_run_id
+                 AND r.status NOT IN ('completed', 'cancelled')
+           )",
         params![finished_at],
     )?;
 
     {
         let mut stmt = tx.prepare(
             "SELECT id FROM blackboard_tasks
-             WHERE status IN ('in_progress', 'ratcheting', 'reviewing', 'race_judging')",
+             WHERE status IN ('in_progress', 'ratcheting', 'reviewing', 'race_judging')
+               AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_runs r
+                   WHERE r.id = blackboard_tasks.orchestration_run_id
+                     AND r.status NOT IN ('completed', 'cancelled')
+               )",
         )?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             task_ids.insert(row?);
@@ -522,17 +593,38 @@ pub(crate) fn reconcile_crashed_runs_and_leases(
         let changed = tx.execute(
             "UPDATE blackboard_tasks
              SET status = 'pending', active_run_ids_json = '[]'
-             WHERE id = ?1 AND status NOT IN ('done', 'escalated', 'blocked')",
+             WHERE id = ?1
+               AND status NOT IN ('done', 'escalated', 'blocked')
+               AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_runs r
+                   WHERE r.id = blackboard_tasks.orchestration_run_id
+                     AND r.status NOT IN ('completed', 'cancelled')
+               )",
             params![task_id],
         )?;
         reset_tasks += changed;
     }
 
-    // Retain leases for tasks still holding scope across ReadyForReview/Rework; release all others.
+    // Retain leases for ReadyForReview/Rework tasks AND any non-terminal orchestration run
+    // (task-backed or `<run_id>:` milestone/boost leases); release all others.
     let released_leases = tx.execute(
         "DELETE FROM scope_leases
          WHERE task_id NOT IN (
              SELECT id FROM blackboard_tasks WHERE status IN ('ready_for_review', 'rework')
+         )
+         AND task_id NOT IN (
+             SELECT t.id
+             FROM blackboard_tasks t
+             JOIN orchestration_runs r ON r.id = t.orchestration_run_id
+             WHERE r.status NOT IN ('completed', 'cancelled')
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM orchestration_runs r
+             WHERE r.status NOT IN ('completed', 'cancelled')
+               AND (
+                   scope_leases.task_id = r.id
+                   OR substr(scope_leases.task_id, 1, length(r.id) + 1) = r.id || ':'
+               )
          )",
         [],
     )?;

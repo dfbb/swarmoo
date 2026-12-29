@@ -23,6 +23,12 @@ use crate::domain::{
     ScopeLeaseRecord, SearchHit, TaskSpec, TaskStatus, VersionPin, WorkerRunRecord,
     WorkerRunStatus, WorkspaceSnapshot,
 };
+use crate::orchestration::{
+    AuditLayer, AuditVerdict, BudgetTopUp, GenerationHandoff, MilestoneRecord,
+    OrchestrationRunDetail, OrchestrationRunStatus, OrchestrationRunSummary,
+    OrchestrationStartSpec, OrchestrationStrategyInput, PlanProposal, ProposedRatchet,
+    SwarmBusKind, SwarmBusMessage,
+};
 use crate::paths::SwarmooPaths;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -159,6 +165,8 @@ pub enum IpcRequest {
     WorkerRunList {
         project_id: Option<String>,
         task_id: Option<String>,
+        #[serde(default)]
+        orchestration_run_id: Option<String>,
         status: Option<WorkerRunStatus>,
         limit: Option<usize>,
     },
@@ -273,6 +281,95 @@ pub enum IpcRequest {
         enabled: bool,
         password: Option<String>,
     },
+    OrchestrationStart(OrchestrationStartSpec),
+    OrchestrationList {
+        project_id: Option<String>,
+        strategy: Option<OrchestrationStrategyInput>,
+        status: Option<OrchestrationRunStatus>,
+        limit: Option<usize>,
+    },
+    OrchestrationGet {
+        run_id: String,
+    },
+    OrchestrationPause {
+        run_id: String,
+        reason: Option<String>,
+    },
+    OrchestrationResume {
+        run_id: String,
+        steering_note: Option<String>,
+        #[serde(default)]
+        add_constraints: Vec<String>,
+        budget_top_up: Option<BudgetTopUp>,
+        retry_milestone_id: Option<String>,
+    },
+    OrchestrationCancel {
+        run_id: String,
+    },
+    OrchestrationRotate {
+        run_id: String,
+        reason: Option<String>,
+    },
+    OrchestrationProposePlan {
+        run_id: String,
+        proposal: PlanProposal,
+    },
+    OrchestrationApprovePlan {
+        run_id: String,
+        approved: bool,
+        note: Option<String>,
+    },
+    OrchestrationApproveRatchet {
+        run_id: String,
+        proposed_ratchet_id: String,
+        approved: bool,
+        note: Option<String>,
+    },
+    OrchestrationAuditSubmit {
+        run_id: String,
+        milestone_scope: String,
+        layer: AuditLayer,
+        approved: bool,
+        summary: String,
+        #[serde(default)]
+        findings: Vec<ReviewFinding>,
+        winner_candidate: Option<String>,
+    },
+    OrchestrationAdjudicateFinding {
+        run_id: String,
+        milestone_scope: String,
+        audit_attempt: u32,
+        layer: AuditLayer,
+        finding_index: usize,
+        adjudication: FindingAdjudication,
+        note: Option<String>,
+    },
+    OrchestrationHandoffGet {
+        run_id: String,
+        generation: Option<u32>,
+        handoff_id: Option<String>,
+    },
+    SwarmBusPost {
+        run_id: String,
+        channel: Option<String>,
+        kind: SwarmBusKind,
+        content: String,
+        #[serde(default)]
+        mentions: Vec<String>,
+        reply_to_seq: Option<u64>,
+        requires_ack: Option<bool>,
+    },
+    SwarmBusRead {
+        run_id: String,
+        channel: Option<String>,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+        mention_target: Option<String>,
+    },
+    SwarmBusAck {
+        run_id: String,
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -330,6 +427,13 @@ pub enum IpcResponse {
         backup: String,
     },
     RemoteStatus(RemoteStatus),
+    OrchestrationRun(OrchestrationRunDetail),
+    OrchestrationRuns(Vec<OrchestrationRunSummary>),
+    GenerationHandoff(Option<GenerationHandoff>),
+    AuditVerdict(AuditVerdict),
+    ProposedRatchet(ProposedRatchet),
+    SwarmBusMessage(SwarmBusMessage),
+    SwarmBusMessages(Vec<SwarmBusMessage>),
     CasConflict {
         current_version: u64,
         current_value_json: String,
@@ -403,6 +507,13 @@ impl IpcResponse {
             Self::PathResult { path } => serde_json::json!({ "path": path }),
             Self::BackupResult { backup } => serde_json::json!({ "backup": backup }),
             Self::RemoteStatus(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::OrchestrationRun(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::OrchestrationRuns(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::GenerationHandoff(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::AuditVerdict(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::ProposedRatchet(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::SwarmBusMessage(v) => serde_json::to_value(v).unwrap_or_default(),
+            Self::SwarmBusMessages(v) => serde_json::to_value(v).unwrap_or_default(),
             other => serde_json::to_value(other).unwrap_or_default(),
         }
     }
@@ -451,13 +562,40 @@ pub enum IpcEvent {
         code: String,
         message: String,
     },
+    OrchestrationUpdated(OrchestrationRunSummary),
+    OrchestrationMilestoneUpdated {
+        run_id: String,
+        milestone: MilestoneRecord,
+    },
+    OrchestrationGenerationRotated {
+        run_id: String,
+        generation: u32,
+        reason: String,
+        handoff_id: String,
+    },
+    OrchestrationAuditRecorded {
+        run_id: String,
+        milestone_scope: String,
+        layer: AuditLayer,
+        attempt: u32,
+        approved: bool,
+    },
+    SwarmBusMessageAdded(SwarmBusMessage),
     WorkspaceChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IpcFrame {
-    Request { id: u64, req: IpcRequest },
-    Response { id: u64, resp: IpcResponse },
+    Request {
+        id: u64,
+        req: IpcRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_token: Option<String>,
+    },
+    Response {
+        id: u64,
+        resp: IpcResponse,
+    },
     Event(IpcEvent),
 }
 
@@ -661,10 +799,15 @@ impl IpcClient {
         }
     }
 
-    pub async fn send_request(stream: &mut IpcStream, req: &IpcRequest) -> io::Result<IpcResponse> {
+    pub async fn send_request_with_token(
+        stream: &mut IpcStream,
+        req: &IpcRequest,
+        worker_token: Option<&str>,
+    ) -> io::Result<IpcResponse> {
         let frame = IpcFrame::Request {
             id: 1,
             req: req.clone(),
+            worker_token: worker_token.filter(|t| !t.is_empty()).map(str::to_string),
         };
         write_frame(stream, &frame).await?;
         loop {
@@ -687,9 +830,23 @@ impl IpcClient {
         }
     }
 
-    pub async fn request(path: &Path, req: &IpcRequest) -> io::Result<IpcResponse> {
+    pub async fn send_request(stream: &mut IpcStream, req: &IpcRequest) -> io::Result<IpcResponse> {
+        let token = env_worker_token();
+        Self::send_request_with_token(stream, req, token.as_deref()).await
+    }
+
+    pub async fn request_with_token(
+        path: &Path,
+        req: &IpcRequest,
+        worker_token: Option<&str>,
+    ) -> io::Result<IpcResponse> {
         let mut stream = Self::connect(path).await?;
-        Self::send_request(&mut stream, req).await
+        Self::send_request_with_token(&mut stream, req, worker_token).await
+    }
+
+    pub async fn request(path: &Path, req: &IpcRequest) -> io::Result<IpcResponse> {
+        let token = env_worker_token();
+        Self::request_with_token(path, req, token.as_deref()).await
     }
 
     pub async fn connect_or_spawn(paths: &SwarmooPaths) -> io::Result<IpcStream> {
@@ -847,6 +1004,14 @@ impl IpcSession {
         self.handle.request(req).await
     }
 
+    pub async fn request_with_token(
+        &self,
+        req: IpcRequest,
+        worker_token: Option<&str>,
+    ) -> io::Result<IpcResponse> {
+        self.handle.request_with_token(req, worker_token).await
+    }
+
     pub async fn subscribe_events(&self) -> io::Result<()> {
         self.handle.subscribe_events().await
     }
@@ -857,7 +1022,11 @@ impl IpcSession {
 }
 
 impl IpcSessionHandle {
-    pub async fn request(&self, req: IpcRequest) -> io::Result<IpcResponse> {
+    pub async fn request_with_token(
+        &self,
+        req: IpcRequest,
+        worker_token: Option<&str>,
+    ) -> io::Result<IpcResponse> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -870,7 +1039,12 @@ impl IpcSessionHandle {
             }
             state.map.insert(id, tx);
         }
-        if self.out_tx.send(IpcFrame::Request { id, req }).is_err() {
+        let frame = IpcFrame::Request {
+            id,
+            req,
+            worker_token: worker_token.filter(|t| !t.is_empty()).map(str::to_string),
+        };
+        if self.out_tx.send(frame).is_err() {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -886,6 +1060,11 @@ impl IpcSessionHandle {
         })
     }
 
+    pub async fn request(&self, req: IpcRequest) -> io::Result<IpcResponse> {
+        let token = env_worker_token();
+        self.request_with_token(req, token.as_deref()).await
+    }
+
     pub async fn subscribe_events(&self) -> io::Result<()> {
         match self.request(IpcRequest::SubscribeEvents).await? {
             IpcResponse::Error { code, message } => Err(io::Error::other(format!(
@@ -894,4 +1073,10 @@ impl IpcSessionHandle {
             _ => Ok(()),
         }
     }
+}
+
+fn env_worker_token() -> Option<String> {
+    std::env::var("SWARMOO_WORKER_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
 }

@@ -18,6 +18,7 @@ pub enum PaletteCommand {
     Navigate(NavTab),
     OpenCapabilities,
     OpenBlackboard,
+    OpenRuns,
     SelectProject(String),
     FocusBot(String),
     SelectTask(String),
@@ -199,6 +200,13 @@ pub fn build_palette_entries(ctrl: &GuiController) -> Vec<PaletteEntry> {
         "",
         "blackboard memory bb search spec 黑板 记忆 搜索",
         PaletteCommand::OpenBlackboard,
+    ));
+    items.push(entry(
+        nav_cat,
+        i18n::t(loc, "kanban.runs"),
+        "",
+        "orchestration runs boost swarm teamwork goal 编排 运行 冲刺 蜂群 协作 目标",
+        PaletteCommand::OpenRuns,
     ));
     items.push(entry(
         nav_cat,
@@ -672,6 +680,7 @@ pub fn execute_palette_command(ctrl: &mut GuiController, cmd: PaletteCommand) {
             ctrl.drafts.bb_subtab = 1;
             ctrl.on_tab_selected(NavTab::Kanban);
         }
+        PaletteCommand::OpenRuns => ctrl.open_runs(),
         PaletteCommand::SelectProject(pid) => {
             ctrl.select_project(pid);
             if ctrl.active_tab == NavTab::Projects {
@@ -1423,6 +1432,10 @@ mod tests {
             review_rounds: 0,
             ratchet_attempts: 0,
             review_reports: vec![],
+            orchestration_run_id: None,
+            milestone_id: None,
+            local_task_id: None,
+            criteria: vec![],
         });
         ctrl.capabilities.push(CapabilitySummary {
             kind: CapabilityKind::Skill,

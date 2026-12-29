@@ -2,6 +2,10 @@ use crate::domain::{
     AssetLayer, BotRole, BotState, InboxCategory, InboxStatus, JrpgTheme, Locale, RiskLane,
     SafetyMode, TaskStatus, WorkerRunRole, WorkerRunStatus,
 };
+use crate::orchestration::{
+    AuditLayer, HandoffKind, MilestoneExecutionMode, MilestoneStatus, OrchestrationRunStatus,
+    OrchestrationStrategy, SwarmBusKind,
+};
 
 pub fn t(locale: Locale, key: &str) -> &'static str {
     match (locale, key) {
@@ -59,6 +63,104 @@ pub fn t(locale: Locale, key: &str) -> &'static str {
         (Locale::Zh, "kanban.board") => "任务看板",
         (Locale::En, "kanban.blackboard") => "Blackboard & Memory",
         (Locale::Zh, "kanban.blackboard") => "黑板与记忆检索",
+        (Locale::En, "kanban.runs") => "Runs",
+        (Locale::Zh, "kanban.runs") => "编排运行",
+
+        // Orchestration Runs (GUI Kanban -> Runs & Inbox cards)
+        (Locale::En, "orch.new_run") => "New Run",
+        (Locale::Zh, "orch.new_run") => "新建运行",
+        (Locale::En, "orch.empty_runs") => "No orchestration runs yet. Launch a Boost, Swarm, Teamwork, or Goal run to coordinate multi-step work.",
+        (Locale::Zh, "orch.empty_runs") => "暂无编排运行。启动 Boost、Swarm、Teamwork 或 Goal 运行以协同多步任务。",
+        (Locale::En, "orch.objective") => "Objective",
+        (Locale::Zh, "orch.objective") => "目标",
+        (Locale::En, "orch.strategy") => "Strategy",
+        (Locale::Zh, "orch.strategy") => "策略",
+        (Locale::En, "orch.criteria") => "Completion Criteria",
+        (Locale::Zh, "orch.criteria") => "完成条件",
+        (Locale::En, "orch.constraints") => "Constraints",
+        (Locale::Zh, "orch.constraints") => "约束条件",
+        (Locale::En, "orch.goal_badge") => "Goal",
+        (Locale::Zh, "orch.goal_badge") => "目标模式",
+        (Locale::En, "orch.advanced") => "Advanced Limits & Policies",
+        (Locale::Zh, "orch.advanced") => "高级限制与策略",
+        (Locale::En, "orch.start") => "Start Run",
+        (Locale::Zh, "orch.start") => "启动运行",
+        (Locale::En, "orch.pause") => "Pause",
+        (Locale::Zh, "orch.pause") => "暂停",
+        (Locale::En, "orch.resume") => "Resume",
+        (Locale::Zh, "orch.resume") => "恢复",
+        (Locale::En, "orch.rotate") => "Rotate Gen",
+        (Locale::Zh, "orch.rotate") => "切换代际",
+        (Locale::En, "orch.cancel") => "Cancel Run",
+        (Locale::Zh, "orch.cancel") => "取消运行",
+        (Locale::En, "orch.steering_note") => "Steering note (optional)...",
+        (Locale::Zh, "orch.steering_note") => "引导说明（可选）...",
+        (Locale::En, "orch.add_constraint") => "Add constraint...",
+        (Locale::Zh, "orch.add_constraint") => "追加约束...",
+        (Locale::En, "orch.budget_top_up") => "Budget Top-Up",
+        (Locale::Zh, "orch.budget_top_up") => "追加预算",
+        (Locale::En, "orch.paused_from") => "Paused from",
+        (Locale::Zh, "orch.paused_from") => "暂停前阶段",
+        (Locale::En, "orch.branch") => "Branch",
+        (Locale::Zh, "orch.branch") => "分支",
+        (Locale::En, "orch.artifacts_dir") => "Artifacts",
+        (Locale::Zh, "orch.artifacts_dir") => "外部产物目录",
+        (Locale::En, "orch.generation") => "Gen",
+        (Locale::Zh, "orch.generation") => "代际",
+        (Locale::En, "orch.round") => "Round",
+        (Locale::Zh, "orch.round") => "轮次",
+        (Locale::En, "orch.accept_finding") => "Accept",
+        (Locale::Zh, "orch.accept_finding") => "采纳",
+        (Locale::En, "orch.drop_finding") => "Drop",
+        (Locale::Zh, "orch.drop_finding") => "忽略",
+        (Locale::En, "orch.tab.overview") => "Overview",
+        (Locale::Zh, "orch.tab.overview") => "概览",
+        (Locale::En, "orch.tab.milestones") => "Milestones",
+        (Locale::Zh, "orch.tab.milestones") => "里程碑",
+        (Locale::En, "orch.tab.handoffs") => "Handoffs",
+        (Locale::Zh, "orch.tab.handoffs") => "交接记录",
+        (Locale::En, "orch.tab.bus") => "Swarm Bus",
+        (Locale::Zh, "orch.tab.bus") => "协作总线",
+        (Locale::En, "orch.tab.workers") => "Worker Runs",
+        (Locale::Zh, "orch.tab.workers") => "执行记录",
+        (Locale::En, "orch.handoff.truth_layer") => "Layer A · Deterministic Truth",
+        (Locale::Zh, "orch.handoff.truth_layer") => "A 层 · 确定性事实",
+        (Locale::En, "orch.handoff.distilled_layer") => "Layer B · Distilled Context",
+        (Locale::Zh, "orch.handoff.distilled_layer") => "B 层 · 提炼上下文",
+        (Locale::En, "orch.handoff.succeeded") => "Distilled",
+        (Locale::Zh, "orch.handoff.succeeded") => "提炼成功",
+        (Locale::En, "orch.handoff.degraded") => "Degraded (Truth Only)",
+        (Locale::Zh, "orch.handoff.degraded") => "已降级（仅事实）",
+        (Locale::En, "orch.handoff.skipped") => "Skipped",
+        (Locale::Zh, "orch.handoff.skipped") => "已跳过",
+        (Locale::En, "orch.bus.post") => "Post",
+        (Locale::Zh, "orch.bus.post") => "发送",
+        (Locale::En, "orch.bus.ack") => "Ack",
+        (Locale::Zh, "orch.bus.ack") => "确认",
+        (Locale::En, "orch.bus.channel") => "Channel",
+        (Locale::Zh, "orch.bus.channel") => "频道",
+        (Locale::En, "orch.bus.stall_alert") => "Stall Alert",
+        (Locale::Zh, "orch.bus.stall_alert") => "停滞告警",
+        (Locale::En, "orch.bus.empty") => "No Swarm Bus messages yet.",
+        (Locale::Zh, "orch.bus.empty") => "暂无协作总线消息。",
+        (Locale::En, "orch.protect_paths") => "Protected Paths",
+        (Locale::Zh, "orch.protect_paths") => "受保护路径",
+        (Locale::En, "orch.allow_test_mod") => "Allow test modification",
+        (Locale::Zh, "orch.allow_test_mod") => "允许修改测试",
+        (Locale::En, "orch.merge_policy") => "Merge Policy",
+        (Locale::Zh, "orch.merge_policy") => "合并策略",
+        (Locale::En, "orch.explore_candidates") => "Explore Candidates",
+        (Locale::Zh, "orch.explore_candidates") => "探索候选数",
+        (Locale::En, "inbox.plan_approval") => "Plan Approval",
+        (Locale::Zh, "inbox.plan_approval") => "计划审批",
+        (Locale::En, "inbox.proposed_ratchet_approval") => "Proposed Ratchet Approval",
+        (Locale::Zh, "inbox.proposed_ratchet_approval") => "提议校验命令审批",
+        (Locale::En, "inbox.orchestration_escalation") => "Orchestration Escalation",
+        (Locale::Zh, "inbox.orchestration_escalation") => "编排升级告警",
+        (Locale::En, "inbox.orchestration_deliverable") => "Orchestration Deliverable",
+        (Locale::Zh, "inbox.orchestration_deliverable") => "编排交付验收",
+        (Locale::En, "inbox.landing_fallback_notice") => "Base repo dirty or diverged — kept isolated branch instead of fast-forward.",
+        (Locale::Zh, "inbox.landing_fallback_notice") => "主分支有未提交改动或已分叉，已自动回退为保留独立分支。",
         (Locale::En, "inbox.action_required") => "Action Required",
         (Locale::Zh, "inbox.action_required") => "待你处理",
         (Locale::En, "inbox.resolved_history") => "Resolved History",
@@ -385,6 +487,10 @@ pub fn t(locale: Locale, key: &str) -> &'static str {
         // TUI
         (Locale::En, "tui.no_bots") => "No bots running",
         (Locale::Zh, "tui.no_bots") => "暂无运行中的机器人",
+        (Locale::En, "tui.runs_tab") => "Runs",
+        (Locale::Zh, "tui.runs_tab") => "编排",
+        (Locale::En, "tui.read_only_hint") => "Read-only view (input ignored)",
+        (Locale::Zh, "tui.read_only_hint") => "只读视图（忽略输入）",
         (Locale::En, "tui.footer") => {
             " Alt+←/→ Switch | Alt+1-9 Jump | Ctrl+C Interrupt | Alt+L EN/中文 | Ctrl+Q Quit"
         }
@@ -540,6 +646,16 @@ pub fn worker_run_role_label(locale: Locale, role: WorkerRunRole) -> &'static st
         (Locale::Zh, WorkerRunRole::RaceCandidateA) => "竞速选手 A",
         (Locale::En, WorkerRunRole::RaceCandidateB) => "Race Candidate B",
         (Locale::Zh, WorkerRunRole::RaceCandidateB) => "竞速选手 B",
+        (Locale::En, WorkerRunRole::Planner) => "Planner",
+        (Locale::Zh, WorkerRunRole::Planner) => "规划者",
+        (Locale::En, WorkerRunRole::Challenger) => "Challenger",
+        (Locale::Zh, WorkerRunRole::Challenger) => "挑战者",
+        (Locale::En, WorkerRunRole::SpecAuditor) => "Spec Auditor",
+        (Locale::Zh, WorkerRunRole::SpecAuditor) => "规格审计员",
+        (Locale::En, WorkerRunRole::AdversarialAuditor) => "Adversarial Auditor",
+        (Locale::Zh, WorkerRunRole::AdversarialAuditor) => "对抗审计员",
+        (Locale::En, WorkerRunRole::HandoffDistiller) => "Handoff Distiller",
+        (Locale::Zh, WorkerRunRole::HandoffDistiller) => "交接提炼员",
     }
 }
 
@@ -590,5 +706,116 @@ pub fn nickname_pool(locale: Locale) -> &'static [&'static str] {
     match locale {
         Locale::Zh => &["大超", "小美", "阿狗", "老王", "小琳", "铁柱", "豆豆", "阿杰"],
         Locale::En => &["Bob", "Alice", "Allen", "Clara", "Max", "Nora", "Sam", "Tess"],
+    }
+}
+
+pub fn orchestration_strategy_label(locale: Locale, strategy: OrchestrationStrategy) -> &'static str {
+    match (locale, strategy) {
+        (Locale::En, OrchestrationStrategy::Boost) => "Boost",
+        (Locale::Zh, OrchestrationStrategy::Boost) => "冲刺 (Boost)",
+        (Locale::En, OrchestrationStrategy::Swarm) => "Swarm",
+        (Locale::Zh, OrchestrationStrategy::Swarm) => "蜂群 (Swarm)",
+        (Locale::En, OrchestrationStrategy::Teamwork) => "Teamwork",
+        (Locale::Zh, OrchestrationStrategy::Teamwork) => "协作 (Teamwork)",
+    }
+}
+
+pub fn orchestration_run_status_label(locale: Locale, status: OrchestrationRunStatus) -> &'static str {
+    match (locale, status) {
+        (Locale::En, OrchestrationRunStatus::Planning) => "Planning",
+        (Locale::Zh, OrchestrationRunStatus::Planning) => "规划中",
+        (Locale::En, OrchestrationRunStatus::AwaitingPlanApproval) => "Awaiting Plan Approval",
+        (Locale::Zh, OrchestrationRunStatus::AwaitingPlanApproval) => "待审批计划",
+        (Locale::En, OrchestrationRunStatus::Running) => "Running",
+        (Locale::Zh, OrchestrationRunStatus::Running) => "运行中",
+        (Locale::En, OrchestrationRunStatus::Rotating) => "Rotating",
+        (Locale::Zh, OrchestrationRunStatus::Rotating) => "代际切换中",
+        (Locale::En, OrchestrationRunStatus::Auditing) => "Auditing",
+        (Locale::Zh, OrchestrationRunStatus::Auditing) => "审计中",
+        (Locale::En, OrchestrationRunStatus::Paused) => "Paused",
+        (Locale::Zh, OrchestrationRunStatus::Paused) => "已暂停",
+        (Locale::En, OrchestrationRunStatus::StoppedByLimit) => "Stopped by Limit",
+        (Locale::Zh, OrchestrationRunStatus::StoppedByLimit) => "触及上限停止",
+        (Locale::En, OrchestrationRunStatus::Escalated) => "Escalated",
+        (Locale::Zh, OrchestrationRunStatus::Escalated) => "已升级人工",
+        (Locale::En, OrchestrationRunStatus::Completed) => "Completed",
+        (Locale::Zh, OrchestrationRunStatus::Completed) => "已完成",
+        (Locale::En, OrchestrationRunStatus::Cancelled) => "Cancelled",
+        (Locale::Zh, OrchestrationRunStatus::Cancelled) => "已取消",
+    }
+}
+
+pub fn milestone_status_label(locale: Locale, status: MilestoneStatus) -> &'static str {
+    match (locale, status) {
+        (Locale::En, MilestoneStatus::Blocked) => "Blocked",
+        (Locale::Zh, MilestoneStatus::Blocked) => "阻塞",
+        (Locale::En, MilestoneStatus::Pending) => "Pending",
+        (Locale::Zh, MilestoneStatus::Pending) => "待开始",
+        (Locale::En, MilestoneStatus::Running) => "Running",
+        (Locale::Zh, MilestoneStatus::Running) => "执行中",
+        (Locale::En, MilestoneStatus::Auditing) => "Auditing",
+        (Locale::Zh, MilestoneStatus::Auditing) => "审计中",
+        (Locale::En, MilestoneStatus::BlockedByAudit) => "Blocked by Audit",
+        (Locale::Zh, MilestoneStatus::BlockedByAudit) => "审计拦截",
+        (Locale::En, MilestoneStatus::Completed) => "Completed",
+        (Locale::Zh, MilestoneStatus::Completed) => "已完成",
+        (Locale::En, MilestoneStatus::Escalated) => "Escalated",
+        (Locale::Zh, MilestoneStatus::Escalated) => "已升级",
+        (Locale::En, MilestoneStatus::Cancelled) => "Cancelled",
+        (Locale::Zh, MilestoneStatus::Cancelled) => "已取消",
+    }
+}
+
+pub fn milestone_execution_mode_label(locale: Locale, mode: MilestoneExecutionMode) -> &'static str {
+    match (locale, mode) {
+        (Locale::En, MilestoneExecutionMode::SingleWorker) => "Single Worker",
+        (Locale::Zh, MilestoneExecutionMode::SingleWorker) => "单 Worker",
+        (Locale::En, MilestoneExecutionMode::Boost) => "Boost",
+        (Locale::Zh, MilestoneExecutionMode::Boost) => "Boost",
+        (Locale::En, MilestoneExecutionMode::Swarm) => "Swarm",
+        (Locale::Zh, MilestoneExecutionMode::Swarm) => "Swarm",
+    }
+}
+
+pub fn audit_layer_label(locale: Locale, layer: AuditLayer) -> &'static str {
+    match (locale, layer) {
+        (Locale::En, AuditLayer::DeterministicRatchet) => "L1 Deterministic",
+        (Locale::Zh, AuditLayer::DeterministicRatchet) => "L1 确定性校验",
+        (Locale::En, AuditLayer::SpecConformance) => "L2 Spec Audit",
+        (Locale::Zh, AuditLayer::SpecConformance) => "L2 规格审计",
+        (Locale::En, AuditLayer::AdversarialAudit) => "L3 Adversarial",
+        (Locale::Zh, AuditLayer::AdversarialAudit) => "L3 对抗审计",
+        (Locale::En, AuditLayer::Challenge) => "Challenge",
+        (Locale::Zh, AuditLayer::Challenge) => "对抗挑战",
+    }
+}
+
+pub fn handoff_kind_label(locale: Locale, kind: HandoffKind) -> &'static str {
+    match (locale, kind) {
+        (Locale::En, HandoffKind::GenerationRotation) => "Generation Rotation",
+        (Locale::Zh, HandoffKind::GenerationRotation) => "代际轮换",
+        (Locale::En, HandoffKind::MilestoneCheckpoint) => "Milestone Checkpoint",
+        (Locale::Zh, HandoffKind::MilestoneCheckpoint) => "里程碑检查点",
+        (Locale::En, HandoffKind::Failover) => "Failover",
+        (Locale::Zh, HandoffKind::Failover) => "故障切换",
+    }
+}
+
+pub fn swarm_bus_kind_label(locale: Locale, kind: SwarmBusKind) -> &'static str {
+    match (locale, kind) {
+        (Locale::En, SwarmBusKind::Assign) => "Assign",
+        (Locale::Zh, SwarmBusKind::Assign) => "指派",
+        (Locale::En, SwarmBusKind::Progress) => "Progress",
+        (Locale::Zh, SwarmBusKind::Progress) => "进度",
+        (Locale::En, SwarmBusKind::Done) => "Done",
+        (Locale::Zh, SwarmBusKind::Done) => "完成",
+        (Locale::En, SwarmBusKind::Challenge) => "Challenge",
+        (Locale::Zh, SwarmBusKind::Challenge) => "质疑",
+        (Locale::En, SwarmBusKind::Handover) => "Handover",
+        (Locale::Zh, SwarmBusKind::Handover) => "移交",
+        (Locale::En, SwarmBusKind::StallAlert) => "Stall Alert",
+        (Locale::Zh, SwarmBusKind::StallAlert) => "停滞告警",
+        (Locale::En, SwarmBusKind::Escalation) => "Escalation",
+        (Locale::Zh, SwarmBusKind::Escalation) => "升级",
     }
 }

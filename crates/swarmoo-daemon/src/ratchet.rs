@@ -216,8 +216,7 @@ pub struct FileSnapshot {
 
 impl FileSnapshot {
     /// Captures a deterministic snapshot for non-Git allowlist & `.swarmoo/**` tampering checks.
-    /// Excludes `.git/`, `target/`, `node_modules/`, and `.swarmoo/bundles/` while keeping
-    /// `.swarmoo/prompts`, `.swarmoo/skills`, `.swarmoo/scenarios`, and `.swarmoo/ratchets.yaml`.
+    /// Excludes `.git/`, `target/`, and `node_modules/` while tracking `.swarmoo/**` in full.
     pub fn capture(root: &Path) -> io::Result<Self> {
         let mut files = BTreeMap::new();
         walk_snapshot(root, root, &mut files)?;
@@ -311,8 +310,6 @@ fn should_skip_snapshot_rel(rel: &str) -> bool {
         || rel.starts_with("target/")
         || rel == "node_modules"
         || rel.starts_with("node_modules/")
-        || rel == ".swarmoo/bundles"
-        || rel.starts_with(".swarmoo/bundles/")
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -382,6 +379,10 @@ impl RatchetExecutor {
             runner,
             swarmoo_home,
         }
+    }
+
+    pub(crate) fn runner(&self) -> &Arc<dyn RatchetRunner> {
+        &self.runner
     }
 
     /// Scans both command/arg paths and shell command strings for references to
@@ -560,7 +561,7 @@ struct AllowlistFailure {
     result: RatchetResult,
 }
 
-fn find_swarmoo_symlink(worktree_path: &Path) -> Option<String> {
+pub(crate) fn find_swarmoo_symlink(worktree_path: &Path) -> Option<String> {
     let root = worktree_path.join(".swarmoo");
     let root_meta = match fs::symlink_metadata(&root) {
         Ok(m) => m,
@@ -873,6 +874,10 @@ fn collect_script_hashes(
         }
     }
     Ok(())
+}
+
+pub(crate) fn format_ratchet_command(ratchet: &RatchetSpec) -> String {
+    format_command(ratchet)
 }
 
 fn format_command(ratchet: &RatchetSpec) -> String {

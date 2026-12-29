@@ -5,6 +5,7 @@ pub mod core;
 pub mod debug_api;
 pub mod harness;
 pub mod lease;
+pub mod orchestrator;
 pub mod pty_backend;
 pub mod ratchet;
 pub mod remote;

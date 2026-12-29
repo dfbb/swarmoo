@@ -23,6 +23,7 @@ curl -s http://127.0.0.1:7788/api.md
 - Bind address is strictly `127.0.0.1` (never `0.0.0.0`).
 - Wildcard CORS is disabled by default unless `--debug-api-cors` / `SWARMOO_DEBUG_API_CORS=1` is set.
 - When `SWARMOO_DEBUG_API_TOKEN` is set, all `/api/v1/*` routes require `Authorization: Bearer <TOKEN>`.
+- Optional `X-Swarmoo-Worker-Token: <HEX_TOKEN>` header is extracted across **all** `/api/v1/*` REST routes and `POST /api/v1/ipc` and forwarded into `DaemonCore::handle_request_with_token`. When omitted, the caller resolves as `Human`; when present, it must match an active RAM-only 256-bit Worker capability token (empty, invalid, or revoked tokens fail closed with `403 untrusted_audit_origin`).
 - `GET /api.md` remains readable for self-discovery.
 
 ---
@@ -30,12 +31,13 @@ curl -s http://127.0.0.1:7788/api.md
 ## Response Envelope
 
 - **Success**: HTTP `200 OK` with JSON body (`text/markdown` for `/api.md`, `text/plain` for `terminal?format=text|ansi`, `text/event-stream` for `/api/v1/events/stream`).
-- **Error**: HTTP `4xx`/`5xx` with `{ "error": { "code": "<machine_code>", "message": "<details>" } }`.
-  - `400`: `invalid_json`, `invalid_input`, `invalid_dag_cycle`, `unknown_dependency`, `invalid_write_allowlist`, `spec_required_for_full_lane`, `race_requires_git_repo_with_head`, `invalid_blocker_finding`, `invalid_skill_dir`, `path_traversal`, `bad_request`
+- **Generic `POST /api/v1/ipc` errors**: HTTP `200 OK` carrying raw `IpcResponse::Error { code, message }` (pass-through semantics).
+- **REST Error**: HTTP `4xx`/`5xx` with `{ "error": { "code": "<machine_code>", "message": "<details>" } }`.
+  - `400`: `invalid_json`, `invalid_input`, `invalid_dag_cycle`, `unknown_dependency`, `invalid_write_allowlist`, `spec_required_for_full_lane`, `race_requires_git_repo_with_head`, `invalid_blocker_finding`, `invalid_rejection_without_blocker`, `invalid_composition_depth`, `goal_requires_completion_criterion`, `invalid_explore_candidates`, `explore_requires_git_repo_with_head`, `orchestration_requires_git_repo_with_head`, `constraints_exceed_hot_budget`, `secret_detected_in_input`, `invalid_skill_dir`, `path_traversal`, `bad_request`
   - `401`: `unauthorized`
-  - `403`: `untrusted_ratchet_origin`
+  - `403`: `untrusted_ratchet_origin`, `untrusted_audit_origin`, `forbidden_worker_action`, `forbidden_security_downgrade`
   - `404`: `not_found`
-  - `409`: `conflict`, `cas_conflict`, `allowlist_violation`, `merge_conflict`, `session_stopped`
+  - `409`: `conflict`, `cas_conflict`, `allowlist_violation`, `merge_conflict`, `session_stopped`, `invalid_state_transition`, `immutable_completed_milestone`, `handoff_validation_failed`, `lease_conflict`, `pending_ratchet_approval`, `managed_by_orchestration`
 
 ---
 
@@ -67,7 +69,7 @@ curl -s -X POST http://127.0.0.1:7788/api/v1/ipc \
 Cursor-based event polling (daemon keeps the last 512 events in memory). Returns `{ "latest_seq": 42, "events": [{ "seq": 41, "event": ... }] }`.
 
 ### `GET /api/v1/events/stream`
-Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (`BotStateChanged`, `ChatMessageAdded`, `InboxUpdated`, `TaskUpdated`, `WorkerRunUpdated`, `WorkerSnapshot`, `WorkerOutput`, `SchedulerNotice`, `PtySnapshot`, `PtyOutput`, `WorkspaceChanged`).
+Server-Sent Events (`text/event-stream`) streaming live `IpcEvent` JSON frames (`BotStateChanged`, `ChatMessageAdded`, `InboxUpdated`, `TaskUpdated`, `WorkerRunUpdated`, `WorkerSnapshot`, `WorkerOutput`, `SchedulerNotice`, `PtySnapshot`, `PtyOutput`, `WorkspaceChanged`, `OrchestrationUpdated`, `OrchestrationMilestoneUpdated`, `OrchestrationGenerationRotated`, `OrchestrationAuditRecorded`, `SwarmBusMessageAdded`).
 
 ---
 
@@ -218,8 +220,8 @@ Manually executes frozen pre-run Daemon **Ratchets** and `write_allowlist` check
 
 ## 8. Headless Worker Runs & Scope Leases
 
-### `GET /api/v1/workers?project_id=<id>&task_id=<id>&status=<st>&limit=<n>`
-Lists headless `WorkerRunRecord`s (`cli_session_id`, `bundle_hash`, `input_tokens`, `output_tokens`, `status`).
+### `GET /api/v1/workers?project_id=<id>&task_id=<id>&orchestration_run_id=<run_id>&status=<st>&limit=<n>`
+Lists headless `WorkerRunRecord`s (`cli_session_id`, `bundle_hash`, `input_tokens`, `output_tokens`, `status`, `orchestration_run_id`, `milestone_id`, `generation`).
 
 ### `GET /api/v1/workers/:run_id`
 Fetches a single `WorkerRunRecord`.
@@ -316,3 +318,83 @@ Body: `{ "project_id": "proj-demo" }`
 
 ### `POST /api/v1/remote/toggle`
 Body: `{ "enabled": true, "password": "secret" }`
+
+---
+
+## 12. Orchestration Runs, Goal Alias, Multi-Layer Audit & Swarm Bus
+
+All orchestration REST routes honor `Authorization: Bearer <TOKEN>` (when configured) and forward `X-Swarmoo-Worker-Token` into `DaemonCore::handle_request_with_token`. Human-only mutations reject Worker tokens with `403 forbidden_worker_action`; `audit` rejects missing/invalid tokens, L1 `deterministic_ratchet` submissions, authors, and non-RO origins with `403 untrusted_audit_origin`.
+
+### `GET /api/v1/orchestrations?project_id=<id>&strategy=<boost|swarm|teamwork|goal>&status=<st>&limit=<n>`
+Lists `OrchestrationRunSummary[]` (`strategy=goal` filters strictly by `entry_alias = "goal"`).
+
+### `POST /api/v1/orchestrations`
+Starts a `boost`, `swarm`, `teamwork`, or `goal` (normalized to `teamwork` with `entry_alias: "goal"`) run. Body: `OrchestrationStartSpec` (`strategy: "swarm"` requires non-empty `swarm_tasks: SwarmTaskSpec[]` with unique `local_task_id`, `title`, optional `deps`, `write_allowlist`, and `lane`). Returns `OrchestrationRunDetail`.
+
+```bash
+curl -s -X POST http://127.0.0.1:7788/api/v1/orchestrations \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"proj-demo","strategy":"boost","objective":"Fix race condition","config":{"explore_candidates":2}}'
+
+curl -s -X POST http://127.0.0.1:7788/api/v1/orchestrations \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"proj-demo","strategy":"swarm","objective":"Split refactor","swarm_tasks":[{"local_task_id":"t1","title":"Refactor parser","deps":[],"write_allowlist":["src/a.rs"],"lane":"fast"},{"local_task_id":"t2","title":"Wire CLI","deps":["t1"],"write_allowlist":["src/b.rs"],"lane":"standard"}]}'
+```
+
+### `POST /api/v1/goals`
+Direct alias delegating to `POST /api/v1/orchestrations` with `strategy` forced to `"goal"`. Requires at least one objective `CompletionCriterion` (`400 goal_requires_completion_criterion` otherwise).
+
+```bash
+curl -s -X POST http://127.0.0.1:7788/api/v1/goals \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"proj-demo","objective":"Pass store tests","criteria":[{"kind":"clean_git_status"}]}'
+```
+
+### `GET /api/v1/orchestrations/:run_id`
+Fetches full `OrchestrationRunDetail` (`summary`, `constraints`, `paused_cursor_json`, `audit_config_version`, `config`, `milestones`, `generations`, `latest_handoff`, `audit_verdicts`, `proposed_ratchets`, `worker_runs`, `external_artifacts_dir`).
+
+### `POST /api/v1/orchestrations/:run_id/pause`
+Pauses an active run cleanly, preserving worktrees and `paused_from_status`. Optional body: `{ "reason"?: "..." }`.
+
+### `POST /api/v1/orchestrations/:run_id/resume`
+Resumes from `paused`, `escalated`, or `stopped_by_limit`. Returns `409 pending_ratchet_approval` if a Planner `ProposedRatchet` awaits Human approval. Optional body: `{ "steering_note"?: "...", "add_constraints"?: ["..."], "budget_top_up"?: { "extra_rounds"?: 1, "extra_generations"?: 2, "extra_audit_attempts"?: 1, "extra_wall_clock_secs"?: 600, "extra_tokens"?: 50000 }, "retry_milestone_id"?: "ms-1" }`.
+
+### `POST /api/v1/orchestrations/:run_id/cancel`
+Cancels a run, preempts and reaps active Worker process groups, marks non-done tasks `escalated` (`pow_status: "cancelled"`), and releases **Scope Leases**.
+
+### `POST /api/v1/orchestrations/:run_id/rotate`
+Triggers manual **Context Generation** rotation and dual-layer handoff synthesis. Optional body: `{ "reason"?: "..." }`. Returns `GenerationHandoff`.
+
+### `POST /api/v1/orchestrations/:run_id/plan`
+Submits an initial Milestone plan or dynamic `ReplanProposal` (`PlanProposal`: `{ "milestones": MilestoneSpec[], "proposed_ratchets"?: ProposedRatchetDraft[], "summary"?: "..." }`). Permitted for Human or assigned `Planner` Worker token (`403 forbidden_security_downgrade` if Planner weakens floors; `409 immutable_completed_milestone` on completed milestones; `400 invalid_composition_depth` on nested composition).
+
+### `POST /api/v1/orchestrations/:run_id/plan/approve`
+Human approval/rejection of a plan in `awaiting_plan_approval` (atomic with User Inbox). Body: `{ "approved": true, "note"?: "..." }`.
+
+### `POST /api/v1/orchestrations/:run_id/ratchets/:proposed_id/approve`
+Human approval/rejection of a Planner `ProposedRatchet` (atomic with User Inbox). Body: `{ "approved": true, "note"?: "..." }`. Returns `ProposedRatchet`.
+
+### `POST /api/v1/orchestrations/:run_id/milestones/:milestone_scope/audit`
+Worker-token-authenticated (`X-Swarmoo-Worker-Token`) L2 (`spec_conformance`), L3 (`adversarial_audit`), or `challenge` verdict submission. Rejects missing/invalid tokens, L1 `deterministic_ratchet`, authors, and non-RO origins with `403 untrusted_audit_origin`.
+
+```bash
+curl -s -X POST http://127.0.0.1:7788/api/v1/orchestrations/<run_id>/milestones/ms-1/audit \
+  -H 'Content-Type: application/json' \
+  -H 'X-Swarmoo-Worker-Token: <64-hex-token>' \
+  -d '{"layer":"spec_conformance","approved":false,"summary":"One blocker","findings":[{"severity":"blocker","file":"src/lib.rs","line":1,"rationale":"missing doc"}]}'
+```
+
+### `POST /api/v1/orchestrations/:run_id/milestones/:milestone_scope/findings/:attempt/:layer/:idx/adjudicate`
+Human `accept` / `drop` adjudication for an audit finding (re-runs single completion gate). `:milestone_scope` may be a milestone ID, `__boost__` (standalone Boost), or a Swarm `local_task_id`. `layer` is `deterministic_ratchet | spec_conformance | adversarial_audit | challenge`. Body: `{ "adjudication": "drop", "note"?: "..." }`. Returns updated `AuditVerdict`.
+
+### `GET /api/v1/orchestrations/:run_id/handoffs?generation=<N>&handoff_id=<id>`
+Inspects a verified dual-layer `GenerationHandoff` (or `Failover` snapshot) by `generation` (`generation_to`), `handoff_id`, or latest when omitted. Regenerates missing external mirrors under `~/.swarmoo/projects/<project_id>/orchestrations/<run_id>/`.
+
+### `GET /api/v1/orchestrations/:run_id/bus?channel=<ch>&since_seq=<n>&limit=<n>&mention=<target>`
+Reads typed **Swarm Bus** messages (`SwarmBusMessage[]`) for a run.
+
+### `POST /api/v1/orchestrations/:run_id/bus`
+Posts a typed **Swarm Bus** message. `sender_id` is derived authoritatively from the caller principal (`"human"` or bound `worker_run_id`), and `content` is secret-redacted. Body: `{ "channel"?: "general", "kind": "assign|progress|done|challenge|handover|stall_alert|escalation", "content": "...", "mentions"?: ["worker-a"], "reply_to_seq"?: 1, "requires_ack"?: true }`. Returns `SwarmBusMessage`.
+
+### `POST /api/v1/orchestrations/:run_id/bus/:seq/ack`
+Explicitly acknowledges **Swarm Bus** message `#seq` for Stall Monitor tracking. Returns updated `SwarmBusMessage`.
